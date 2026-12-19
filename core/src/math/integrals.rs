@@ -204,33 +204,42 @@ impl Primitive {
     pub(super) fn text(&self) -> String {
         let mut out = String::new();
         for (power, coefficient) in &self.terms {
+            let negative = coefficient.numer() < 0;
+            let magnitude = if negative {
+                coefficient.negated().unwrap_or(*coefficient)
+            } else {
+                *coefficient
+            };
             let variable = match power {
                 0 => String::new(),
                 1 => "x".to_string(),
                 n => format!("x^{n}"),
             };
             let body = if variable.is_empty() {
-                if coefficient.denom() == 1 {
-                    coefficient.numer().to_string()
+                if magnitude.denom() == 1 {
+                    magnitude.numer().to_string()
                 } else {
-                    format!("{}/{}", coefficient.numer(), coefficient.denom())
+                    format!("{}/{}", magnitude.numer(), magnitude.denom())
                 }
-            } else if coefficient.denom() == 1 {
-                if coefficient.numer() == 1 {
+            } else if magnitude.denom() == 1 {
+                if magnitude.numer() == 1 {
                     variable.clone()
                 } else {
-                    format!("{}{variable}", coefficient.numer())
+                    format!("{}{variable}", magnitude.numer())
                 }
-            } else if coefficient.numer() == 1 {
-                format!("{variable}/{}", coefficient.denom())
+            } else if magnitude.numer() == 1 {
+                format!("{variable}/{}", magnitude.denom())
             } else {
-                format!("{}{variable}/{}", coefficient.numer(), coefficient.denom())
+                format!("{}{variable}/{}", magnitude.numer(), magnitude.denom())
             };
             if out.is_empty() {
+                if negative {
+                    out.push('-');
+                }
                 out.push_str(&body);
-            } else if let Some(rest) = body.strip_prefix('-') {
+            } else if negative {
                 out.push_str(" - ");
-                out.push_str(rest);
+                out.push_str(&body);
             } else {
                 out.push_str(" + ");
                 out.push_str(&body);

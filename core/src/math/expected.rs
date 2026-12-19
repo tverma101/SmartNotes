@@ -37,12 +37,34 @@ fn candidates(left: &str, right: &str) -> Option<Vec<String>> {
     let body = super::integrals::antiderivative_left(left)?;
     let function = super::integrals::rational_integrand(body.trim()).ok()?;
     let primitive = super::integrals::monomial_primitive(&function).ok()?;
-    let (_, family) = super::integrals::strip_family(right);
-    let mut text = primitive.text();
-    if family {
-        text.push_str(" + C");
+    let base = primitive.text();
+    let mut sides = Vec::new();
+    if let Some(tail) = constant_tail(right) {
+        sides.push(match tail.strip_prefix('-') {
+            Some(rest) => format!("{base} - {rest}"),
+            None => format!("{base} + {tail}"),
+        });
     }
-    Some(vec![text])
+    sides.push(base);
+    Some(sides)
+}
+
+/// A constant tail the student already wrote on an antiderivative, such as
+/// `C` or `5`, so a correction keeps it.
+fn constant_tail(right: &str) -> Option<String> {
+    let (base, family) = super::integrals::strip_family(right);
+    if family {
+        return Some("C".to_string());
+    }
+    let Expr::Add(a, b) = parse(base.trim()).ok()? else {
+        return None;
+    };
+    let tail = match (depends_on_x(&a), depends_on_x(&b)) {
+        (true, false) => *b,
+        (false, true) => *a,
+        _ => return None,
+    };
+    Some(print(&simplify(tail), true))
 }
 
 /// The first derivative of `e` with respect to `x`.
@@ -85,8 +107,15 @@ fn differentiate(e: &Expr) -> Expr {
                     Box::new(dv),
                 )
             } else if !depends_on_x(v) {
+                // d(u^c) = c u^(c-1) u'
                 Mul(
-                    Box::new(Mul(Box::new(e.clone()), Box::new(ln_u))),
+                    Box::new(Mul(
+                        Box::new((**v).clone()),
+                        Box::new(Exp(
+                            u.clone(),
+                            Box::new(Sub(Box::new((**v).clone()), Box::new(Number(Rational::ONE)))),
+                        )),
+                    )),
                     Box::new(du),
                 )
             } else {
@@ -301,6 +330,7 @@ fn mul(a: Expr, b: Expr) -> Expr {
         (Expr::Number(x), Expr::Number(y)) => Expr::Number(x.times(y).unwrap_or(x)),
         (Expr::Number(x), b) if x == Rational::ONE => b,
         (a, Expr::Number(y)) if y == Rational::ONE => a,
+        (Expr::Number(x), b) if x == Rational::from_int(-1) => simplify(Expr::Neg(Box::new(b))),
         (a, Expr::Number(y)) => mul(Expr::Number(y), a),
         (Expr::Number(x), Expr::Mul(m, rest)) => match *m {
             Expr::Number(y) => mul(Expr::Number(x.times(y).unwrap_or(x)), *rest),
@@ -370,10 +400,16 @@ fn render(e: &Expr, min: u8, implicit: bool) -> String {
             let parts: Vec<String> = factors.iter().map(|f| render(f, 3, implicit)).collect();
             (join(&parts, implicit), 2)
         }
-        Expr::Div(a, b) => (
-            format!("{}/{}", render(a, 2, implicit), render(b, 3, implicit)),
-            2,
-        ),
+        Expr::Div(a, b) => {
+            let bottom = render(b, 3, implicit);
+            match &**a {
+                Expr::Number(v) if v.numer() < 0 => (
+                    format!("-{}/{}", rational_text(v.negated().unwrap_or(*v)), bottom),
+                    2,
+                ),
+                _ => (format!("{}/{}", render(a, 2, implicit), bottom), 2),
+            }
+        }
         Expr::Pow(u, n) => {
             let exponent = if *n < 0 {
                 format!("({n})")
@@ -448,14 +484,19 @@ fn join(parts: &[String], implicit: bool) -> String {
     let mut out = String::new();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
-            let prev = &parts[i - 1];
-            let tight = implicit
-                && prev.chars().all(|c| c.is_ascii_digit())
-                && part
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '(' || c == 'π');
-            out.push_str(if tight { "" } else { " " });
+            if !implicit {
+                out.push('*');
+            } else {
+                let prev = &parts[i - 1];
+                let unsigned = prev.strip_prefix('-').unwrap_or(prev);
+                let tight = !unsigned.is_empty()
+                    && unsigned.chars().all(|c| c.is_ascii_digit())
+                    && part
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '(' || c == 'π');
+                out.push_str(if tight { "" } else { " " });
+            }
         }
         out.push_str(part);
     }
@@ -500,6 +541,45 @@ mod tests {
             correction("int x^2 dx = x^3").as_deref(),
             Some("int x^2 dx = x^3/3")
         );
+        assert_eq!(
+            correction("int x dx = x^2 + 5").as_deref(),
+            Some("int x dx = x^2/2 + 5"),
+            "a written constant is kept, not replaced by C"
+        );
+    }
+
+    #[test]
+    fn a_multi_term_primitive_keeps_each_sign() {
+        assert_eq!(
+            correction("int (x - x^2) dx = x").as_deref(),
+            Some("int (x - x^2) dx = x^2/2 - x^3/3")
+        );
+    }
+
+    #[test]
+    fn quotient_rule_and_negative_powers_print_readably() {
+        assert_eq!(
+            correction("d/dx (1/x) = 1/x^2").as_deref(),
+            Some("d/dx (1/x) = -1/x^2")
+        );
+        assert_eq!(
+            correction("d/dx (x^(-1)) = x^(-2)").as_deref(),
+            Some("d/dx (x^(-1)) = -x^(-2)")
+        );
+    }
+
+    /// The candidate is only shown when check_step proves it. An irrational
+    /// power has a derivative the checker refuses, so nothing is returned.
+    #[test]
+    fn an_unproved_candidate_is_never_shown() {
+        assert_eq!(correction("d/dx (x^(pi)) = x"), None);
+    }
+
+    #[test]
+    fn the_explicit_printing_is_a_fallback_spelling() {
+        let product = parse("2 x sin(x)").unwrap();
+        assert_eq!(print(&product, true), "2x sin(x)");
+        assert_eq!(print(&product, false), "2*x*sin(x)");
     }
 
     #[test]
