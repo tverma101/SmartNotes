@@ -76,7 +76,7 @@ impl App {
     }
 
     fn cell(&self) -> f32 {
-        ((self.span() - 2.0 * LOW - 2.0 * PAD - RULE) / 9.0).min(CELL)
+        ((self.span() - 2.0 * LOW - 2.0 * PAD - RULE) / 9.0).clamp(12.0, CELL)
     }
 
     fn backs(&self) -> f32 {
@@ -99,7 +99,7 @@ impl App {
     fn strip(&self) -> Rect {
         let b = self.tray();
         if self.stacked() {
-            let w = (SET + 2.0 * PAD).min(self.span() - 16.0);
+            let w = (SET + 2.0 * PAD).min((self.span() - 16.0).max(120.0));
             return rect(((self.span() - w) / 2.0).round(), b.y - GAP - STRIP, w, STRIP);
         }
         rect(b.right() - PAD - SET, b.y, SET, b.h)
@@ -249,15 +249,21 @@ impl App {
                 }
             }
             Tool::Eraser => {
-                self.weigh(at(0.0, 124.0), kit.rub_size, IDLE);
-                let r = rect(s.x + 138.0, cy - 21.0, s.w - 138.0, 42.0);
+                let sw = 124.0f32.min(s.w * 0.45).max(40.0);
+                let gap = 14.0f32.min((s.w - sw) * 0.1).max(4.0);
+                self.weigh(at(0.0, sw), kit.rub_size, IDLE);
+                let r = rect(s.x + sw + gap, cy - 21.0, (s.w - sw - gap).max(1.0), 42.0);
                 self.choices(r, &[("Whole", Hit::Rub(false), !kit.rub), ("Part", Hit::Rub(true), kit.rub)]);
             }
             Tool::Lasso => {
-                let r = rect(s.x + 4.0, cy - 21.0, 214.0, 42.0);
+                let cw = 214.0f32.min((s.w - 92.0).max(s.w * 0.6)).max(1.0);
+                let r = rect(s.x + 4.0, cy - 21.0, cw, 42.0);
                 self.choices(r, &[("Freehand", Hit::LassoBox(false), !kit.lasso_box), ("Box", Hit::LassoBox(true), kit.lasso_box)]);
-                let r = at(226.0, s.w - 226.0);
-                self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, "Select all");
+                let gap = 12.0f32.min((s.w - cw - 4.0) * 0.15).max(4.0);
+                let ax = cw + 4.0 + gap;
+                let r = at(ax, (s.w - ax).max(1.0));
+                let label = self.scene.text.fit(Face::SemiBold, 15.0, "Select all", (r.w - 4.0).max(12.0));
+                self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, &label);
                 self.hit(r, Hit::SelectAll);
             }
             Tool::Shape => {
@@ -273,19 +279,24 @@ impl App {
                 self.own_color(at(color_at, 46.0), Menu::Pen);
             }
             Tool::Words => {
+                let size_w = 46.0f32.min(((s.w - 110.0) / 4.0).max(16.0));
                 for (i, size) in [16.0, 20.0, 25.0, 31.0].into_iter().enumerate() {
-                    let c = at(i as f32 * 46.0, 46.0);
+                    let c = at(i as f32 * size_w, size_w);
                     let ink = self.knob(c, kit.words as usize == i, Hit::Words(i as u8));
-                    self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, size, c.x + 23.0, cy + size * 0.35, ink, "A");
+                    self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, size, c.x + size_w / 2.0, cy + size * 0.35, ink, "A");
                 }
                 // Bold, colour and more share what the sizes leave: 46 each
                 // at full width, narrower in a narrow strip.
-                let w = ((s.w - 184.0 - 26.0 - 4.0) / 3.0).clamp(16.0, 46.0);
-                let c = at(196.0, w);
+                let start = 4.0 * size_w + 12.0f32.min((s.w - 4.0 * size_w) * 0.1).max(2.0);
+                let rem = (s.w - start).max(3.0);
+                let g1 = 8.0f32.min(rem * 0.08);
+                let g2 = 6.0f32.min(rem * 0.06);
+                let w = ((rem - g1 - g2) / 3.0).clamp(1.0, 46.0);
+                let c = at(start, w);
                 let ink = self.knob(c, kit.look.bold, Hit::Bold);
                 self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 20.0, c.x + w / 2.0, cy + 7.0, ink, "B");
-                self.own_color(at(196.0 + w + 8.0, w), Menu::Words);
-                let c = at(196.0 + 2.0 * w + 14.0, w);
+                self.own_color(at(start + w + g1, w), Menu::Words);
+                let c = at(start + 2.0 * w + g1 + g2, w);
                 icon(&mut self.scene.ui, MORE, c.x + w / 2.0, cy, 1.0, TEXT);
                 self.hit(c, Hit::Menu(Menu::Words));
             }

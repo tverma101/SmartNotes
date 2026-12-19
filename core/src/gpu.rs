@@ -215,6 +215,9 @@ impl Gpu {
     /// or rescaled twice while it is kept.
     fn fetch(&mut self, scene: &mut Scene) {
         self.clock += 1;
+        if scene.pictures.is_empty() && scene.ui_pictures.is_empty() {
+            return;
+        }
         let dir = scene.assets.clone();
         let wanted: Vec<Id> = scene.pictures.iter().chain(scene.ui_pictures.iter().map(|p| &p.1)).map(|(id, ..)| *id).collect();
         for id in wanted {

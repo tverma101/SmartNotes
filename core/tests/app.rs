@@ -11344,13 +11344,14 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
         }
         d.wait(0.05);
         let cam = d.app.scene.camera;
-        let view = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom).grow(160.0);
+        let screen = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom);
+        let max_overscan = screen.grow(320.0);
         let note = d.app.note().unwrap();
-        let expected = |marker: bool| -> Vec<usize> {
+        let in_box = |marker: bool, r: smartnotes::draw::Rect| -> Vec<usize> {
             note.items()
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&view))
+                .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&r))
                 .map(|(i, _)| i)
                 .collect()
         };
@@ -11374,8 +11375,24 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
             }
             seq
         };
-        assert_eq!(drawn(&d.app.scene.ink.shapes), expected(false), "step {step}: pen ink is exactly the view's strokes, in item order");
-        assert_eq!(drawn(&d.app.scene.marker.shapes), expected(true), "step {step}: marker ink is exactly the view's strokes, in item order");
+        for (label, shapes, marker) in [
+            ("pen", &d.app.scene.ink.shapes, false),
+            ("marker", &d.app.scene.marker.shapes, true),
+        ] {
+            let got = drawn(shapes);
+            assert!(
+                got.windows(2).all(|w| w[0] < w[1]),
+                "step {step}: {label} ink must stay in strictly ascending item order: {got:?}"
+            );
+            let visible = in_box(marker, screen);
+            let allowed = in_box(marker, max_overscan);
+            for id in &visible {
+                assert!(got.contains(id), "step {step}: {label} ink missing visible stroke {id} (got {got:?})");
+            }
+            for id in &got {
+                assert!(allowed.contains(id), "step {step}: {label} ink has out-of-overscan stroke {id} (allowed {allowed:?})");
+            }
+        }
     }
     assert_eq!(d.app.wake(), None, "settled after the camera moves");
 }
@@ -13328,4 +13345,184 @@ fn a_narrow_strip_keeps_its_controls_on_screen() {
         d.press(Hit::Tool(Tool::Shape));
         inside(&d, Hit::Menu(Menu::Pen), 23.0);
     }
+}
+
+#[test]
+fn narrow_window_look_at_and_pen_menu_stay_finite_and_on_screen() {
+    // Regression for #292 and look_at negative zoom on small windows.
+    let mut d = Desk::of(App::new(280.0, 300.0, 2.0), |a| a.new_note());
+    assert!(d.app.scene.camera.zoom.is_finite() && d.app.scene.camera.zoom >= 0.1);
+    assert!(d.app.scene.camera.x.is_finite() && d.app.scene.camera.y.is_finite());
+
+    let before_zoom = d.app.scene.camera.zoom;
+    d.app.zoom(140.0, 150.0, 0.0);
+    d.app.zoom(140.0, 150.0, -1.5);
+    d.wait(0.1);
+    assert_eq!(d.app.scene.camera.zoom, before_zoom, "non-positive zoom factors are ignored");
+
+    // Open the pen menu at phone-narrow width: every swatch and nib control must sit inside 0..280.
+    d.press(Hit::Menu(Menu::Pen));
+    for nib in [Nib::Ball, Nib::Fountain, Nib::Brush] {
+        let [x, y] = d.find(Hit::Nib(nib));
+        assert!((0.0..=280.0).contains(&x) && (0.0..=300.0).contains(&y), "nib {nib:?} out of bounds: ({x}, {y})");
+    }
+    let [x, y] = d.find(Hit::Menu(Menu::Colors));
+    assert!((0.0..=280.0).contains(&x) && (0.0..=300.0).contains(&y), "color wheel trigger out of bounds: ({x}, {y})");
+}
+
+#[test]
+fn small_pan_within_overscan_reuses_ink_buffer() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [300.0, 300.0], [500.0, 320.0]);
+    d.wait(0.5);
+    let rev0 = d.app.scene.ink_rev;
+    // Small pan stays well inside the 160-unit overscan band.
+    d.app.scroll(600.0, 375.0, 0.0, -30.0);
+    d.wait(0.1);
+    assert_eq!(d.app.scene.ink_rev, rev0, "small pan within overscan should not rebuild scene.ink");
+    // Large pan outside the overscan band must rebuild.
+    d.app.scroll(600.0, 375.0, 0.0, -900.0);
+    d.wait(0.1);
+    assert!(d.app.scene.ink_rev > rev0, "pan past overscan must rebuild scene.ink");
+}
+
+#[test]
+fn undo_back_and_leave_cancel_active_gestures_without_panicking() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [520.0, 300.0]);
+    d.wait(2.0);
+    assert_eq!(d.ink(), 1);
+    // Select with lasso and start dragging (Live::Grab), then undo mid-drag.
+    d.press(Hit::Tool(Tool::Lasso));
+    d.path(Kind::Pen, &[[360.0, 260.0], [560.0, 260.0], [560.0, 340.0], [360.0, 340.0], [360.0, 260.0]]);
+    d.send(1, Kind::Pen, Phase::Down, 450.0, 300.0);
+    d.send(1, Kind::Pen, Phase::Move, 500.0, 340.0);
+    // Mid-grab undo must cancel the drag cleanly and undo the stroke without panicking.
+    d.app.undo();
+    d.send(1, Kind::Pen, Phase::Move, 540.0, 360.0);
+    d.send(1, Kind::Pen, Phase::Up, 540.0, 360.0);
+    d.wait(2.0);
+    assert_eq!(d.ink(), 0);
+
+    // Mid-stroke Back cancels the active stroke instead of leaving the note.
+    d.press(Hit::Tool(Tool::Pen));
+    d.send(1, Kind::Pen, Phase::Down, 400.0, 300.0);
+    d.send(1, Kind::Pen, Phase::Move, 480.0, 320.0);
+    assert!(d.app.back(), "Back consumes the active stroke");
+    assert!(d.app.note().is_some(), "note stays open when Back cancels an active stroke");
+    d.send(1, Kind::Pen, Phase::Up, 480.0, 320.0);
+    d.wait(0.2);
+    assert_eq!(d.ink(), 0);
+}
+
+#[test]
+fn clearing_a_text_box_restores_original_text_on_undo_and_undo_closes_typing() {
+    let mut d = Desk::new();
+    d.press(Hit::Tool(Tool::Words));
+    d.tap(420.0, 300.0);
+    d.write("2x + 3 = 7");
+    d.app.key('\n');
+    // Finish typing with Escape.
+    d.app.key('\u{1b}');
+    d.wait(0.2);
+    assert_eq!(d.words(), vec!["2x + 3 = 7\n"]);
+
+    // Re-open the box, clear all characters, and finish -> box disappears, Undo must restore original text!
+    d.tap(430.0, 310.0);
+    for _ in 0..20 {
+        d.app.key('\u{8}');
+    }
+    d.app.key('\u{1b}');
+    d.wait(0.2);
+    assert!(d.words().is_empty(), "cleared text box is removed");
+    d.app.undo();
+    d.wait(0.2);
+    assert_eq!(d.words(), vec!["2x + 3 = 7\n"], "undo after clearing restores original text");
+
+    // Re-open the box, edit, finish, then re-open and Undo (which swaps the box back): typing must close cleanly.
+    d.tap(430.0, 310.0);
+    d.write("x = 2");
+    d.app.key('\u{1b}');
+    d.wait(0.2);
+    d.tap(430.0, 310.0);
+    assert!(d.app.is_typing(), "typing is active");
+    d.app.undo();
+    d.wait(0.2);
+    assert!(!d.app.is_typing(), "undo that mutates the open words box closes typing cleanly");
+    assert_eq!(d.words(), vec!["2x + 3 = 7\n"]);
+}
+
+#[test]
+fn insert_space_preserves_later_premises_and_arrange_keeps_cross_page_strokes() {
+    use smartnotes::model::{Item, Note, Page, PageText, Point, Question, SpanText, PAGE_GAP, PAGE_H};
+    use smartnotes::theme::INK;
+    let page_step = PAGE_H + PAGE_GAP;
+
+    // 1. insert_space overflowing pages updates later questions' premise page/region/fingerprint
+    //    and moves loose items in the 1500..1514 bottom band to the next page.
+    let mut n = Note::blank(501, "premise shift", INK);
+    n.pages.push(Page::default());
+    n.pages[1].back = Some(77);
+    n.pages[1].text = Some(PageText {
+        spans: vec![SpanText {
+            text: "2x + 1 = 9".into(),
+            region: smartnotes::draw::rect(60.0, 120.0, 200.0, 32.0),
+        }],
+        fingerprint: 0x1234_5678,
+    });
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, 1200.0, 600.0, 260.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+    });
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, page_step + 100.0, 600.0, 260.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+    });
+    n.set_premise(1, 0).expect("set premise on page 1");
+    assert!(n.valid_premise(1).is_some());
+    // Loose item sitting at y = 1480 (so after +30 shift it lands at 1510, in 1500..1514).
+    let loose_id = n.place(Item::ink(
+        vec![Point { x: 100.0, y: 1480.0, r: 2.0 }, Point { x: 200.0, y: 1480.0, r: 2.0 }],
+        Nib::Ball,
+        INK,
+    ));
+    let pages_before = n.pages.len();
+    n.insert_space(0, 1100.0, 300.0, None, false);
+    assert!(n.pages.len() > pages_before, "overflow inserted a page");
+    assert!(n.valid_premise(1).is_some(), "premise on shifted later page must remain valid");
+    assert!(n.items()[loose_id].bounds.y >= page_step, "loose item moved cleanly to the next page, not stranded in gap");
+
+    // 2. arrange keeps cross-page question strokes attached when both pages move together.
+    let mut m = Note::blank(502, "cross page", INK);
+    m.pages.push(Page::default());
+    m.pages.push(Page::default());
+    m.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, page_step + 1200.0, 600.0, 500.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+    });
+    let mut cross = Item::ink(
+        vec![Point { x: 100.0, y: 2.0 * page_step + 80.0, r: 2.0 }, Point { x: 200.0, y: 2.0 * page_step + 80.0, r: 2.0 }],
+        Nib::Ball,
+        INK,
+    );
+    cross.question = Some(0);
+    let cid = m.place(cross);
+    // Drop page 0: pages 1 and 2 both shift up by 1 page.
+    m.arrange(&[Some(1), Some(2)]);
+    assert_eq!(m.items()[cid].question, Some(0), "cross-page stroke stays attached to its question");
 }

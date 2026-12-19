@@ -446,18 +446,22 @@ impl App {
         let full_ink = self.ink_stale
             || self.hint.is_some()
             || self.focus_fade.moving(self.now)
-            || self.ink_view.is_none_or(|(n, _)| n != self.notes[id].id);
+            || self.focus_fade.now(self.now) != self.ink_faded
+            || self.ink_view.is_none_or(|(n, _, _)| n != self.notes[id].id);
         if full_ink {
             self.draw_ink(id, &gap, paper);
-        } else if let Some((_, built)) = self.ink_view {
-            // The built layers hold exactly the strokes of the one view
-            // they were built for, so only an unchanged view can reuse
-            // them. Any camera move rebuilds the now-visible strokes in
-            // item order from the tessellation cache, whatever path the
-            // camera took here; morphing strokes tessellate live, so
-            // they rebuild even when the view stood still.
+        } else if let Some((_, built, built_scale)) = self.ink_view {
+            // The built layers hold every stroke overlapping `built` in item
+            // order. Panning inside the 160-unit overscan margin reuses them
+            // with zero CPU rebuild or GPU upload; crossing an edge, changing
+            // zoom, or morphing strokes rebuilds for the new grown view.
             let morphing = (0..self.notes[id].items().len()).any(|i| self.aid.morphing(i, self.now).is_some());
-            if morphing || built != wide {
+            let outside = built_scale != scale
+                || view.x < built.x
+                || view.y < built.y
+                || view.right() > built.right()
+                || view.bottom() > built.bottom();
+            if morphing || outside {
                 self.draw_ink(id, &gap, paper);
             }
         }
@@ -469,7 +473,7 @@ impl App {
             self.draw_word_hint(anchor);
         }
         self.draw_live_tip();
-        self.draw_premise_pick();
+        self.draw_premise_pick(&gap, paper);
         self.draw_aid(id, chrome);
         self.draw_chrome(id, chrome);
     }
@@ -560,8 +564,7 @@ impl App {
                     }
                 }
                 Body::Graph(g) => {
-                    let l = &mut self.scene.mid;
-                    g.draw(l, &mut self.scene.text, b, paper);
+                    self.aid.draw_graph_cached(&mut self.scene.mid, &mut self.scene.text, g, b, paper);
                 }
                 Body::Ink { .. } | Body::Link { .. } => {}
             }
@@ -618,9 +621,10 @@ impl App {
         let heard = self.playing.and_then(|(k, since)| Some((self.notes[id].clips.get(k)?.id, self.now - since)));
         // Lines shown typeset: their ink stays in the note but is not drawn.
         // A line mid-replay or mid-tidy keeps its ribbons until it settles.
-        let done = self.typeset_lines(id, heard, paper);
+        let done = self.typeset_lines(id, heard, paper, gap, &view);
         let skip: std::collections::HashSet<usize> = done.iter().flat_map(|d| d.pieces.iter().copied()).collect();
         let note_id = self.notes[id].id;
+        let note_rev = self.notes[id].rev();
         for (i, s) in self.notes[id].items().iter().enumerate().filter(|(_, s)| s.alive) {
             let Body::Ink { points, nib, color } = &s.body else { continue };
             let [x, y] = s.middle();
@@ -650,10 +654,16 @@ impl App {
                 let c = if hinted { PLUM } else { seen(*color, paper) };
                 (&mut ink, mix(c, paper, fade))
             };
-            // Finished strokes tessellate once; a hit reuses those shapes
-            // until the points, nib, colour or gap shift changes.
+            // Finished strokes tessellate once; an unchanged note revision
+            // avoids O(P) point comparison on pan/zoom/fade rebuilds.
             let key = (note_id, i);
-            if let Some(cached) = self.ink_cache.get(&key).filter(|hit| hit.nib == *nib && hit.color == c && hit.dy == dy && hit.points == *points) {
+            if let Some(cached) = self.ink_cache.get_mut(&key).filter(|hit| {
+                hit.nib == *nib
+                    && hit.color == c
+                    && hit.dy == dy
+                    && (hit.note_rev == note_rev || hit.points == *points)
+            }) {
+                cached.note_rev = note_rev;
                 layer.shapes.extend_from_slice(&cached.shapes);
                 continue;
             }
@@ -670,7 +680,7 @@ impl App {
                 &mut self.ink_cache,
                 &mut self.ink_cache_bytes,
                 key,
-                CachedInk { points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes },
+                CachedInk { note_rev, points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes },
                 bytes,
                 |c| c.bytes,
                 INK_LIMIT,
@@ -681,7 +691,8 @@ impl App {
             let dy = gap.shift(Some(d.q), d.x, d.baseline);
             crate::mathtext::draw(&mut ink, &mut self.scene.text, &d.lay, d.em, d.x, d.baseline + dy, c);
         }
-        self.ink_view = Some((note_id, view));
+        self.ink_faded = self.focus_fade.now(self.now);
+        self.ink_view = Some((note_id, view, scale));
         self.scene.ink = ink;
         self.scene.marker = marker;
         self.scene.ink_rev += 1;
@@ -691,9 +702,29 @@ impl App {
     /// The fully written lines of formatted questions, placed on their ink
     /// and sized to its height. Pieces still missing from a replay, or
     /// mid-tidy, keep their ribbons instead.
-    fn typeset_lines(&mut self, id: usize, heard: Option<(crate::model::Id, f64)>, paper: Rgba) -> Vec<DoneLine> {
+    fn typeset_lines(
+        &mut self,
+        id: usize,
+        heard: Option<(crate::model::Id, f64)>,
+        paper: Rgba,
+        gap: &Gap,
+        view: &Rect,
+    ) -> Vec<DoneLine> {
         let mut done = Vec::new();
-        let questions: Vec<usize> = self.notes[id].alive().filter(|&q| self.notes[id].formatted(q)).collect();
+        let questions: Vec<usize> = self.notes[id]
+            .alive()
+            .filter(|&q| {
+                if !self.notes[id].formatted(q) {
+                    return false;
+                }
+                let mut f = self.notes[id].questions[q].frame;
+                f.y += gap.shift(Some(q), f.x, f.y);
+                if gap.q == Some(q) {
+                    f.h += gap.by;
+                }
+                f.grow(48.0).overlaps(view)
+            })
+            .collect();
         for q in questions {
             // The rows come from the note's cache, so a formatted question
             // is grouped once per revision, not twice per frame.
@@ -849,6 +880,7 @@ impl App {
         if q >= n.questions.len() {
             return;
         }
+        let frame0_y = n.questions[q].frame.y;
         let mut f = n.questions[q].frame;
         f.y += gap.shift(Some(q), f.x, f.y);
         let hinted = gap.q == Some(q);
@@ -903,9 +935,10 @@ impl App {
         let black = seen(INK, paper);
         let edge = if printed { mix(black, PAPER, 0.62) } else { black };
         let tone = |c: Rgba| mix(c, paper, fade);
-        let moved = |i: usize| match self.hint {
+        let hint = self.hint;
+        let moved = |i: usize| match hint {
             Some((hq, hl)) if hinted && hq == q && i > hl => gap.by,
-            _ => f.y - n.questions[q].frame.y,
+            _ => f.y - frame0_y,
         };
         let t = self.solved.get(&q).map(|s| self.now - s);
         let ease = |from: f64, len: f64| {
@@ -1080,7 +1113,7 @@ impl App {
                 let Some(mark) = mark else { continue };
                 let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
-                self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0, c);
+                self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0 + moved(i), c);
             }
         }
 
@@ -1099,7 +1132,8 @@ impl App {
                 // Feedback stays reachable after the tools tuck away.
                 for (i, line) in lines.iter().enumerate() {
                     let right = wide.get(i).copied().unwrap_or(line.right);
-                    let r = rect(line.left - 16.0, line.top - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
+                    let my = moved(i);
+                    let r = rect(line.left - 16.0, line.top + my - 4.0, (right - line.left) + 48.0, (line.bottom - line.top) + 8.0);
                     self.hit(c.to_screen(r), Hit::LiveStep(q, i));
                 }
             }
@@ -1107,8 +1141,10 @@ impl App {
             // the question's premise. Registered last so it wins where
             // it overlaps a line above the ink; a pen that moves still
             // writes. Rows outside the frame are never offered.
+            let frame_shift = f.y - self.notes[id].questions[q].frame.y;
             for (si, abs) in &print_rows {
-                self.hit(c.to_screen(abs.grow(6.0)), Hit::PrintLine(q, *si));
+                let shifted = rect(abs.x, abs.y + frame_shift, abs.w, abs.h);
+                self.hit(c.to_screen(shifted.grow(6.0)), Hit::PrintLine(q, *si));
             }
         }
     }
@@ -1117,25 +1153,29 @@ impl App {
     /// visible, and a tapped printed row gets its choice: use it as the
     /// premise, or remove the premise already bound to that row. Neither
     /// outline is a verdict colour: print is not student work.
-    fn draw_premise_pick(&mut self) {
+    fn draw_premise_pick(&mut self, gap: &Gap, paper: Rgba) {
         let Screen::Note(i) = self.screen else { return };
         if self.reading {
             return;
         }
         let cam = self.camera;
+        let ink = seen(TEXT, paper);
+        let muted = seen(SOFT, paper);
         // Outlines for every bound premise in the open note.
         let bound: Vec<(usize, Rect)> = self.notes[i]
             .alive()
             .filter_map(|q| self.notes[i].valid_premise(q).map(|p| (q, p.region)))
             .collect();
         let l = &mut self.scene.over;
-        for (_, region) in &bound {
+        for (q, region) in &bound {
+            let dy = gap.shift(Some(*q), region.x, region.y);
+            let shifted = rect(region.x, region.y + dy, region.w, region.h);
             l.round(
-                region.grow(3.0),
+                shifted.grow(3.0),
                 5.0,
                 2.0,
                 alpha(PAPER, 0.0),
-                alpha(SOFT, 0.9),
+                alpha(muted, 0.9),
             );
         }
         let Some((q, span)) = self.premise_pick else {
@@ -1169,20 +1209,22 @@ impl App {
             self.dirty = true;
             return;
         };
+        let dy = gap.shift(Some(q), abs.x, abs.y);
+        let shifted = rect(abs.x, abs.y + dy, abs.w, abs.h);
         let l = &mut self.scene.over;
-        l.round(abs.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), alpha(PLUM, 1.0));
+        l.round(shifted.grow(3.0), 5.0, 2.5, alpha(PAPER, 0.0), alpha(PLUM, 1.0));
         let (label, hit) = if is_premise {
             ("Remove premise", Hit::DropPremise(q))
         } else {
             ("Use as premise", Hit::UsePremise(q))
         };
-        let baseline = abs.bottom() + 30.0;
+        let baseline = shifted.bottom() + 30.0;
         let end = {
             let t = &mut self.scene.text;
-            l.text(t, Face::SemiBold, 19.0, abs.x, baseline, TEXT, label)
+            l.text(t, Face::SemiBold, 19.0, shifted.x, baseline, ink, label)
         };
-        l.fill(rect(abs.x, baseline + 5.0, end - abs.x, 1.5), SOFT);
-        let r = cam.to_screen(rect(abs.x - 8.0, baseline - 20.0, end - abs.x + 16.0, 32.0));
+        l.fill(rect(shifted.x, baseline + 5.0, end - shifted.x, 1.5), muted);
+        let r = cam.to_screen(rect(shifted.x - 8.0, baseline - 20.0, end - shifted.x + 16.0, 32.0));
         self.hit(r, hit);
     }
 
@@ -1212,6 +1254,8 @@ impl App {
             ),
             _ => (false, PAPER),
         };
+        let ink = seen(TEXT, paper);
+        let muted = seen(SOFT, paper);
         let t = &mut self.scene.text;
         let lines = t.wrap(Face::Regular, 21.0, &text, w);
         let l = &mut self.scene.over;
@@ -1226,8 +1270,8 @@ impl App {
                 let t = &mut app.scene.text;
                 let l = &mut app.scene.over;
                 let face = if bold { Face::SemiBold } else { Face::Regular };
-                let end = l.text(t, face, 18.0, bx, baseline, alpha(TEXT, k), label);
-                l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(SOFT, k));
+                let end = l.text(t, face, 18.0, bx, baseline, alpha(ink, k), label);
+                l.fill(rect(bx, baseline + 4.0, end - bx, 1.0), alpha(muted, k));
                 let r = app.camera.to_screen(rect(bx - 6.0, baseline - 17.0, end - bx + 12.0, 26.0));
                 app.hit(r, hit);
                 end
@@ -1263,18 +1307,18 @@ impl App {
                     yy += 14.0;
                     for line in &dest {
                         yy += 21.0;
-                        l.text(t, Face::SemiBold, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::SemiBold, 18.0, x, yy, alpha(ink, k), line.trim_end());
                     }
                     for line in &model_rows {
                         yy += 21.0;
-                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::Regular, 16.0, x, yy, alpha(ink, k), line.trim_end());
                     }
                     for line in &rows {
                         yy += 21.0;
-                        l.text(t, Face::Regular, 16.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::Regular, 16.0, x, yy, alpha(ink, k), line.trim_end());
                     }
                     yy += 16.0;
-                    l.text(t, Face::Regular, 15.0, x, yy, alpha(SOFT, k), "Only the step above is sent.");
+                    l.text(t, Face::Regular, 15.0, x, yy, alpha(muted, k), "Only the step above is sent.");
                     yy += 30.0;
                     let end = button(self, x, yy, "Send", true, Hit::ExplainSend);
                     button(self, end + 40.0, yy, "Cancel", false, Hit::ExplainCancel);
@@ -1283,7 +1327,7 @@ impl App {
                     yy += 18.0;
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(SOFT, k), &format!("Asking {host}…"));
+                    l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(muted, k), &format!("Asking {host}…"));
                 }
                 Some(ExplainUi::Done(text)) => {
                     let t = &mut self.scene.text;
@@ -1294,18 +1338,18 @@ impl App {
                     yy += 16.0;
                     // The model's words, labelled as its own and kept apart
                     // from the checker's witness above.
-                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(TEXT, k), "From the explainer - may be wrong:");
+                    l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(ink, k), "From the explainer - may be wrong:");
                     yy += 28.0;
                     for line in &rows {
                         yy += 24.0;
-                        l.text(t, Face::Regular, 18.0, x, yy, alpha(TEXT, k), line.trim_end());
+                        l.text(t, Face::Regular, 18.0, x, yy, alpha(ink, k), line.trim_end());
                     }
                 }
                 Some(ExplainUi::Failed(error)) => {
                     yy += 18.0;
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
-                    l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(SOFT, k), &error.message());
+                    l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(muted, k), &error.message());
                 }
             }
         }
@@ -1464,20 +1508,24 @@ impl App {
         // Only the page's picture number is needed here; cloning the page
         // would copy its whole text layer on every frame.
         let Some(back) = n.pages.get(page).map(|p| p.back) else { return };
-        let pictures: Vec<(u64, Rect)> = n
-            .live_items()
-            .filter_map(|s| match s.body {
-                Body::Picture(id) => Some((id, s.bounds)),
-                _ => None,
-            })
-            .chain(back.map(|b| (b, page_rect(page))))
-            .collect();
         let template = n.template;
         if n.locked && !ui {
             let l = &mut self.scene.under;
             l.fill(r, LINE);
             icon(&mut self.scene.mid, LOCK, r.x + r.w / 2.0, r.y + r.h / 2.0, (r.w / 60.0).min(1.8), TEXT);
             return;
+        }
+        let pr = page_rect(page);
+        let mut pictures: Vec<(u64, Rect)> = Vec::new();
+        if let Some(b) = back {
+            pictures.push((b, pr));
+        }
+        for s in n.live_items() {
+            if let Body::Picture(id) = s.body {
+                if s.bounds.overlaps(&pr) {
+                    pictures.push((id, s.bounds));
+                }
+            }
         }
         let s = &mut self.scene;
         let l = if ui { &mut s.ui } else { &mut s.under };
@@ -1486,8 +1534,8 @@ impl App {
         if back.is_none() && r.w > 100.0 {
             rule(l, r, template, k, paper);
         }
-        for (id, b) in pictures.into_iter().rev() {
-            let b = rect(r.x + b.x * k, r.y + (b.y - page_rect(page).y) * k, b.w * k, b.h * k);
+        for (id, b) in pictures {
+            let b = rect(r.x + b.x * k, r.y + (b.y - pr.y) * k, b.w * k, b.h * k);
             if !b.overlaps(&r) {
                 continue;
             }
@@ -1500,14 +1548,26 @@ impl App {
                 s.pictures.push((id, c, uv));
             }
         }
-        let ink: Vec<Mark> = self
-            .mini_ink(i, page, r.w)
-            .iter()
-            .filter(|m| m.a[1].max(m.a[3]) < r.h - 1.0 && m.a[1].min(m.a[3]) > 0.0 && m.a[0].max(m.a[2]) < r.w && m.a[0].min(m.a[2]) > 0.0)
-            .copied()
-            .collect();
+        let key = (self.notes[i].id, page);
+        let owned = match self.mini_ink(i, page, r.w) {
+            std::borrow::Cow::Owned(v) => Some(v),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let marks: &[Mark] = match &owned {
+            Some(v) => v,
+            None => &self.minis[&key].ink,
+        };
         let l = if ui { &mut self.scene.ui } else { &mut self.scene.mid };
-        l.stamp(&ink, r.x, r.y);
+        for m in marks {
+            if m.a[1].max(m.a[3]) < r.h - 1.0 && m.a[1].min(m.a[3]) > 0.0 && m.a[0].max(m.a[2]) < r.w && m.a[0].min(m.a[2]) > 0.0 {
+                let mut shifted = *m;
+                shifted.a[0] += r.x;
+                shifted.a[1] += r.y;
+                shifted.a[2] += r.x;
+                shifted.a[3] += r.y;
+                l.shapes.push(shifted);
+            }
+        }
     }
 }
 

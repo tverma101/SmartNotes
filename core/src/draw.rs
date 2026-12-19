@@ -304,6 +304,27 @@ impl Default for Text {
 }
 
 impl Text {
+    /// Metrics-only text helper (no 1 MiB raster atlas) for off-thread layout
+    /// such as clean-copy PDF generation.
+    pub(crate) fn metrics_only() -> Self {
+        font_of(Face::Regular);
+        font_of(Face::SemiBold);
+        Text {
+            advances: RefCell::new(HashMap::new()),
+            kerns: RefCell::new(HashMap::new()),
+            fits: RefCell::new(HashMap::new()),
+            glyphs: HashMap::new(),
+            pixels: Vec::new(),
+            changed: false,
+            spilled: false,
+            drawn: Vec::new(),
+            record: false,
+            x: 0,
+            y: 0,
+            row: 0,
+        }
+    }
+
     /// Advance width, ink above the baseline and ink below it for one glyph,
     /// in em units (one unit is the font size). None when the font has no
     /// such glyph, so callers can refuse instead of drawing a stand-in.

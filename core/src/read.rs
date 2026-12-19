@@ -109,6 +109,21 @@ impl Scheduler {
         std::mem::take(&mut self.jobs)
     }
 
+    /// Drops all cached fingerprints for a destroyed note so closed/deleted
+    /// notes do not accumulate unboundedly across a long session.
+    pub(crate) fn forget_note(&mut self, id: Id) {
+        self.seen.retain(|(nid, _), _| *nid != id);
+        self.emitted.retain(|(nid, _), _| *nid != id);
+        self.premises.retain(|(nid, _), _| *nid != id);
+        self.jobs.retain(|j| j.note != id);
+        if self.due.is_some_and(|(nid, _)| nid == id) {
+            self.due = None;
+        }
+        if self.open == Some(id) {
+            self.open = None;
+        }
+    }
+
     /// Opening saved work schedules fresh checks of its handwritten questions.
     pub(crate) fn reopen(&mut self, note: &Note, now: f64) {
         self.open = Some(note.id);

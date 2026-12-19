@@ -286,7 +286,11 @@ impl App {
                     // The rows are grouped by revision, so a moved stroke
                     // must move its row too, or the marks lag the drag.
                     let items = n.items_ink_mut();
-                    moved.into_iter().for_each(|(i, item)| items[i] = item);
+                    moved.into_iter().for_each(|(i, item)| {
+                        if let Some(slot) = items.get_mut(i) {
+                            *slot = item;
+                        }
+                    });
                     n.unsaved = true;
                 }
                 self.ink_stale = true;
@@ -376,10 +380,22 @@ impl App {
             let items = n.items_ink_mut();
             match live {
                 Live::Erase { gone, made, .. } => {
-                    gone.iter().for_each(|&i| items[i].alive = true);
-                    made.iter().for_each(|&i| items[i].alive = false);
+                    gone.iter().for_each(|&i| {
+                        if let Some(it) = items.get_mut(i) {
+                            it.alive = true;
+                        }
+                    });
+                    made.iter().for_each(|&i| {
+                        if let Some(it) = items.get_mut(i) {
+                            it.alive = false;
+                        }
+                    });
                 }
-                Live::Grab { before, .. } => before.into_iter().for_each(|(i, b)| items[i] = b),
+                Live::Grab { before, .. } => before.into_iter().for_each(|(i, b)| {
+                    if let Some(it) = items.get_mut(i) {
+                        *it = b;
+                    }
+                }),
                 _ => {}
             }
         }
@@ -441,7 +457,9 @@ impl App {
                 }
             }
             Live::Grab { before, .. } => {
-                if before.iter().any(|(i, b)| n.items()[*i] != *b) {
+                if before.iter().all(|(i, _)| *i < n.items().len())
+                    && before.iter().any(|(i, b)| n.items()[*i] != *b)
+                {
                     n.record(Undo::Swap(before));
                     n.adopt();
                     self.ink_changed();
@@ -760,12 +778,17 @@ impl App {
 
     pub(crate) fn finish_words(&mut self, k: usize, was: Option<Box<Item>>, empty: bool) {
         let Some(n) = self.note_mut() else { return };
+        if k >= n.items().len() {
+            return;
+        }
         match was {
             None if empty => n.items_mut()[k].alive = false,
             None => n.record(Undo::Flip(vec![k])),
-            Some(_) if empty => {
+            Some(w) if empty => {
+                // Keep the original item in the Swap entry so Undo restores the
+                // text that was cleared rather than reviving an empty box.
                 n.items_mut()[k].alive = false;
-                n.record(Undo::Flip(vec![k]));
+                n.record(Undo::Swap(vec![(k, *w)]));
             }
             Some(w) if *w != n.items()[k] => {
                 let mut swap = vec![(k, *w)];
