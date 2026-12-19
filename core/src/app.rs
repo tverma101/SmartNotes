@@ -5889,10 +5889,16 @@ impl App {
         }
     }
 
-    /// The corrected line the checker's own evidence names, when it names
-    /// one and the corrected claim is itself proved. The left side stays
-    /// exactly as written, and a correction that opens with `+` loses it.
+    /// The proved correction for a wrong claim: the checker's own evidence
+    /// first, then a differentiated candidate. Every answer is proved again.
     fn correction(&self, current: &str, c: &Counterexample) -> Option<String> {
+        self.evidence_correction(current, c)
+            .or_else(|| crate::math::proved_correction(current))
+    }
+
+    /// A correction built only from evidence that names the whole written
+    /// side, proved again before it is shown.
+    fn evidence_correction(&self, current: &str, c: &Counterexample) -> Option<String> {
         let number = |v: crate::math::Rational| {
             if v.denom() == 1 {
                 v.numer().to_string()
@@ -7278,17 +7284,19 @@ mod tests {
         for (line, fixed) in [
             ("d/dx (2^x) = 2^x", "d/dx (2^x) = 2^x*ln(2)"),
             ("int_0^1 x^2 dx = 1/2", "int_0^1 x^2 dx = 1/3"),
+            ("d/dx (e^(2x)) = e^(2x)", "d/dx (e^(2x)) = 2e^(2x)"),
+            ("d/dx (sin(2x)) = cos(2x)", "d/dx (sin(2x)) = 2cos(2x)"),
+            ("d/dx (x^2 sin(x)) = 2x cos(x)", "d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"),
+            ("int x dx = x^2 + C", "int x dx = x^2/2 + C"),
         ] {
             let (_, answer) = app.state_message(&wrong(line), None, Some(line));
             assert_eq!(answer.as_deref(), Some(fixed), "{line}");
             assert!(!answer.unwrap().contains("= +"), "no correction starts with a leading plus");
         }
-        // Only a point value is known: `at x = 0 the derivative is 2` says
-        // nothing about the rest of the side, so nothing is written back.
-        for line in ["d/dx (e^(2x)) = e^(2x)", "d/dx (sin(2x)) = cos(2x)"] {
-            let (_, answer) = app.state_message(&wrong(line), None, Some(line));
-            assert_eq!(answer, None, "{line}");
-        }
+        // Nothing whole is known or can be rebuilt here: no answer.
+        let line = "int sin(x) dx = cos(x)";
+        let (_, answer) = app.state_message(&wrong(line), None, Some(line));
+        assert_eq!(answer, None, "{line}");
     }
 
     #[test]
