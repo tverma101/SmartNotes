@@ -4,7 +4,9 @@
 //! become a specific hint. No repair is invented, and an unsolved case falls
 //! back to a generic "check this step".
 
-use crate::math::{check_step, is_discrete_claim, one_unknown, rewrite, rewrite_with_map, Step};
+use crate::math::{
+    check_step, is_discrete_claim, is_self_contained, one_unknown, rewrite, rewrite_with_map, Step,
+};
 
 const MAX_EDITS: usize = 512;
 
@@ -71,6 +73,9 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     // A box that writes one name, a letter or theta, is proved as `x`.
     // Normalize the pair here too, or a wrong written step gets no repair.
     // The map puts a repair back into the student's original spelling.
+    // A claim such as an integral or limit is judged on its own. Its
+    // question is fixed, so a repair may only change the answer side.
+    let answer_only = is_self_contained(previous) || is_self_contained(current);
     let original_current = current;
     let normalized = normalized_pair(previous, current);
     let (previous, current, map) = match &normalized {
@@ -85,9 +90,13 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
         return None;
     }
     let chars: Vec<char> = current.chars().collect();
+    let answer_at = chars.iter().rposition(|c| *c == '=').map_or(0, |i| i + 1);
     let previous_numbers = numbers(previous);
     let mut best: Option<(u8, Repair)> = None;
     for edit in edits(&chars, &previous_numbers) {
+        if answer_only && edit.start < answer_at {
+            continue;
+        }
         let line = apply(&chars, &edit);
         if line == current || check_step(previous, &line) != Step::Right {
             continue;
@@ -313,6 +322,26 @@ mod tests {
         assert_eq!((r.from.as_str(), r.to.as_str()), ("15", "14"));
         let r = repair("2x=8", "x=8");
         assert_eq!((r.from.as_str(), r.to.as_str()), ("8", "4"));
+    }
+
+    #[test]
+    fn a_claim_repair_keeps_its_question() {
+        for (previous, current, question) in [
+            ("int_0^1 x^2 dx = 1/3", "int_0^1 x^3 dx = 1/3", "int_0^1 x^3 dx"),
+            ("lim_{x->2} x^2 = 4", "lim_{x->0} x^2 = 4", "lim_{x->0} x^2"),
+            ("sin(pi/6) = 1/2", "sin(pi/6) = sqrt(3)/2", "sin(pi/6)"),
+            ("sum_{n=1}^10 n = 55", "sum_{n=1}^10 n = 45", "sum_{n=1}^10 n"),
+        ] {
+            assert!(is_self_contained(current), "{current} is a claim");
+            match hint(previous, current) {
+                Some(Hint::Repair(r)) => {
+                    let fixed = r.apply(current).expect("the repair splices");
+                    assert!(fixed.starts_with(question), "{current} -> {fixed} kept {question}");
+                    assert_eq!(check_step(previous, &fixed), Step::Right, "{fixed} is proved");
+                }
+                other => panic!("{current} got {other:?}, not a proved answer repair"),
+            }
+        }
     }
 
     #[test]
