@@ -9572,3 +9572,131 @@ fn one_sided_unit_lines_do_not_reach_algebra() {
         );
     }
 }
+
+// ---- verdict oracle ----
+
+/// A small deterministic die, so a failure is reproducible.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn up_to(&mut self, n: u64) -> u64 {
+        self.roll() % n
+    }
+}
+
+/// A random polynomial in `x`, as written text.
+fn dice_poly(r: &mut Dice) -> String {
+    let terms = 1 + r.up_to(3) as usize;
+    let mut s = String::new();
+    for k in 0..terms {
+        let c = 1 + r.up_to(5);
+        let term = match r.up_to(3) {
+            0 => format!("{c}"),
+            1 => format!("{c}x"),
+            _ => format!("{c}x^{}", 2 + r.up_to(2)),
+        };
+        if k == 0 {
+            s.push_str(&term);
+        } else if r.up_to(2) == 0 {
+            s.push_str(" + ");
+            s.push_str(&term);
+        } else {
+            s.push_str(" - ");
+            s.push_str(&term);
+        }
+    }
+    s
+}
+
+/// The exact value of one side at `at`, or None where it is undefined.
+fn point_value(side: &str, at: Rational) -> Option<Rational> {
+    let e = parse(side).ok()?;
+    let f = super::algebra::RationalFunction::from_expr(&e).ok()?;
+    let d = f.denominator.evaluate(at)?;
+    if d.is_zero() {
+        return None;
+    }
+    if f.exclusions.iter().any(|p| p.evaluate(at).is_none_or(|v| v.is_zero())) {
+        return None;
+    }
+    f.numerator.evaluate(at)?.over(d)
+}
+
+/// Whether `line` is true at `at`: both sides defined and equal.
+fn point_sat(line: &str, at: Rational) -> bool {
+    let Some((l, r)) = line.split_once('=') else { return false };
+    matches!((point_value(l, at), point_value(r, at)), (Some(a), Some(b)) if a == b)
+}
+
+/// Points to probe. Zero and both signs, whole and fractional.
+fn probes() -> Vec<Rational> {
+    let mut v: Vec<Rational> = (-4..=4).map(Rational::from_int).collect();
+    for (n, d) in [(1, 2), (-1, 2), (1, 3), (5, 4)] {
+        v.push(Rational::new(n, d).unwrap());
+    }
+    v
+}
+
+/// Random equation pairs, checked against pointwise truth: a Right verdict
+/// must never disagree at a probed point (a false green), and a Wrong
+/// verdict's named witness must really satisfy one line and not the other.
+/// This compares two paths - solution-set comparison against evaluation -
+/// so it catches a checker that proves the wrong thing.
+#[test]
+fn random_steps_agree_with_pointwise_truth() {
+    let mut r = Dice(0x0dd_ba11_cafe_f00d);
+    let at = probes();
+    let (mut right, mut wrong, mut other) = (0u32, 0u32, 0u32);
+    for _ in 0..2000 {
+        let (l, q) = (dice_poly(&mut r), dice_poly(&mut r));
+        let previous = format!("{l} = {q}");
+        let k = 1 + r.up_to(4);
+        let c = r.up_to(5);
+        let current = match r.up_to(10) {
+            // Same equation, written differently.
+            0 => format!("{q} = {l}"),
+            1 => format!("{l} + {k} = {q} + {k}"),
+            2 => format!("{k}({l}) = {k}({q})"),
+            3 => format!("{l}/{k} = {q}/{k}"),
+            4 => format!("{q} + 0 = {l}"),
+            // Planted traps.
+            5 => format!("(x - {c})({l}) = (x - {c})({q})"),
+            6 => format!("({l})/x = ({q})/x"),
+            7 => format!("({l})^2 = ({q})^2"),
+            8 => format!("-({l}) = {q}"),
+            _ => format!("{l} + {k} = {q}"),
+        };
+        match check_step(&previous, &current) {
+            Step::Right => {
+                right += 1;
+                for &p in &at {
+                    assert_eq!(
+                        point_sat(&previous, p),
+                        point_sat(&current, p),
+                        "false green at x = {p:?}: {previous:?} -> {current:?}"
+                    );
+                }
+            }
+            Step::Wrong { counterexample } => {
+                wrong += 1;
+                if let Some(('x', p)) = counterexample.values.first() {
+                    assert_ne!(
+                        point_sat(&previous, *p),
+                        point_sat(&current, *p),
+                        "bogus witness x = {p:?}: {previous:?} -> {current:?}"
+                    );
+                }
+            }
+            _ => other += 1,
+        }
+    }
+    // The oracle must actually have judged something, not just greyed.
+    assert!(right > 100, "only {right} Right verdicts: right={right} wrong={wrong} other={other}");
+    assert!(wrong > 100, "only {wrong} Wrong verdicts: right={right} wrong={wrong} other={other}");
+}
