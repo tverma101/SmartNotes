@@ -722,15 +722,26 @@ impl Symbolic {
                 rational: Rational::ZERO,
                 logs: group.logs,
             };
-            if scalar.normalize().is_err() || scalar.logs.len() != 1 {
+            if scalar.normalize().is_err() {
+                rest.extend(group.original);
+                continue;
+            }
+            if scalar.logs.is_empty() && scalar.rational.is_zero() {
+                continue;
+            }
+            if scalar.logs.len() != 1 || !scalar.rational.is_zero() {
                 rest.extend(group.original);
                 continue;
             }
             let (constant, coefficient) = scalar.logs.remove(0);
             let coeff = match &group.coeff {
-                Some(function) => function
-                    .mul(&RationalFunction::constant(coefficient))
-                    .unwrap_or_else(|_| RationalFunction::constant(Rational::ZERO)),
+                Some(function) => match function.mul(&RationalFunction::constant(coefficient)) {
+                    Ok(scaled) => scaled,
+                    Err(_) => {
+                        rest.extend(group.original);
+                        continue;
+                    }
+                },
                 None => RationalFunction::constant(coefficient),
             };
             rest.push(Term {
@@ -1170,7 +1181,14 @@ fn linear_scalar(expr: &Expr) -> Option<(LogScalar, LogScalar)> {
             Some((aslope.scale(inverse).ok()?, aconstant.scale(inverse).ok()?))
         }
         Expr::Pow(base, by) => match by {
-            0 => Some((LogScalar::zero(), LogScalar::rational(Rational::ONE))),
+            0 => {
+                let (slope, mut constant) = linear_scalar(base)?;
+                constant.normalize().ok()?;
+                if !slope.is_zero() || constant.is_zero() {
+                    return None;
+                }
+                Some((LogScalar::zero(), LogScalar::rational(Rational::ONE)))
+            }
             1 => linear_scalar(base),
             _ => {
                 let (slope, constant) = linear_scalar(base)?;

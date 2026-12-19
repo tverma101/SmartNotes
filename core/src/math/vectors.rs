@@ -220,14 +220,29 @@ fn parenthesised_claim(text: &str) -> bool {
     let Some(close) = text[open..].find(')').map(|at| open + at) else {
         return false;
     };
+    let after = text[close + 1..].trim_start();
+    let Some(next) = after.chars().next() else {
+        return false;
+    };
     if !matches!(
-        text[close + 1..].trim_start().chars().next(),
-        Some('=' | '+' | '-' | '*' | '.' | 'x' | '×' | '−' | '–' | '^' | '|')
+        next,
+        '=' | '+' | '-' | '*' | '.' | 'x' | '×' | '−' | '–' | '^' | '|'
     ) {
         return false;
     }
     let inner = &text[open..=close];
-    inner.contains(',') && vector(inner).is_ok()
+    if !inner.contains(',') || vector(inner).is_err() {
+        return false;
+    }
+    // A bare parenthesised tuple on the left of `=` with no vector operator
+    // belongs to the vector lane only when the right side also parses as a
+    // vector (e.g. `(1, 2) = (3, 4)`), so reversed coordinate claims such as
+    // `(3, 4) = midpoint((1, 2), (5, 6))` or `(3/2, 2) = (1.5, 2)` reach the
+    // coordinate lane instead of failing here.
+    if next == '=' && prefix.is_empty() && right_side(&after[1..]).is_err() {
+        return false;
+    }
+    true
 }
 
 fn wrong_component(index: usize, actual: Rational, claimed: Rational) -> MethodCheck {
@@ -344,8 +359,8 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
         }
         Some('+') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) {
                 return Err(StepError::UnsupportedVector);
             }
             if first.parts.len() != other.parts.len() {
@@ -366,8 +381,8 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 return Err(StepError::UnsupportedVector);
             }
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) || !other.paren {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) || !other.paren {
                 return Err(StepError::UnsupportedVector);
             }
             if first.parts.len() != other.parts.len() {
@@ -393,8 +408,8 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
         }
         Some('.') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != other.parts.len() {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != other.parts.len() {
                 return Err(StepError::UnsupportedVector);
             }
             same_shape(&first, &other)?;
@@ -421,8 +436,8 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
         }
         Some('x') | Some('\u{d7}') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != 3 || other.parts.len() != 3 {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != 3 || other.parts.len() != 3 {
                 return Err(StepError::UnsupportedVector);
             }
             same_shape(&first, &other)?;

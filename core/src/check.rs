@@ -129,6 +129,7 @@ pub struct CheckCache {
 
 const MAX_CACHED_STEPS: usize = 4096;
 const MAX_CACHED_CLAIMS: usize = 2048;
+const MAX_CACHED_FLAGS: usize = 4096;
 
 impl CheckCache {
     pub fn new() -> Self {
@@ -143,6 +144,11 @@ impl CheckCache {
     /// Lookups that ran the checker.
     pub fn misses(&self) -> usize {
         self.misses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flags_len(&self) -> usize {
+        self.flags.len()
     }
 }
 
@@ -159,12 +165,9 @@ const COORD: u32 = 1 << 9;
 const DIVISION: u32 = 1 << 10;
 const TAYLOR: u32 = 1 << 11;
 const SERIES: u32 = 1 << 12;
-const SEQUENCE_LIST: u32 = 1 << 13;
 const SEQUENCE_CLAIM: u32 = 1 << 14;
-const STATS_DATA: u32 = 1 << 15;
 const STATS_CLAIM: u32 = 1 << 16;
 const APPLICATION: u32 = 1 << 17;
-const DISCRETE_DEFINITION: u32 = 1 << 18;
 const DISCRETE_SET: u32 = 1 << 19;
 const DISCRETE_CLAIM: u32 = 1 << 20;
 const BOUNDED: u32 = 1 << 21;
@@ -174,9 +177,6 @@ const RADICAL: u32 = 1 << 24;
 const CONSTANT: u32 = 1 << 25;
 const PERCENT: u32 = 1 << 26;
 fn line_flags(line: &str) -> u32 {
-    let stats = StatsScope::new(&[line]);
-    let discrete = DiscreteScope::new(&[line]);
-    let sequence = SequenceScope::new(&[line]);
     let mut flags = 0;
     for (bit, found) in [
         (UNIT, is_unit_claim(line)),
@@ -192,12 +192,9 @@ fn line_flags(line: &str) -> u32 {
         (DIVISION, is_division_claim(line)),
         (TAYLOR, is_taylor_claim(line)),
         (SERIES, is_series_claim(line)),
-        (SEQUENCE_LIST, sequence.is_list(0)),
         (SEQUENCE_CLAIM, is_sequence_claim(line)),
-        (STATS_DATA, stats.is_declaration(0)),
         (STATS_CLAIM, is_stats_claim(line)),
         (APPLICATION, is_application_claim(line)),
-        (DISCRETE_DEFINITION, discrete.is_definition(0)),
         (DISCRETE_SET, is_discrete_set_claim(line)),
         (DISCRETE_CLAIM, is_discrete_claim(line)),
         (BOUNDED, is_bounded_trig_equation(line)),
@@ -221,6 +218,9 @@ fn cached_flags(cache: &mut Option<&mut CheckCache>, line: &str) -> u32 {
         return *flags;
     }
     let flags = line_flags(line);
+    if cache.flags.len() >= MAX_CACHED_FLAGS {
+        cache.flags.clear();
+    }
     cache.flags.insert(line.to_string(), flags);
     flags
 }
@@ -295,13 +295,13 @@ fn cached_line(
 /// for proof and keeps the written name in evidence; two names keep their
 /// written spelling exactly (see `math::unknown`).
 pub fn check(lines: &[&str]) -> Derivation {
-    check_inner_with_deps(lines, None).0
+    check_inner_with_deps(lines, None, None).0
 }
 
 /// Like [`check`], reusing results in `cache` for lines and steps already
 /// seen. The derivation is identical either way.
 pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
-    check_inner_with_deps(lines, Some(cache)).0
+    check_inner_with_deps(lines, Some(cache), None).0
 }
 
 /// Like [`check`], plus for each line the exact set of other line indices
@@ -315,7 +315,14 @@ pub fn check_with_cache(lines: &[&str], cache: &mut CheckCache) -> Derivation {
 /// cannot drift from the verdicts; [`check`] discards them and reports
 /// exactly the derivation it always has.
 pub fn check_with_deps(lines: &[&str]) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    check_inner_with_deps(lines, None)
+    check_inner_with_deps(lines, None, None)
+}
+
+/// Like [`check_with_cache`], for callers (such as typed text boxes) that have
+/// already run `QuantityScope` over the full box with all reserved names and
+/// must not re-discover scalar quantities from a filtered sub-slice.
+pub(crate) fn check_with_cache_no_quantities(lines: &[&str], cache: &mut CheckCache) -> Derivation {
+    check_inner_with_deps(lines, Some(cache), Some(QuantityScope::default())).0
 }
 
 /// Like [`check_with_deps`], reusing results in `cache`. The derivation
@@ -324,7 +331,7 @@ pub fn check_with_cache_and_deps(
     lines: &[&str],
     cache: &mut CheckCache,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    check_inner_with_deps(lines, Some(cache))
+    check_inner_with_deps(lines, Some(cache), None)
 }
 
 /// The quantity and trig scope for a box, with names owned by the other
@@ -343,11 +350,12 @@ fn quantity_scope(lines: &[&str]) -> QuantityScope {
 fn check_inner_with_deps(
     lines: &[&str],
     cache: Option<&mut CheckCache>,
+    quantities: Option<QuantityScope>,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
     let Some(unknown) = crate::math::one_unknown(lines) else {
-        return check_named_with_deps(lines, cache, None);
+        return check_named_with_deps(lines, cache, quantities);
     };
-    let quantities = quantity_scope(lines);
+    let quantities = quantities.unwrap_or_else(|| quantity_scope(lines));
     let written: Vec<String> = lines
         .iter()
         .enumerate()
@@ -742,7 +750,7 @@ fn check_named_with_deps(
         // A listed sequence start is context for this box or question, not a
         // graded claim. A conflicting second list is grey where written.
         // Either way it leaves the algebra chain untouched.
-        if flags & SEQUENCE_LIST != 0 {
+        if sequence_scope.is_list(i) {
             bounded = None;
             bounded_root = None;
             states.push(match sequence_scope.list_error(i) {
@@ -754,7 +762,9 @@ fn check_named_with_deps(
         // An nth-term claim is judged against this box's stated sequence,
         // fresh and uncached because its verdict depends on that scope. A
         // stated term or parameter line no other line decides is context.
-        if flags & SEQUENCE_CLAIM != 0 {
+        // Bare `d = ...` / `r = ...` lines only enter this lane when the box
+        // actually has sequence context, so `2r = 8 / r = 4` stays algebra.
+        if flags & SEQUENCE_CLAIM != 0 && sequence_scope.claims_line(i) {
             bounded = None;
             bounded_root = None;
             match sequence_scope.check_at(i, line) {
@@ -778,7 +788,7 @@ fn check_named_with_deps(
         // graded claim. A valid one is premise-shaped context; a malformed
         // or conflicting one is grey where written. Either way it leaves
         // the algebra chain untouched.
-        if flags & STATS_DATA != 0 {
+        if stats_scope.is_declaration(i) {
             bounded = None;
             bounded_root = None;
             states.push(match stats_scope.declaration_error(i) {
@@ -827,7 +837,7 @@ fn check_named_with_deps(
         // as in a typed box. A valid definition neither supplies nor breaks
         // algebra context; a malformed or conflicting one stays grey in
         // place and breaks the chain, as a broken group does in `words`.
-        if flags & DISCRETE_DEFINITION != 0 {
+        if discrete_scope.is_definition(i) {
             bounded = None;
             bounded_root = None;
             match discrete_scope.definition_error(i) {
@@ -1029,10 +1039,12 @@ fn check_named_with_deps(
                     states.push(LineState::Unsupported(e));
                     broken = true;
                 }
-                // An identical equation always has the same solutions; this
-                // only happens if the step checker itself is inconsistent.
-                Step::Wrong { .. } => {
-                    states.push(LineState::Unsupported(StepError::NoCounterexample));
+                // A self-contained numeric, proportion, or approximation
+                // statement like `2 + 2 = 5` is already provably false on its
+                // own; show that counterexample red instead of hiding it grey.
+                Step::Wrong { counterexample } => {
+                    states.push(LineState::Wrong { counterexample });
+                    deps[i] = Some(Vec::new());
                     broken = true;
                 }
             }

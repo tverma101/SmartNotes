@@ -329,6 +329,12 @@ impl RationalTrig {
     }
 
     pub(super) fn add(&self, o: &Self) -> Result<Self, StepError> {
+        if self.denominator == o.denominator {
+            return Ok(Self {
+                numerator: self.numerator.add(&o.numerator)?,
+                denominator: self.denominator.clone(),
+            });
+        }
         Ok(Self {
             numerator: self
                 .numerator
@@ -339,6 +345,12 @@ impl RationalTrig {
     }
 
     pub(super) fn sub(&self, o: &Self) -> Result<Self, StepError> {
+        if self.denominator == o.denominator {
+            return Ok(Self {
+                numerator: self.numerator.sub(&o.numerator)?,
+                denominator: self.denominator.clone(),
+            });
+        }
         Ok(Self {
             numerator: self
                 .numerator
@@ -1038,7 +1050,20 @@ pub fn trig_claim(input: &str) -> Result<TrigCheck, StepError> {
         .mul(&right.denominator)?
         .sub(&right.numerator.mul(&left.denominator)?)?;
     let same = difference.is_zero();
-    let same_domain = left.denominator.proportional(&right.denominator)?;
+    let same_domain = left.denominator.proportional(&right.denominator)?
+        || (2..=4u32).any(|k| {
+            left.denominator
+                .pow(k)
+                .ok()
+                .and_then(|p| p.proportional(&right.denominator).ok())
+                .unwrap_or(false)
+                || right
+                    .denominator
+                    .pow(k)
+                    .ok()
+                    .and_then(|p| left.denominator.proportional(&p).ok())
+                    .unwrap_or(false)
+        });
     let both_sides = left_terms > 0 && right_terms > 0;
     let one_sum = (left_terms >= 2 && right_terms == 0) || (left_terms == 0 && right_terms >= 2);
     // A quotient such as sin(x)/sin(x) is a domain-only rewrite: it is already

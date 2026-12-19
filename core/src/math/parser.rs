@@ -325,6 +325,20 @@ impl Parser {
                 self.bump()?;
                 match exponent.constant() {
                     Some(value) if value.denom() == 1 || value.denom() == 2 => {
+                        let extra = if value.denom() == 2 {
+                            let numer = value.numer();
+                            if numer == 1 || numer == -1 {
+                                2
+                            } else {
+                                expr_nodes_capped(&base, MAX_NODES + 1).saturating_add(3)
+                            }
+                        } else {
+                            0
+                        };
+                        self.nodes = self.nodes.saturating_add(extra);
+                        if self.nodes > MAX_NODES {
+                            return Err(ParseError::TooDeep);
+                        }
                         half_power(base, value)
                     }
                     Some(value) => match base
@@ -798,6 +812,45 @@ impl Parser {
     }
 }
 
+/// Counts AST nodes iteratively up to `limit`, preventing exponential
+/// duplication in desugarings like `half_power` from bypassing `MAX_NODES`.
+fn expr_nodes_capped(expr: &Expr, limit: usize) -> usize {
+    let mut stack = vec![expr];
+    let mut count = 0usize;
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count >= limit {
+            return limit;
+        }
+        match node {
+            Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => {}
+            Expr::Neg(a)
+            | Expr::Pow(a, _)
+            | Expr::Sqrt(a)
+            | Expr::Sin(a)
+            | Expr::Cos(a)
+            | Expr::Tan(a)
+            | Expr::Sec(a)
+            | Expr::Csc(a)
+            | Expr::Cot(a)
+            | Expr::Asin(a)
+            | Expr::Acos(a)
+            | Expr::Atan(a)
+            | Expr::Angle(a, _) => stack.push(a),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Exp(a, b)
+            | Expr::Log { base: a, arg: b } => {
+                stack.push(a);
+                stack.push(b);
+            }
+        }
+    }
+    count
+}
+
 /// Desugars a constant exponent with denominator one or two. An integer
 /// exponent stays an integer power with its usual domain; an odd half
 /// exponent is the matching integer power of the principal square root, so
@@ -807,6 +860,9 @@ pub(super) fn half_power(base: Expr, value: Rational) -> Result<Expr, ParseError
     if denom == 1 {
         let by = i32::try_from(numer).map_err(|_| ParseError::PowerTooLarge)?;
         return Ok(Expr::Pow(Box::new(base), by));
+    }
+    if numer != 1 && numer != -1 && expr_nodes_capped(&base, MAX_NODES) * 2 > MAX_NODES {
+        return Err(ParseError::TooDeep);
     }
     let root = Expr::Sqrt(Box::new(base.clone()));
     if numer == 1 {

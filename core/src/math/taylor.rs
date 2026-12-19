@@ -315,6 +315,12 @@ fn one() -> Polynomial {
 }
 
 fn is_polynomial(expression: &Expr, expected: &Polynomial) -> bool {
+    let Ok(rf) = RationalFunction::from_expr(expression) else {
+        return false;
+    };
+    if !rf.exclusions.is_empty() {
+        return false;
+    }
     Polynomial::from_expr(expression).is_ok_and(|value| value == *expected)
 }
 

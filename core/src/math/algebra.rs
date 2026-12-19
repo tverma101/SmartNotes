@@ -56,6 +56,10 @@ impl Polynomial {
             Expr::Pow(base, by) => {
                 let base = Self::from_expr(base)?;
                 if *by == 0 {
+                    // 0^0 is undefined.
+                    if base.is_zero() {
+                        return Err(CanonError::ZeroDivisor);
+                    }
                     return Ok(Self::constant(Rational::ONE));
                 }
                 if base.is_zero() {

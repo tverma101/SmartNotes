@@ -99,7 +99,8 @@ pub use self::algebra::{equivalent, CanonError, Polynomial};
 pub use self::applications::{application_claim, is_application_claim};
 pub use self::improper::{improper_claim, is_improper_claim};
 pub use self::integrals::{integral_claim, is_integral_claim};
-pub use self::sequence::{is_sequence_claim, SequenceScope, SequenceVerdict};
+pub use self::sequence::{is_sequence_claim, is_sequence_subscript, SequenceScope, SequenceVerdict};
+pub(crate) use self::sequence::is_sequence_list;
 pub use self::series::{is_series_claim, series_claim};
 pub use self::taylor::{is_taylor_claim, taylor_claim};
 pub use self::check::{

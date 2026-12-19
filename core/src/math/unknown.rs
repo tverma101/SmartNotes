@@ -16,8 +16,8 @@ use super::{
     is_discrete_claim, is_discrete_definition, is_discrete_set_claim, is_division_claim,
     is_given_claim, is_improper_claim, is_integral_claim, is_matrix_claim, is_method_claim,
     is_multivar_claim, is_probability_claim, is_probability_model_line, is_sequence_claim,
-    is_series_claim, is_stats_claim, is_stats_declaration, is_taylor_claim, is_unit_claim,
-    is_vector_claim, MAX_LINE_BYTES,
+    is_sequence_list, is_sequence_subscript, is_series_claim, is_stats_claim, is_stats_declaration,
+    is_taylor_claim, is_unit_claim, is_vector_claim, MAX_LINE_BYTES,
 };
 
 /// The one free name a box writes for its unknown.
@@ -52,6 +52,11 @@ pub(crate) fn one_unknown(lines: &[&str]) -> Option<Unknown> {
     // the normalisation without building a name list; the slow path is
     // only for a box that may really write another letter.
     let mut found = None;
+    // Bare `d = ...` / `r = ...` lines are sequence parameters only when the
+    // box actually states a sequence (listed start, subscript claim, or given).
+    let has_sequence = lines
+        .iter()
+        .any(|line| is_sequence_list(line) || is_sequence_subscript(line) || is_definition_line(line));
     // Reuse both buffers across lines: the common box has several lines and
     // must not allocate a name list for each one.
     let mut chars = Vec::new();
@@ -68,7 +73,7 @@ pub(crate) fn one_unknown(lines: &[&str]) -> Option<Unknown> {
         if line_names.is_empty() {
             continue;
         }
-        if structured(line) {
+        if structured(line, has_sequence) {
             return None;
         }
         for &(_, _, name) in &line_names {
@@ -140,26 +145,24 @@ fn quick_scan(line: &str) -> (bool, bool) {
             continue;
         }
         letters = true;
-        if matches!(byte, b'x' | b'X') && free_x_at(bytes, at) {
+        if matches!(byte, b'x' | b'X') && free_x_at(line, at) {
             return (true, letters);
         }
     }
     (false, letters || line.contains('θ'))
 }
 
-fn free_x_at(bytes: &[u8], at: usize) -> bool {
-    let name_byte = |b: u8| b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii();
-    if at > 0 && name_byte(bytes[at - 1]) {
+fn free_x_at(line: &str, at: usize) -> bool {
+    let is_name_char = |c: char| c.is_alphabetic() || c == '_';
+    if line[..at].chars().next_back().is_some_and(is_name_char) {
         return false;
     }
-    if bytes.get(at + 1).is_some_and(|&b| name_byte(b)) {
+    let after = &line[at + 1..];
+    if after.chars().next().is_some_and(is_name_char) {
         return false;
     }
-    let mut next = at + 1;
-    while bytes.get(next) == Some(&b' ') {
-        next += 1;
-    }
-    !matches!(bytes.get(next), Some(b'(' | b'['))
+    let next = after.trim_start_matches(' ').as_bytes().first().copied();
+    !matches!(next, Some(b'(' | b'['))
 }
 
 /// Reserved names already mean something other than an unknown.
@@ -171,13 +174,14 @@ fn reserved(c: char) -> bool {
 /// such line keeps its names: rewriting the line could change what the
 /// claim means. Limits and applications still name their one variable
 /// freely, so they are not here.
-fn structured(line: &str) -> bool {
+fn structured(line: &str, has_sequence: bool) -> bool {
     let line = line.trim();
     is_derivative(line)
         || is_integral_claim(line)
         || is_improper_claim(line)
         || is_series_claim(line)
-        || is_sequence_claim(line)
+        || is_sequence_subscript(line)
+        || (has_sequence && is_sequence_claim(line))
         || is_taylor_claim(line)
         || is_given_claim(line)
         || is_definition_line(line)
@@ -197,6 +201,25 @@ fn structured(line: &str) -> bool {
         || is_complex_claim(line)
         || is_division_claim(line)
         || is_method_claim(line)
+}
+
+/// Whether the single-letter `'a'` at `start` is the English article in
+/// `... has a local minimum/maximum ...`, not a mathematical variable.
+fn is_english_article(chars: &[char], start: usize) -> bool {
+    if !chars[start].eq_ignore_ascii_case(&'a') {
+        return false;
+    }
+    let before: String = chars[..start].iter().collect();
+    let after: String = chars[start + 1..].iter().collect();
+    let b = before.trim_end();
+    let a = after.trim_start();
+    let ends_has = b.len() >= 3
+        && b[b.len() - 3..].eq_ignore_ascii_case("has")
+        && (b.len() == 3 || !b.as_bytes()[b.len() - 4].is_ascii_alphabetic());
+    let starts_local = a.len() >= 5
+        && a[..5].eq_ignore_ascii_case("local")
+        && (a.len() == 5 || !a.as_bytes()[5].is_ascii_alphabetic());
+    ends_has && starts_local
 }
 
 /// Every free name in `line`, with its character span. A word of two or
@@ -229,7 +252,7 @@ fn names_into(line: &str, out: &mut Vec<(usize, usize, Unknown)>, chars: &mut Ve
             let is_theta = chars[start..at] == ['t', 'h', 'e', 't', 'a'];
             if is_theta && free(chars, start, at) {
                 out.push((start, at, Unknown::Theta));
-            } else if at - start == 1 && free(chars, start, at) {
+            } else if at - start == 1 && free(chars, start, at) && !is_english_article(chars, start) {
                 out.push((start, at, Unknown::Letter(chars[start])));
             }
             continue;
