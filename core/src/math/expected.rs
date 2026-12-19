@@ -59,7 +59,7 @@ fn constant_tail(right: &str) -> Option<String> {
     let Expr::Add(a, b) = parse(base.trim()).ok()? else {
         return None;
     };
-    let tail = match (depends_on_x(&a), depends_on_x(&b)) {
+    let tail = match (a.names_x(), b.names_x()) {
         (true, false) => *b,
         (false, true) => *a,
         _ => return None,
@@ -71,7 +71,18 @@ fn constant_tail(right: &str) -> Option<String> {
 fn differentiate(e: &Expr) -> Expr {
     use Expr::*;
     match e {
-        Number(_) | Pi | E | Angle(..) => Number(Rational::ZERO),
+        Number(_) | Pi | E => Number(Rational::ZERO),
+        // An angle unit is a conversion factor: `x°` is `x·π/180` radians.
+        Angle(value, unit) => {
+            let conversion = match unit {
+                AngleUnit::Radians => Number(Rational::ONE),
+                AngleUnit::Degrees => Mul(
+                    Box::new(Pi),
+                    Box::new(Number(Rational::new(1, 180).unwrap_or(Rational::ZERO))),
+                ),
+            };
+            Mul(Box::new(conversion), Box::new(differentiate(value)))
+        }
         X => Number(Rational::ONE),
         Neg(u) => Neg(Box::new(differentiate(u))),
         Add(a, b) => Add(Box::new(differentiate(a)), Box::new(differentiate(b))),
@@ -101,12 +112,12 @@ fn differentiate(e: &Expr) -> Expr {
                 base: Box::new(E),
                 arg: u.clone(),
             };
-            if !depends_on_x(u) {
+            if !u.names_x() {
                 Mul(
                     Box::new(Mul(Box::new(e.clone()), Box::new(ln_u))),
                     Box::new(dv),
                 )
-            } else if !depends_on_x(v) {
+            } else if !v.names_x() {
                 // d(u^c) = c u^(c-1) u'
                 Mul(
                     Box::new(Mul(
@@ -137,7 +148,7 @@ fn differentiate(e: &Expr) -> Expr {
         ),
         Log { base, arg } => {
             let darg = differentiate(arg);
-            if !depends_on_x(base) {
+            if !base.names_x() {
                 return Div(
                     Box::new(darg),
                     Box::new(Mul(
@@ -214,33 +225,6 @@ fn differentiate(e: &Expr) -> Expr {
                 Box::new(Pow(u.clone(), 2)),
             )),
         ),
-    }
-}
-
-/// Whether the expression mentions the variable at all.
-fn depends_on_x(e: &Expr) -> bool {
-    match e {
-        Expr::X => true,
-        Expr::Number(_) | Expr::Pi | Expr::E => false,
-        Expr::Neg(a)
-        | Expr::Sqrt(a)
-        | Expr::Sin(a)
-        | Expr::Cos(a)
-        | Expr::Tan(a)
-        | Expr::Sec(a)
-        | Expr::Csc(a)
-        | Expr::Cot(a)
-        | Expr::Asin(a)
-        | Expr::Acos(a)
-        | Expr::Atan(a)
-        | Expr::Angle(a, _)
-        | Expr::Pow(a, _) => depends_on_x(a),
-        Expr::Add(a, b)
-        | Expr::Sub(a, b)
-        | Expr::Mul(a, b)
-        | Expr::Div(a, b)
-        | Expr::Exp(a, b) => depends_on_x(a) || depends_on_x(b),
-        Expr::Log { base, arg } => depends_on_x(base) || depends_on_x(arg),
     }
 }
 
@@ -345,7 +329,11 @@ fn mul(a: Expr, b: Expr) -> Expr {
 fn div(a: Expr, b: Expr) -> Expr {
     match (a, b) {
         (a, Expr::Number(y)) if y == Rational::ONE => a,
-        (Expr::Number(x), _) if x.is_zero() => Expr::Number(x),
+        (Expr::Number(x), b)
+            if x.is_zero() && !matches!(&b, Expr::Number(y) if y.is_zero()) =>
+        {
+            Expr::Number(x)
+        }
         (Expr::Number(x), Expr::Number(y)) => match x.over(y) {
             Some(v) => Expr::Number(v),
             None => Expr::Div(Box::new(Expr::Number(x)), Box::new(Expr::Number(y))),
@@ -580,6 +568,17 @@ mod tests {
         let product = parse("2 x sin(x)").unwrap();
         assert_eq!(print(&product, true), "2x sin(x)");
         assert_eq!(print(&product, false), "2*x*sin(x)");
+    }
+
+    /// `0/b` is `0` only when `b` is known nonzero; `0/0` stays written.
+    #[test]
+    fn zero_over_zero_is_not_folded_to_zero() {
+        let zero = Expr::Number(Rational::ZERO);
+        assert_eq!(div(zero.clone(), zero.clone()), Expr::Div(
+            Box::new(zero.clone()),
+            Box::new(zero.clone())
+        ));
+        assert_eq!(div(zero, Expr::Number(Rational::ONE)), Expr::Number(Rational::ZERO));
     }
 
     #[test]
