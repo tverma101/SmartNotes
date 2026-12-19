@@ -645,9 +645,10 @@ fn states_for_texts(
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
     let mut greyed = vec![false; texts.len()];
     // A hostile read can offer thousands of alternatives per line, and every
-    // pair is a full checker derivation. The budget is far above what real
-    // reads produce and far below a stall; once it is spent every line is
-    // grey, because an unchecked alternative could change any verdict.
+    // pair is a full checker derivation. This bounds the work: a normal read
+    // spends a handful, and a very messy one greys rather than stalls. Once
+    // it is spent every line is grey, because an unchecked alternative could
+    // change any verdict.
     const VARIANT_CHECKS: usize = 8192;
     let mut left = VARIANT_CHECKS;
     let mut exhausted = false;
@@ -1717,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn many_true_alternatives_are_checked_without_a_fixed_count() {
+    fn thousands_of_true_alternatives_are_still_checked() {
         let main = "(1+i)+(1-i)=2+0i";
         let alternatives = (0..4101)
             .map(|n| format!("({n}+i)+(0-i)={n}+0i"))
