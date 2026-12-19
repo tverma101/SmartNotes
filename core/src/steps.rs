@@ -17,13 +17,13 @@ use crate::math::{check_step, parse, Polynomial, Rational, Step};
 /// to the proved ones. Only the last line is planned from; earlier lines are
 /// context the checker itself used.
 pub fn steps_left(lines: &[&str]) -> Option<usize> {
-    // Every line must follow from the one before it: a cue over a chain with
-    // a wrong line in it would point the wrong way.
-    for pair in lines.windows(2) {
-        if !matches!(check_step(pair[0], pair[1]), Step::Right) {
-            return None;
-        }
-    }
+    // The checker reads any one written unknown as `x`; plan in that name,
+    // so a question solved for `y` or `t` gets the same cue.
+    let written: Vec<String> = match crate::math::one_unknown(lines) {
+        Some(unknown) => lines.iter().map(|line| crate::math::rewrite(line, unknown)).collect(),
+        None => lines.iter().map(|line| line.to_string()).collect(),
+    };
+    let lines: Vec<&str> = written.iter().map(String::as_str).collect();
     let start = lines.last()?.trim();
     let plan = plan_from(start)?;
     let mut previous = start.to_string();
@@ -48,7 +48,7 @@ fn plan_from(line: &str) -> Option<Vec<String>> {
     }?;
     let mut tidy: Vec<String> = Vec::new();
     for step in plan {
-        if step.trim() != line && tidy.last().is_none_or(|last| last.trim() != step.trim()) {
+        if !same(&step, line) && tidy.last().is_none_or(|last| !same(last, &step)) {
             tidy.push(step);
         }
     }
@@ -135,7 +135,7 @@ fn quadratic_plan(a: Rational, b: Rational, c: Rational, line: &str) -> Option<V
     // Going back to the expanded form is not a step forward from one already
     // factored, so it is offered only when the line is not the factored form.
     let mut plan = Vec::new();
-    if line != factors {
+    if !same(line, &factors) {
         plan.push(standard);
     }
     plan.push(factors);
@@ -224,6 +224,13 @@ fn factored(a: Rational, r: Rational, s: Option<Rational>) -> String {
     }
 }
 
+/// Whether two written lines are the same step. The reader writes `2x=8`
+/// where a person writes `2x = 8`, so spacing alone never makes a step new.
+fn same(a: &str, b: &str) -> bool {
+    let squash = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    squash(a) == squash(b)
+}
+
 fn number(v: Rational) -> String {
     if v.denom() == 1 {
         format!("{}", v.numer())
@@ -250,25 +257,32 @@ fn sqrt(v: Rational) -> Option<Rational> {
     }
     let n = integer_sqrt(v.numer())?;
     let d = integer_sqrt(v.denom())?;
-    if n.checked_mul(n)? == v.numer() && d.checked_mul(d)? == v.denom() {
+    // Compare squares in u128: a root near the i128 limit squares past it.
+    let square = |r: i128| (r as u128).checked_mul(r as u128);
+    if square(n)? == v.numer() as u128 && square(d)? == v.denom() as u128 {
         Rational::new(n, d)
     } else {
         None
     }
 }
 
+/// The floor square root of a non-negative i128, by bisection so no square
+/// can overflow.
 fn integer_sqrt(n: i128) -> Option<i128> {
     if n < 0 {
         return None;
     }
-    let mut r = (n as f64).sqrt() as i128;
-    while r.checked_mul(r).is_some_and(|s| s > n) {
-        r -= 1;
+    let n = n as u128;
+    let (mut lo, mut hi) = (0u128, 1u128 << 64);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if mid.checked_mul(mid).is_some_and(|s| s <= n) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
     }
-    while (r + 1).checked_mul(r + 1).is_some_and(|s| s <= n) {
-        r += 1;
-    }
-    Some(r)
+    Some(lo as i128)
 }
 
 #[cfg(test)]
@@ -301,7 +315,43 @@ mod tests {
         assert_eq!(steps_left(&["x^2 - 2 = 0"]), None, "the roots are not rational");
         assert_eq!(steps_left(&["x + 1"]), None, "not an equation");
         assert_eq!(steps_left(&[]), None);
-        assert_eq!(steps_left(&["2x + 6 = 14", "x + 3 = 8"]), None, "a wrong line has no plan");
+    }
+
+    /// The reader writes no spaces around `=`, so the same step must count
+    /// the same either way.
+    #[test]
+    fn reader_spacing_is_recognized_as_the_same_step() {
+        assert_eq!(steps_left(&["x=4"]), None, "the answer is written");
+        assert_eq!(steps_left(&["2x+6=14", "2x=8", "x=4"]), None, "solved");
+        assert_eq!(steps_left(&["2x=8"]), Some(1));
+        assert_eq!(steps_left(&["x^2-5x+6=0"]), Some(2));
+        assert_eq!(steps_left(&["(x-2)(x-3)=0"]), Some(1));
+        assert_eq!(steps_left(&["(x-1)^2=0"]), Some(1));
+    }
+
+    /// A question solved for another letter is planned in that letter. A
+    /// reserved name (`y`, `e`, `i`, `C`, `P`) keeps its checker meaning and
+    /// is not renamed.
+    #[test]
+    fn a_question_in_another_variable_gets_its_cue() {
+        assert_eq!(steps_left(&["2t + 6 = 14"]), Some(2));
+        assert_eq!(steps_left(&["2n = 8"]), Some(1));
+        assert_eq!(steps_left(&["2y + 6 = 14"]), None, "y is reserved");
+    }
+
+    /// Two premise lines of one system are not a wrong step between them.
+    #[test]
+    fn a_system_premise_pair_is_not_a_wrong_step() {
+        assert_eq!(steps_left(&["x + y = 3", "x - y = 1", "2x = 4"]), Some(1));
+    }
+
+    /// A perfect square whose root squares past i128 is still exact.
+    #[test]
+    fn a_perfect_square_at_the_i128_limit_survives() {
+        let r = 13043817825332782212i128; // floor(sqrt(i128::MAX))
+        let n = r.checked_mul(r).unwrap();
+        assert_eq!(integer_sqrt(n), Some(r));
+        assert_eq!(sqrt(Rational::from_int(n)), Some(Rational::from_int(r)));
     }
 
     #[test]
