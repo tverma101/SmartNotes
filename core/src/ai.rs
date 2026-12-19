@@ -67,7 +67,14 @@ impl App {
         // address and model here, the shell holds the key in its secure
         // store. Nothing is sent until the writer taps Explain on a step the
         // checker has already proved wrong, and checks the consent card.
+        let shown = self.explainer_preset_shown();
+        let presets = crate::explainer::FREE_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (p.name, Hit::ExplainerPreset(k as u8), shown == Some(k)))
+            .collect();
         let mut rows = vec![
+            line("Free provider", "Fills the address and model; add your own free key", End::Pick(presets)),
             line("Provider address", &self.explain_endpoint_word(), End::Go(Hit::ExplainerEndpoint)),
             line("Model", &self.explain_model_word(), End::Go(Hit::ExplainerModel)),
             line("API key", &self.explain_key_word(), End::Go(Hit::ExplainerKey)),

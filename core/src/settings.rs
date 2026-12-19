@@ -295,6 +295,7 @@ impl App {
                 self.shelf_changed();
                 self.say("Settings reset");
             }
+            Hit::ExplainerPreset(k) => self.pick_explainer_preset(k),
             Hit::ExplainerEndpoint => {
                 let current = self
                     .explain_endpoint

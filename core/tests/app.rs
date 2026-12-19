@@ -10255,6 +10255,60 @@ fn a_late_explainer_reply_is_dropped_after_settings_or_ink_change() {
 }
 
 #[test]
+fn a_free_preset_fills_the_explainer_draft_and_saves_only_on_save() {
+    use smartnotes::app::Ask;
+    use smartnotes::explainer::FREE_PRESETS;
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-preset");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let _ = std::mem::take(&mut d.app.asks);
+
+    // Kilo is the first preset. Picking it fills the draft but saves nothing.
+    assert_eq!(FREE_PRESETS[0].name, "Kilo");
+    d.app.tap(Hit::ExplainerPreset(0));
+    assert!(
+        !d.app.asks.iter().any(|a| matches!(a, Ask::ExplainerSave(_))),
+        "picking a preset is only a draft"
+    );
+    assert_eq!(d.app.explainer_settings().base_url, "", "nothing applied before Save");
+
+    // Typing a free key and saving sends the preset's address and model.
+    d.app.tap(Hit::ExplainerKey);
+    d.write("free-key-1");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.base_url, FREE_PRESETS[0].base_url);
+    assert_eq!(save.model, FREE_PRESETS[0].model);
+    assert_eq!(save.key.as_deref(), Some("free-key-1"));
+    d.app.explainer_saved(true);
+
+    // A different provider is a new origin, so its save drops the old key
+    // instead of sending it to the new host.
+    d.app.tap(Hit::ExplainerPreset(1));
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.base_url, FREE_PRESETS[1].base_url);
+    assert!(save.remove_key, "the Kilo key never follows to another provider");
+    assert_eq!(save.key, None);
+}
+
+#[test]
 fn explainer_settings_save_through_the_shell_and_stay_out_of_notes() {
     use smartnotes::app::Ask;
     use smartnotes::settings::Topic;
