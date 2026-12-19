@@ -71,6 +71,8 @@ pub fn is_self_contained(input: &str) -> bool {
         || is_matrix_claim(input)
         || is_vector_claim(input)
         || is_bounded_trig_equation(input)
+        || is_constant_claim(input)
+        || is_radical_claim(input)
 }
 
 /// Whether a typed paragraph is one expression, with no relation, that can be
@@ -360,18 +362,20 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
     let prev_sequence = is_sequence_claim(previous);
     let cur_sequence = is_sequence_claim(current);
     if prev_sequence || cur_sequence {
-        if !cur_sequence {
-            return Step::Unsupported(StepError::MixedForms);
-        }
         let scope = SequenceScope::new(&[previous, current]);
-        return match scope.check_at(1, current) {
-            Ok(SequenceVerdict::Right { .. }) => Step::Right,
-            Ok(SequenceVerdict::Wrong { evidence, .. }) => Step::Wrong {
-                counterexample: Counterexample::series(evidence),
-            },
-            Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
-            Err(error) => Step::Unsupported(error),
-        };
+        if scope.claims_line(0) || scope.claims_line(1) {
+            if !scope.claims_line(1) {
+                return Step::Unsupported(StepError::MixedForms);
+            }
+            return match scope.check_at(1, current) {
+                Ok(SequenceVerdict::Right { .. }) => Step::Right,
+                Ok(SequenceVerdict::Wrong { evidence, .. }) => Step::Wrong {
+                    counterexample: Counterexample::series(evidence),
+                },
+                Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
+                Err(error) => Step::Unsupported(error),
+            };
+        }
     }
     // A percent claim is self-contained and exact. It names no variable, so
     // it neither supplies nor breaks algebra context.

@@ -743,6 +743,12 @@ fn ratfunc_of(expr: &CExpr) -> Result<RatFunc, StepError> {
         }
         CExpr::Add(a, b) => {
             let (a, b) = (ratfunc_of(a)?, ratfunc_of(b)?);
+            if a.den == b.den {
+                return Ok(RatFunc {
+                    num: a.num.add(&b.num)?,
+                    den: a.den,
+                });
+            }
             Ok(RatFunc {
                 num: a.num.mul(&b.den)?.add(&b.num.mul(&a.den)?)?,
                 den: a.den.mul(&b.den)?,
@@ -750,6 +756,12 @@ fn ratfunc_of(expr: &CExpr) -> Result<RatFunc, StepError> {
         }
         CExpr::Sub(a, b) => {
             let (a, b) = (ratfunc_of(a)?, ratfunc_of(b)?);
+            if a.den == b.den {
+                return Ok(RatFunc {
+                    num: a.num.sub(&b.num)?,
+                    den: a.den,
+                });
+            }
             Ok(RatFunc {
                 num: a.num.mul(&b.den)?.sub(&b.num.mul(&a.den)?)?,
                 den: a.den.mul(&b.den)?,
@@ -777,7 +789,20 @@ fn ratfunc_of(expr: &CExpr) -> Result<RatFunc, StepError> {
                 return Err(StepError::UnsupportedCoord);
             }
             let base = ratfunc_of(base)?;
-            if *by >= 0 {
+            if *by == 0 {
+                if base.num.is_zero() {
+                    return Err(StepError::UnsupportedCoord);
+                }
+                if base.num.as_constant().is_some() && base.den.as_constant().is_some() {
+                    return RatFunc::constant(Rational::ONE);
+                }
+                let keep = base.num.mul(&base.den)?;
+                return Ok(RatFunc {
+                    num: keep.clone(),
+                    den: keep,
+                });
+            }
+            if *by > 0 {
                 let by = u32::try_from(*by).map_err(|_| StepError::Overflow)?;
                 Ok(RatFunc {
                     num: base.num.pow(by)?,
@@ -818,7 +843,13 @@ fn poly_of(expr: &CExpr) -> Result<CoordPoly, StepError> {
             poly_of(a)?.scale(Rational::ONE.over(divisor).ok_or(StepError::Overflow)?)
         }
         CExpr::Pow(base, by) => {
-            if *by < 0 {
+            if *by == 0 {
+                let b = poly_of(base)?;
+                if b.as_constant().is_none_or(|v| v.is_zero()) {
+                    return Err(StepError::UnsupportedCoord);
+                }
+                CoordPoly::constant(Rational::ONE)
+            } else if *by < 0 {
                 let value = poly_of(base)?
                     .as_constant()
                     .ok_or(StepError::UnsupportedCoord)?;
@@ -847,7 +878,13 @@ fn rational_of(expr: &CExpr) -> Option<Rational> {
         CExpr::Sub(a, b) => rational_of(a)?.minus(rational_of(b)?),
         CExpr::Mul(a, b) => rational_of(a)?.times(rational_of(b)?),
         CExpr::Div(a, b) => rational_of(a)?.over(rational_of(b)?),
-        CExpr::Pow(base, by) => rational_of(base)?.pow(*by),
+        CExpr::Pow(base, by) => {
+            let value = rational_of(base)?;
+            if *by == 0 && value.is_zero() {
+                return None;
+            }
+            value.pow(*by)
+        }
         CExpr::Sqrt(inner) => rational_of(inner)?.exact_sqrt(),
     }
 }
@@ -863,7 +900,13 @@ fn surd_of(expr: &CExpr) -> Option<Surd> {
         CExpr::Sub(a, b) => surd_of(a)?.sub(surd_of(b)?),
         CExpr::Mul(a, b) => surd_of(a)?.mul(surd_of(b)?),
         CExpr::Div(a, b) => surd_of(a)?.div(surd_of(b)?),
-        CExpr::Pow(base, by) => surd_of(base)?.pow(*by),
+        CExpr::Pow(base, by) => {
+            let value = surd_of(base)?;
+            if *by == 0 && value.rational() == Some(Rational::ZERO) {
+                return None;
+            }
+            value.pow(*by)
+        }
         CExpr::Sqrt(inner) => Surd::sqrt(surd_of(inner)?.rational()?),
     }
 }
@@ -1199,7 +1242,17 @@ fn compare_ratfuncs(left: &RatFunc, right: &RatFunc) -> Result<MethodCheck, Step
     let cross = left.num.mul(&right.den)?.sub(&right.num.mul(&left.den)?)?;
     let vars = union_vars(&[left.variables(), right.variables()]);
     if cross.is_zero() {
-        if polys_proportional(&left.den, &right.den) {
+        let same_den = polys_proportional(&left.den, &right.den)
+            || (2..=4u32).any(|k| {
+                left.den
+                    .pow(k)
+                    .is_ok_and(|p| polys_proportional(&p, &right.den))
+                    || right
+                        .den
+                        .pow(k)
+                        .is_ok_and(|p| polys_proportional(&left.den, &p))
+            });
+        if same_den {
             return Ok(MethodCheck::Right);
         }
         if let Some(at) = find_witness(&vars, |v| {
@@ -1641,9 +1694,16 @@ fn parse_value_claim(text: &str) -> Option<Result<CoordValueClaim, StepError>> {
     if trimmed.is_empty() {
         return None;
     }
-    // Keyword forms: `distance(P, Q) = 5`, `midpoint of P and Q is (3, 4)`.
-    if let Some((kind, _)) = keyword_at_start(trimmed) {
-        let (left, right) = split_claim_separator(trimmed)?;
+    // Keyword forms: `distance(P, Q) = 5`, `midpoint of P and Q is (3, 4)`,
+    // or reversed `(3, 4) = midpoint((1, 2), (5, 6))`.
+    let keyword_split = if let Some((kind, _)) = keyword_at_start(trimmed) {
+        split_claim_separator(trimmed).map(|(left, right)| (kind, left, right))
+    } else if let Some((left, right)) = split_exact_equality(trimmed) {
+        keyword_at_start(right.trim()).map(|(kind, _)| (kind, left, right))
+    } else {
+        None
+    };
+    if let Some((kind, left, right)) = keyword_split {
         if kind == CoordKind::Slope {
             for (side, other) in [(left, right), (right, left)] {
                 if other.trim().eq_ignore_ascii_case("undefined") {
@@ -1655,20 +1715,27 @@ fn parse_value_claim(text: &str) -> Option<Result<CoordValueClaim, StepError>> {
             }
             // A finite slope claimed for two concrete points sharing an
             // `x` is wrong by the word `undefined`, with no slope to name.
+            // Every coordinate of both points must be defined, and the
+            // claimed side must actually parse as a finite concrete value:
+            // reflexive or undefined expressions such as `slope((1,2),(1,5))`
+            // or `(5-2)/(1-1)` stay grey, never red.
             for (side, other) in [(left, right), (right, left)] {
                 let Ok((CoordKind::Slope, points)) = keyword_points(side) else {
                     continue;
                 };
-                let xs: Vec<Option<Rational>> =
-                    points.iter().map(|point| rational_of(&point[0])).collect();
-                if let [Some(x1), Some(x2)] = xs[..] {
+                let (x1, y1) = (rational_of(&points[0][0]), rational_of(&points[0][1]));
+                let (x2, y2) = (rational_of(&points[1][0]), rational_of(&points[1][1]));
+                if let (Some(x1), Some(_), Some(x2), Some(_)) = (x1, y1, x2, y2) {
                     if x1 == x2 {
-                        let claimed = parse_coord_expr(other)
-                            .ok()
-                            .and_then(|expr| rational_of(&expr))
-                            .map(rational_text)
-                            .unwrap_or_else(|| other.trim().to_string());
-                        return Some(Ok(CoordValueClaim::SlopeVertical { claimed }));
+                        let claimed = parse_coord_expr(other).ok().and_then(|expr| {
+                            rational_of(&expr)
+                                .map(rational_text)
+                                .or_else(|| surd_of(&expr).map(|s| s.written()))
+                        });
+                        return Some(match claimed {
+                            Some(claimed) => Ok(CoordValueClaim::SlopeVertical { claimed }),
+                            None => Err(StepError::UnsupportedCoord),
+                        });
                     }
                 }
             }
@@ -1744,6 +1811,12 @@ fn judge_slope_undefined(points: &[[CExpr; 2]; 2]) -> Result<MethodCheck, StepEr
             actual: rational_text(slope),
             claimed: "undefined".to_string(),
         }));
+    }
+    // Every coordinate must be a valid rational expression (e.g. `1/0` or
+    // `sqrt(-1)` in a `y`-coordinate invalidates the point).
+    for point in points {
+        ratfunc_of(&point[0])?;
+        ratfunc_of(&point[1])?;
     }
     let dx = ratfunc_of(&CExpr::Sub(
         Box::new(points[1][0].clone()),

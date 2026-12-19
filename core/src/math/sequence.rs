@@ -99,6 +99,18 @@ enum SeqDef {
     Other,
 }
 
+/// Whether a line is a listed sequence start (`2, 5, 8, 11`).
+pub(crate) fn is_sequence_list(input: &str) -> bool {
+    parse_list(input).is_some()
+}
+
+/// Whether a line is a sequence subscript claim (`a_1 = 2`, `a_n = 3n - 1`).
+/// Unlike bare `d = ...` / `r = ...`, this shape is unambiguously sequence
+/// notation even without other sequence lines in the box.
+pub fn is_sequence_subscript(input: &str) -> bool {
+    parse_subscript(input).is_some()
+}
+
 /// Whether a line is a sequence nth-term claim or a stated-parameter line.
 /// The shape is syntactic; unreadable claims of this shape are refused by
 /// the lane rather than judged as algebra.
@@ -120,11 +132,30 @@ impl SequenceScope {
         let mut defs = Vec::with_capacity(lines.len());
         let mut errors = Vec::with_capacity(lines.len());
         for line in lines {
+            if line.trim().len() > MAX_LINE_BYTES {
+                defs.push(SeqDef::Other);
+                errors.push(None);
+                continue;
+            }
             let (def, error) = parse_line(line);
             defs.push(def);
             errors.push(error);
         }
         SequenceScope { defs, errors }
+    }
+
+    /// Whether a parameter line (`d = ...` or `r = ...`) belongs to sequence
+    /// context in this box. A bare `r = 4` in an algebra box with no listed
+    /// start, subscript claim, or sequence `given` is an ordinary unknown, not
+    /// a sequence ratio.
+    pub fn claims_line(&self, at: usize) -> bool {
+        match self.defs.get(at) {
+            Some(SeqDef::Claim { .. }) => true,
+            Some(SeqDef::Parameter { .. }) => self.defs.iter().enumerate().any(|(i, d)| {
+                i != at && matches!(d, SeqDef::List { .. } | SeqDef::Claim { .. } | SeqDef::Given { .. })
+            }),
+            _ => false,
+        }
     }
 
     /// Whether this line is a listed start, valid or conflicting.
@@ -283,32 +314,53 @@ impl SequenceScope {
         judge_general(&claimed_expr, &term, first, used, name)
     }
 
-    /// The exact term of one sequence at one index, from a stated term, the
-    /// listed position, or the stated general term, in that order. Lines at
-    /// `exclude` are skipped, so a line never judges itself.
+    /// The exact term of one sequence at one index, from the listed start and
+    /// the stated general term, checking that independent sources do not
+    /// conflict. A bare duplicate `a_k = v` with no sequence definition stays
+    /// context rather than proving itself green; conflicting values stay grey.
     fn term_at(
         &self,
         name: char,
         point: i32,
         exclude: Option<usize>,
     ) -> Result<Option<(Rational, Vec<usize>)>, StepError> {
-        for (index, value, line) in self.stated_entries(name, exclude) {
-            if index == point {
-                return Ok(Some((value, vec![line])));
-            }
-        }
         let lists = self.distinct_lists(exclude);
-        if lists.len() == 1 {
-            let (terms, line) = &lists[0];
+        if lists.len() > 1 {
+            return Err(StepError::ConflictingSequence);
+        }
+        let mut found: Option<(Rational, Vec<usize>)> = None;
+        if let Some((terms, line)) = lists.first() {
             if point >= 1 && usize::try_from(point).is_ok_and(|at| at <= terms.len()) {
                 let at = usize::try_from(point).unwrap_or(0);
-                return Ok(Some((terms[at - 1], vec![*line])));
+                found = Some((terms[at - 1], vec![*line]));
             }
         }
-        if let Combined::One { term, used, .. } = self.combined(name, exclude) {
-            return Ok(eval_general(&term, point).map(|value| (value, used)));
+        match self.combined(name, exclude) {
+            Combined::Conflict => return Err(StepError::ConflictingSequence),
+            Combined::One { term, used, .. } => {
+                if let Some(value) = eval_general(&term, point) {
+                    if let Some((existing, _)) = &found {
+                        if *existing != value {
+                            return Err(StepError::ConflictingSequence);
+                        }
+                    } else {
+                        found = Some((value, used));
+                    }
+                }
+            }
+            Combined::None => {}
         }
-        Ok(None)
+        for (index, value, _line) in self.stated_entries(name, exclude) {
+            if index != point {
+                continue;
+            }
+            if let Some((existing, _)) = &found {
+                if *existing != value {
+                    return Err(StepError::ConflictingSequence);
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Every general-term candidate for one name from the context lines,
@@ -667,9 +719,12 @@ fn arithmetic_term(start_value: Rational, start: i32, difference: Rational) -> O
     Some(GeneralTerm::Poly(poly))
 }
 
-/// The common difference of a listed start, when every listed difference is
-/// exactly the same.
+/// The common difference of a listed start, when at least three listed terms
+/// share the exact same step. Two terms never uniquely fix a family.
 fn list_difference(terms: &[Rational]) -> Option<Rational> {
+    if terms.len() < 3 {
+        return None;
+    }
     let first = terms.first()?;
     let second = terms.get(1)?;
     let difference = second.minus(*first)?;
@@ -679,9 +734,12 @@ fn list_difference(terms: &[Rational]) -> Option<Rational> {
         .then_some(difference)
 }
 
-/// The common ratio of a listed start, when every listed term is the exact
-/// same nonzero multiple of the one before it.
+/// The common ratio of a listed start, when at least three listed terms share
+/// the exact same nonzero multiple. Two terms never uniquely fix a family.
 fn list_ratio(terms: &[Rational]) -> Option<Rational> {
+    if terms.len() < 3 {
+        return None;
+    }
     let first = *terms.first()?;
     let second = *terms.get(1)?;
     if first.is_zero() || second.is_zero() {
@@ -694,11 +752,11 @@ fn list_ratio(terms: &[Rational]) -> Option<Rational> {
         .then_some(ratio)
 }
 
-/// The general term a listed start states, when the whole list fits exactly
-/// one family. A list fitting both families with different continuations, or
-/// neither family, states no general term.
+/// The general term a listed start states, when at least three listed terms fit
+/// exactly one family. Two terms, a list fitting both families with different
+/// continuations, or neither family, state no general term.
 fn list_general(terms: &[Rational]) -> Option<GeneralTerm> {
-    if terms.len() < 2 {
+    if terms.len() < 3 {
         return None;
     }
     let arithmetic =

@@ -435,13 +435,13 @@ impl Parser {
             _ => 1,
         };
         let mut value = self.primary()?;
-        if sign < 0 {
-            value.value = value.value.negated().ok_or_else(overflow)?;
-        }
         if matches!(self.peek(), Some(Token::Caret)) {
             self.at += 1;
             let exponent = self.exponent()?;
             value = power(value, exponent)?;
+        }
+        if sign < 0 {
+            value.value = value.value.negated().ok_or_else(overflow)?;
         }
         Ok(value)
     }
@@ -546,7 +546,7 @@ impl Parser {
                 if self.deep > MAX_DEPTH {
                     return Err(form());
                 }
-                let value = self.unit_expr()?;
+                let value = self.expr()?;
                 self.deep -= 1;
                 if !matches!(self.take(), Some(Token::Close)) {
                     return Err(form());
@@ -599,6 +599,9 @@ fn div(left: Quantity, right: Quantity) -> Result<Quantity, Fault> {
 }
 
 fn power(value: Quantity, exponent: i32) -> Result<Quantity, Fault> {
+    if exponent == 0 && value.value.is_zero() {
+        return Err(undefined());
+    }
     Ok(Quantity {
         value: value.value.pow(exponent).ok_or_else(overflow)?,
         dimensions: value.dimensions.scale(exponent).ok_or_else(overflow)?,
@@ -626,6 +629,8 @@ pub fn is_unit_claim(input: &str) -> bool {
         && (left_known || right_known)
         && side_has_quantity(left)
         && side_has_quantity(right)
+        && unit_follows_number(left)
+        && unit_follows_number(right)
 }
 
 fn side_has_quantity(side: &str) -> bool {

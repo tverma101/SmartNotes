@@ -812,7 +812,8 @@ impl TrigAngle {
 /// zero and the written function is undefined.
 pub(super) fn special_sin_cos(turns: Rational) -> Option<(Algebraic, Algebraic)> {
     let full_turn = Rational::from_int(2);
-    let whole = turns.numer().div_euclid(turns.denom() * 2);
+    let two_denom = turns.denom().checked_mul(2)?;
+    let whole = turns.numer().div_euclid(two_denom);
     let at = turns.minus(full_turn.times(Rational::from_int(whole))?)?;
     let degree = at.times(Rational::from_int(180))?;
     let zero = Rational::ZERO;
@@ -959,7 +960,13 @@ pub(super) fn linear_argument(expr: &Expr) -> Option<(Rational, Rational, Ration
             scale_linear(linear_argument(a)?, Rational::ONE.over(k)?)
         }
         Expr::Pow(base, by) => match by {
-            0 => Some((Rational::ZERO, Rational::ZERO, Rational::ONE)),
+            0 => {
+                let (x, p, c) = linear_argument(base)?;
+                if !x.is_zero() || (p.is_zero() && c.is_zero()) {
+                    return None;
+                }
+                Some((Rational::ZERO, Rational::ZERO, Rational::ONE))
+            }
             1 => linear_argument(base),
             _ => None,
         },
@@ -1187,7 +1194,13 @@ pub(super) fn eval_constant(expr: &Expr) -> Result<Algebraic, StepError> {
                 .div(denominator)
                 .ok_or(StepError::Overflow)
         }
-        Expr::Pow(base, by) => eval_constant(base)?.pow(*by).ok_or(StepError::Overflow),
+        Expr::Pow(base, by) => {
+            let value = eval_constant(base)?;
+            if *by == 0 && value.is_zero() {
+                return Err(StepError::Undefined);
+            }
+            value.pow(*by).ok_or(StepError::Overflow)
+        }
         Expr::Sqrt(inner) => {
             let value = eval_constant(inner)?;
             let rational = value.rational().ok_or(StepError::UnsupportedTrig)?;

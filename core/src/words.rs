@@ -1,5 +1,5 @@
 //! Lays out a text box: lists, sides, sums, and typed math checks.
-use crate::check::{check_with_cache, CheckCache, LineState};
+use crate::check::{check_with_cache_no_quantities, CheckCache, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_coord_formula, is_coord_value_claim,
@@ -7,7 +7,7 @@ use crate::math::{
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
-    is_constant_claim, is_complex_claim, is_percent_claim, is_probability_claim, is_radical_claim,
+    is_constant_claim, is_complex_claim, is_percent_claim, is_radical_claim,
     is_relation,
     is_series_claim,
     is_stats_claim,
@@ -358,7 +358,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // any other lane sees the line, so it is never judged twice. A bare
         // `E(x)` or `P(x)` call with no model belongs to the givens lane.
         let line = paras[at].trim();
-        if probs.claims_line(line) {
+        if probs.claims_line(line) && (probs.has_model_for_line(line) || !givens.claims_line(line)) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -409,7 +409,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         if is_given_claim(line)
             && !quantities.owns(at)
             && !is_series_claim(line)
-            && !is_discrete_claim(line)
+            && (!is_discrete_claim(line) || givens.claims_line(line))
         {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
@@ -438,7 +438,11 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // sequence, exactly like a givens claim: it neither supplies nor
         // breaks the algebra chain around it. A stated term or parameter
         // line no other line decides stays unmarked context.
-        if is_sequence_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_sequence_claim(line)
+            && sequences.claims_line(at)
+            && !is_series_claim(line)
+            && !is_discrete_claim(line)
+        {
             out[at] = if over_budget(line) {
                 Some(LineState::Unsupported(StepError::Overflow))
             } else {
@@ -471,21 +475,29 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // own without breaking the algebra chain around them.
         let end = (at..paras.len())
             .find(|&i| {
+                let p = paras[i].trim();
                 !transparent(i)
                     && ((!relation(paras[i]) && !stats.is_declaration(i))
                         || givens.is_definition(i)
                         || discrete.is_definition(i)
                         || probs.is_model(i)
                         || sequences.is_list(i)
-                        || is_probability_claim(paras[i].trim())
-                        || (is_given_claim(paras[i].trim())
-                            && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim()))
-                        || (is_sequence_claim(paras[i].trim())
-                            && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim())))            })
+                        || (probs.claims_line(p)
+                            && (probs.has_model_for_line(p) || !givens.claims_line(p)))
+                        || (is_given_claim(p)
+                            && !is_series_claim(p)
+                            && (!is_discrete_claim(p) || givens.claims_line(p)))
+                        || (is_sequence_claim(p)
+                            && sequences.claims_line(i)
+                            && !is_series_claim(p)
+                            && !is_discrete_claim(p)))
+            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
+        if group.is_empty() {
+            at = end.max(at + 1);
+            continue;
+        }
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
         // integral, division, trigonometric claim, bounded trigonometric
@@ -530,7 +542,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
-            let checked = CHECK_STEPS.with(|cache| check_with_cache(&lines, &mut cache.borrow_mut()));
+            let checked = CHECK_STEPS.with(|cache| check_with_cache_no_quantities(&lines, &mut cache.borrow_mut()));
             for (slot, state) in checked.lines.into_iter().enumerate() {
                 if slot >= segment_len {
                     continue;
@@ -1648,5 +1660,24 @@ mod tests {
             checks("tan(x)cos(x) = cos(x)")[0],
             Some(LineState::Wrong { .. })
         ));
+    }
+
+    #[test]
+    fn given_c_and_p_take_precedence_over_discrete_and_unmodeled_probability() {
+        let c_right = checks("given C(x, y) = x + y\nC(2, 3) = 5");
+        assert_eq!(c_right[0], None);
+        assert_eq!(c_right[1], Some(LineState::Given));
+        let c_wrong = checks("given C(x, y) = x + y\nC(2, 3) = 0");
+        assert!(matches!(c_wrong[1], Some(LineState::Wrong { .. })));
+
+        let p_right = checks("given P(x, y) = x + y\nP(5, 2) = 7");
+        assert_eq!(p_right[1], Some(LineState::Given));
+        let p_wrong = checks("given P(x, y) = x + y\nP(5, 2) = 20");
+        assert!(matches!(p_wrong[1], Some(LineState::Wrong { .. })));
+
+        let p_one = checks("given P(x) = 2x + 1\nP(5) = 11\nP(x) + P(x) = 4x + 2");
+        assert_eq!(p_one[0], None);
+        assert_eq!(p_one[1], Some(LineState::Given));
+        assert_eq!(p_one[2], Some(LineState::Given));
     }
 }

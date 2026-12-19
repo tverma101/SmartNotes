@@ -456,7 +456,7 @@ pub(super) fn mean_equation_step(previous: &str, current: &str) -> Option<Step> 
         return None;
     }
     let letter = match (previous_mean, current_mean) {
-        (Some((before, _)), Some((after, _))) if !before.eq_ignore_ascii_case(&after) => {
+        (Some((before, _)), Some((after, _))) if before != after => {
             return Some(Step::Unsupported(StepError::MixedForms));
         }
         (Some((letter, _)), _) => letter,
@@ -524,6 +524,22 @@ fn unknown_token(text: &str) -> Option<char> {
     Some(letter)
 }
 
+/// Whether a name span `start..end` is a free unknown: not adjacent to a
+/// letter or subscript underscore, and not followed by a call or index opener.
+fn free_unknown_span(chars: &[char], start: usize, end: usize) -> bool {
+    if start > 0 && (chars[start - 1].is_ascii_alphabetic() || chars[start - 1] == '_') {
+        return false;
+    }
+    if end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+        return false;
+    }
+    let mut at = end;
+    while at < chars.len() && chars[at] == ' ' {
+        at += 1;
+    }
+    !matches!(chars.get(at), Some('(' | '['))
+}
+
 /// Rewrites the one written unknown to the parser's `x`, so an answer line
 /// spells the same value however the student named it.
 pub(super) fn rewrite_unknown(line: &str, letter: char) -> String {
@@ -535,7 +551,7 @@ pub(super) fn rewrite_unknown(line: &str, letter: char) -> String {
     let mut at = 0;
     while at < chars.len() {
         if letter == 'θ' {
-            if chars[at] == 'θ' {
+            if chars[at] == 'θ' && free_unknown_span(&chars, at, at + 1) {
                 out.push('x');
                 at += 1;
                 continue;
@@ -545,17 +561,13 @@ pub(super) fn rewrite_unknown(line: &str, letter: char) -> String {
                     .iter()
                     .zip("theta".chars())
                     .all(|(left, right)| left.eq_ignore_ascii_case(&right))
-                && (at == 0 || !chars[at - 1].is_ascii_alphabetic())
-                && (at + 5 == chars.len() || !chars[at + 5].is_ascii_alphabetic())
+                && free_unknown_span(&chars, at, at + 5)
             {
                 out.push('x');
                 at += 5;
                 continue;
             }
-        } else if chars[at].eq_ignore_ascii_case(&letter)
-            && (at == 0 || !chars[at - 1].is_ascii_alphabetic())
-            && (at + 1 == chars.len() || !chars[at + 1].is_ascii_alphabetic())
-        {
+        } else if chars[at] == letter && free_unknown_span(&chars, at, at + 1) {
             out.push('x');
             at += 1;
             continue;
@@ -569,21 +581,20 @@ pub(super) fn rewrite_unknown(line: &str, letter: char) -> String {
 /// Whether an answer line names the written unknown. A different letter is
 /// a different variable, never an answer in the checker's internal `x`.
 pub(super) fn uses_unknown(line: &str, letter: char) -> bool {
-    if letter.eq_ignore_ascii_case(&'x') {
-        return has_free_letter(line, 'x') || has_free_letter(line, 'X');
+    if letter == 'x' {
+        return has_free_letter(line, 'x');
     }
     // The parser reads one variable, `x`. A line with both the written
     // letter and `x` is a two-variable relation, so it must stay grey.
-    !has_free_letter(line, 'x') && rewrite_unknown(line, letter) != line
+    !has_free_letter(line, 'x') && !has_free_letter(line, 'X') && rewrite_unknown(line, letter) != line
 }
 
 fn has_free_letter(line: &str, letter: char) -> bool {
     let chars: Vec<char> = line.chars().collect();
-    chars.iter().enumerate().any(|(at, c)| {
-        c.eq_ignore_ascii_case(&letter)
-            && (at == 0 || !chars[at - 1].is_ascii_alphabetic())
-            && (at + 1 == chars.len() || !chars[at + 1].is_ascii_alphabetic())
-    })
+    chars
+        .iter()
+        .enumerate()
+        .any(|(at, c)| *c == letter && free_unknown_span(&chars, at, at + 1))
 }
 
 /// The solved mean equation, in the parser's one-variable form.

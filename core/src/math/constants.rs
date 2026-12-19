@@ -134,7 +134,11 @@ fn pi_polynomial(expr: &Expr) -> Option<Polynomial> {
             if !(0..=MAX_PI_POWER).contains(by) {
                 return None;
             }
-            pi_polynomial(base)?.pow(*by as u32).ok()
+            let poly = pi_polynomial(base)?;
+            if *by == 0 && poly.is_zero() {
+                return None;
+            }
+            poly.pow(*by as u32).ok()
         }
         _ => None,
     }

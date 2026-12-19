@@ -310,7 +310,11 @@ pub(super) fn from_expr(expr: &Expr) -> Option<Surd> {
             if !(-MAX_POWER..=MAX_POWER).contains(by) {
                 return None;
             }
-            from_expr(base)?.pow(*by)
+            let value = from_expr(base)?;
+            if *by == 0 && value.a.is_zero() && value.b.is_zero() {
+                return None;
+            }
+            value.pow(*by)
         }
         Expr::Sqrt(inner) => Surd::sqrt(inner.constant()?),
         // A written power of constants whose exact value is rational, as in
@@ -970,9 +974,47 @@ fn line_set(line: &str) -> Option<(Kind, Set)> {
     written_set(line).or_else(|| relation_line_set(line))
 }
 
-/// Whether the line writes a square root, so this lane is interested at all.
+fn has_sqrt(expr: &Expr) -> bool {
+    match expr {
+        Expr::Sqrt(_) => true,
+        Expr::Neg(a)
+        | Expr::Pow(a, _)
+        | Expr::Sin(a)
+        | Expr::Cos(a)
+        | Expr::Tan(a)
+        | Expr::Sec(a)
+        | Expr::Csc(a)
+        | Expr::Cot(a)
+        | Expr::Asin(a)
+        | Expr::Acos(a)
+        | Expr::Atan(a)
+        | Expr::Angle(a, _) => has_sqrt(a),
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Exp(a, b)
+        | Expr::Log { base: a, arg: b } => has_sqrt(a) || has_sqrt(b),
+        Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
+    }
+}
+
+/// Whether the line writes a square root (including half-integer powers such
+/// as `^(0.5)`, `^(1 / 2)`, or `^(3/2)`), so this lane is interested at all.
 fn mentions_radical(line: &str) -> bool {
-    line.contains("sqrt") || line.contains('√') || line.contains("^(1/2)")
+    if line.contains("sqrt") || line.contains('√') {
+        return true;
+    }
+    if !line.contains('^') {
+        return false;
+    }
+    let ops = relation_ops(line);
+    if ops.len() != 1 {
+        return false;
+    }
+    operands(line, &ops)
+        .ok()
+        .is_some_and(|parts| parts.iter().any(|part| parse(part).is_ok_and(|e| has_sqrt(&e))))
 }
 
 /// Whether two exact values are the same number, even when their forms

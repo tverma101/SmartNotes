@@ -245,7 +245,7 @@ fn absolute_equation(argument: &Polynomial, bound: &Polynomial) -> Result<LineSe
     if set.spans.len() == 1 && set.spans[0].lo.is_none() && set.spans[0].hi.is_none() {
         return Ok(LineSet::Equation(SolutionList {
             everything: true,
-            excluded: Polynomial::constant(Rational::ZERO),
+            excluded: Polynomial::constant(Rational::ONE),
             roots: Polynomial::constant(Rational::ONE),
         }));
     }

@@ -101,6 +101,32 @@ fn witness(poly: &Polynomial) -> Result<Rational, StepError> {
     Err(StepError::NoCounterexample)
 }
 
+/// An exact point where a nonzero polynomial is not zero and both rational
+/// functions are defined (avoiding poles of either side).
+fn witness_defined(
+    poly: &Polynomial,
+    left: &RationalFunction,
+    right: &RationalFunction,
+) -> Result<Rational, StepError> {
+    for n in 0..=96i128 {
+        let at = if n == 0 {
+            Rational::ZERO
+        } else if n % 2 == 1 {
+            Rational::from_int((n + 1) / 2)
+        } else {
+            Rational::from_int(-(n / 2))
+        };
+        let value = poly.evaluate(at).ok_or(StepError::Overflow)?;
+        if !value.is_zero()
+            && exact_value(left, at).is_some()
+            && exact_value(right, at).is_some()
+        {
+            return Ok(at);
+        }
+    }
+    Err(StepError::NoCounterexample)
+}
+
 /// The exact value of a rational integrand at a point.
 fn value_at(f: &RationalFunction, at: Rational) -> Result<Rational, StepError> {
     let num = f.numerator.evaluate(at).ok_or(StepError::Overflow)?;
@@ -264,7 +290,7 @@ fn partial_fractions(input: &str) -> Result<MethodCheck, StepError> {
         )
         .map_err(StepError::Canon)?;
     if !cross.is_zero() {
-        let at = witness(&cross)?;
+        let at = witness_defined(&cross, &left, &right)?;
         // The written decomposition is what the step claims; the fraction is
         // what it should be.
         let actual = exact_value(&right, at).ok_or(StepError::Undefined)?;
@@ -298,12 +324,16 @@ fn substitution(input: &str) -> Result<MethodCheck, StepError> {
     if function.denominator.degree().unwrap_or(0) > 0 || !function.exclusions.is_empty() {
         return Err(StepError::UnsupportedIntegral);
     }
+    let den = function.denominator.coeff(0);
+    if den.is_zero() {
+        return Err(StepError::Undefined);
+    }
     let linear = &function.numerator;
     if linear.degree() != Some(1) {
         return Err(StepError::UnsupportedIntegral);
     }
-    let a = linear.coeff(1);
-    let b = linear.coeff(0);
+    let a = linear.coeff(1).over(den).ok_or(StepError::Overflow)?;
+    let b = linear.coeff(0).over(den).ok_or(StepError::Overflow)?;
     if a.is_zero() {
         return Err(StepError::UnsupportedIntegral);
     }

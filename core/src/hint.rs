@@ -90,11 +90,15 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
         return None;
     }
     let chars: Vec<char> = current.chars().collect();
-    let answer_at = chars.iter().rposition(|c| *c == '=').map_or(0, |i| i + 1);
+    let min_start = if answer_only {
+        answer_start(current, &chars)
+    } else {
+        0
+    };
     let previous_numbers = numbers(previous);
     let mut best: Option<(u8, Repair)> = None;
-    for edit in edits(&chars, &previous_numbers) {
-        if answer_only && edit.start < answer_at {
+    for edit in edits(&chars, &previous_numbers, min_start) {
+        if edit.start < min_start {
             continue;
         }
         let line = apply(&chars, &edit);
@@ -145,9 +149,56 @@ fn apply(chars: &[char], edit: &Edit) -> String {
     out
 }
 
-fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
+/// Where the answer portion of a self-contained claim starts (in char indices).
+/// Only top-level `=` (outside `{}`, `()`, `[]`) splits question from answer, so
+/// `sum_{n=1}^inf ... diverges` never treats `n=1` as the answer boundary.
+/// Verdict-word claims (`has radius`, `converges to`, `on`, `at`) restrict
+/// repairs to their trailing clause; pure verdict claims (`diverges`/`converges`)
+/// return `chars.len()` so repairs never rewrite the question.
+fn answer_start(current: &str, chars: &[char]) -> usize {
+    let mut depth = 0i32;
+    let mut top_eq = None;
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = (depth - 1).max(0),
+            '=' | '≈' | '<' | '>' | '≤' | '≥'
+                if depth == 0 && (top_eq.is_none() || c == '=' || c == '≈') =>
+            {
+                top_eq = Some(i + 1);
+            }
+            _ => {}
+        }
+    }
+    if let Some(at) = top_eq {
+        // An inequality inside a verdict clause like `x^2 is increasing on x > 0`
+        // should still allow repairing the answer clause starting after ` on `.
+        if let Some(clause) = clause_start(current) {
+            if clause < at {
+                return clause;
+            }
+        }
+        return at;
+    }
+    clause_start(current).unwrap_or(chars.len())
+}
+
+fn clause_start(current: &str) -> Option<usize> {
+    let lower = current.to_ascii_lowercase();
+    for needle in [" converges to ", " has radius ", " on ", " at "] {
+        if let Some(byte_at) = lower.rfind(needle) {
+            return Some(current[..byte_at + needle.len()].chars().count());
+        }
+    }
+    None
+}
+
+fn edits(chars: &[char], previous_numbers: &[i128], min_start: usize) -> Vec<Edit> {
     let mut out = Vec::new();
     for (i, c) in chars.iter().enumerate() {
+        if i < min_start {
+            continue;
+        }
         let replacement = match c {
             '+' => Some("-"),
             '-' | '−' | '–' => Some("+"),
@@ -166,7 +217,26 @@ fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
             out.push(Edit::new(i, i + 1, "", Kind::Sign, 0));
         }
     }
+    // A slip often lands on a value made from two numbers above, as in
+    // `2x+6=14` to `2x=20`: 14 - 6 = 8 is the right side. Compute pairwise
+    // sums and differences once per hint call rather than per number token.
+    let mut pairs = Vec::new();
+    for (i, a) in previous_numbers.iter().enumerate() {
+        for b in previous_numbers.iter().skip(i + 1) {
+            if let Some(v) = a.checked_sub(*b) {
+                pairs.push(v);
+            }
+            if let Some(v) = a.checked_add(*b) {
+                pairs.push(v);
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
     for (start, end) in numbers_in(chars) {
+        if start < min_start {
+            continue;
+        }
         let text: String = chars[start..end].iter().collect();
         let Ok(n) = text.parse::<i128>() else { continue };
         let mut values = Vec::new();
@@ -193,17 +263,7 @@ fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
         for v in previous_numbers.iter().filter(|v| **v != n).take(32) {
             out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
         }
-        // A slip often lands on a value made from two numbers above, as in
-        // `2x+6=14` to `2x=20`: 14 - 6 = 8 is the right side.
-        let mut pairs = Vec::new();
-        for (i, a) in previous_numbers.iter().enumerate() {
-            for b in previous_numbers.iter().skip(i + 1) {
-                pairs.extend([a.checked_sub(*b), a.checked_add(*b)]);
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        for v in pairs.into_iter().flatten().filter(|v| *v != n).take(32) {
+        for &v in pairs.iter().filter(|&&v| v != n).take(32) {
             out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
         }
         let mut seen = std::collections::HashSet::new();

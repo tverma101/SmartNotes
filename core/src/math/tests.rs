@@ -9701,3 +9701,424 @@ fn random_steps_agree_with_pointwise_truth() {
     // drop this below the bound. Today right=1108 wrong=570.
     assert!(right + wrong > 1600, "too many grey verdicts: right={right} wrong={wrong} other={other}");
 }
+
+#[test]
+fn audit_math_soundness_and_hardening_regressions() {
+    use crate::check::{check, CheckCache, LineState};
+    use crate::hint::{hint, Hint};
+
+    // 1. Unit parser: unary minus binds outside exponentiation.
+    assert!(matches!(
+        unit_claim("-(2 m)^2 = 4 m^2"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert_eq!(unit_claim("-(2 m)^2 = -4 m^2"), Ok(UnitCheck::Right));
+    assert!(matches!(
+        unit_claim("-2^2 m = 4 m"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+    assert_eq!(unit_claim("-2^2 m = -4 m"), Ok(UnitCheck::Right));
+
+    // 2. Single-letter units do not hijack algebra or series using `m`, `s`, etc.
+    assert!(!is_unit_claim("(m + 1)^2 = m^2 + 2 * m + 1"));
+    assert_eq!(
+        check(&["(m + 1)^2 = m^2 + 2 * m + 1"]).lines,
+        vec![LineState::Premise]
+    );
+    assert_eq!(
+        check(&["3 * m = m + 10", "2 * m = 10", "m = 5"]).lines,
+        vec![LineState::Premise, LineState::Proven, LineState::Proven]
+    );
+    assert_eq!(
+        check(&["m^2 = 2 * m", "m = 0 or m = 2"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+    assert!(matches!(
+        check(&["sum_{k=1}^m k = m*(m+1)/2"]).lines.as_slice(),
+        [LineState::Series {
+            result: SeriesResult::ClosedForm { .. },
+        }]
+    ));
+
+    // 3. Substitution respects constant denominator in u = (x + 1)/2.
+    assert!(matches!(
+        method_claim("substitution u = (x + 1)/2 in int (x + 1) dx = int u du"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        method_claim("substitution u = (x + 1)/2 in int_1^3 (x + 1) dx = int_2^4 u du"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        method_claim("substitution u = (x + 1)/2 in int (x + 1)/2 dx = int 2*u du"),
+        Ok(MethodCheck::Right)
+    ));
+
+    // 4. All-reals absolute-value identity uses excluded = ONE, not ZERO.
+    assert!(!matches!(
+        check(&["(x - 5)/(x - 5) = 1", "|0| = 0"]).lines[1],
+        LineState::Proven
+    ));
+    assert_eq!(
+        check_step("|0| = 0", "x = 1"),
+        Step::Unsupported(StepError::IncompleteSolutions)
+    );
+    assert_eq!(
+        check(&["|0| = 0", "x = x"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+
+    // 5. Exp/log normalization never zeros out terms on i128 overflow and cancels exact inverse logs.
+    assert!(!matches!(
+        derivative_claim(
+            "d/dx (100000000000000000000000000000000000000*x*ln(12) + 100000000000000000000000000000000000000*x*ln(3)) = 0"
+        ),
+        Ok(DerivativeCheck::Right { .. })
+    ));
+    assert!(!matches!(
+        derivative_claim(
+            "d/dx (x^2 + 100000000000000000000000000000000000000*x*ln(12) + 100000000000000000000000000000000000000*x*ln(3)) = 2x"
+        ),
+        Ok(DerivativeCheck::Right { .. })
+    ));
+    assert!(matches!(
+        derivative_claim("d/dx (x*ln(6) + x*ln(1/6)) = 0"),
+        Ok(DerivativeCheck::Right { .. })
+    ));
+
+    // 6. Mixed trig tracks non-negative radicand constraints for sqrt and asin/acos.
+    for false_domain in [
+        "d/dx (1/x) = -1 / (x * sqrt(x)^2)",
+        "d/dx (1/x) = 1 / (x * sqrt(-x)^2)",
+        "d/dx (1 / (1 - x^2)) = 2x / (1 - x^2)^2 + 0 * asin(x)",
+        "d/dx (1 / (x^2 - 1)) = -2x / (sqrt(1 - x^2)^2)^2",
+    ] {
+        assert!(
+            !matches!(derivative_claim(false_domain), Ok(DerivativeCheck::Right { .. })),
+            "must not prove false domain: {false_domain}"
+        );
+    }
+
+    // 7 & 28. SequenceScope: duplicate stated entries cannot override lists/general terms,
+    // and 2-term lists never fix a general term or parameter.
+    for lines in [
+        &["2, 5, 8, 11", "a_1 = 99", "a_1 = 99"][..],
+        &["given a(n) = 3n - 1", "a_5 = 999", "a_5 = 999"][..],
+        &["a_1 = 99", "a_1 = 99"][..],
+    ] {
+        let got = check(lines).lines;
+        assert!(
+            !got.iter().any(|s| matches!(s, LineState::Series { .. })),
+            "must not be green: {lines:?} -> {got:?}"
+        );
+    }
+    assert!(matches!(
+        SequenceScope::new(&["0, 3", "a_n = 3n - 3"]).check_at(1, "a_n = 3n - 3"),
+        Err(StepError::UnsupportedSeries)
+    ));
+    assert!(matches!(
+        SequenceScope::new(&["0, 3", "a_n = n^2 - 1"]).check_at(1, "a_n = n^2 - 1"),
+        Err(StepError::UnsupportedSeries)
+    ));
+    assert_eq!(
+        SequenceScope::new(&["2, 4", "d = 2"]).check_at(1, "d = 2"),
+        Ok(SequenceVerdict::Context)
+    );
+    assert_eq!(
+        SequenceScope::new(&["2, 4", "r = 2"]).check_at(1, "r = 2"),
+        Ok(SequenceVerdict::Context)
+    );
+
+    // 8 & 9. Discrete sets respect universe U and congruences reject mixed x/n.
+    for law in ["(A')' = A", "A ∪ A' = U", "A ∩ U = A", "A ∪ U = U"] {
+        let scope = DiscreteScope::new(&["U = {1, 2, 3}", law]);
+        assert_eq!(scope.check(law), Ok(DiscreteCheck::Right), "{law}");
+    }
+    for mixed in [
+        "x ≡ n (mod 5)",
+        "x^2 + 1 ≡ n^2 + 1 (mod 7)",
+        "2*x ≡ 2*n + 6 (mod 6)",
+    ] {
+        assert_eq!(
+            discrete_claim(mixed),
+            Err(StepError::UnsupportedDiscrete),
+            "{mixed}"
+        );
+    }
+
+    // 10. Vectors reject single trailing characters after the second vector.
+    for bad_vec in [
+        "[1, 2] + [3, 4]² = [4, 6]",
+        "[1, 2] + [3, 4]' = [4, 6]",
+        "(3, 4) - (1, 1)³ = (2, 3)",
+        "[1, 2] . [3, 4]2 = 11",
+        "[1, 2, 3] x [4, 5, 6]* = [-3, 6, -3]",
+    ] {
+        assert!(
+            vector_claim(bad_vec).is_err(),
+            "trailing char must not prove green: {bad_vec}"
+        );
+    }
+
+    // 11. Vertical slope checks RHS validity and y-coordinate definedness.
+    for grey_slope in [
+        "slope((1, 2), (1, 5)) = slope((1, 2), (1, 5))",
+        "slope((1, 2), (1, 5)) = (5 - 2)/(1 - 1)",
+        "slope((1, 2), (1, 5)) = DNE",
+        "slope((1, 1/0), (1, 2)) = 5",
+        "slope((x1, 1/0), (x1, y2)) = undefined",
+    ] {
+        assert!(
+            coord_claim(grey_slope).is_err(),
+            "vertical slope edge case must stay grey: {grey_slope}"
+        );
+    }
+
+    // 12 & 13 & 14. Parser half_power explosion, multivar recursion depth, and exact.rs i128::MAX overflow.
+    let mut nested = "x".to_string();
+    for _ in 0..30 {
+        nested = format!("({nested})^(3/2)");
+    }
+    assert!(parse(&nested).is_err());
+    let deep_parens = format!("{}x+y{}", "(".repeat(200), ")".repeat(200));
+    assert!(multivar_claim(&format!("partial dx of {deep_parens} = 1")).is_err());
+    let _ = check_step(
+        "sin(pi / 170141183460469231731687303715884105727) = 0",
+        "sin(pi / 170141183460469231731687303715884105727) = 0",
+    );
+
+    // 15 & 16 & 23b. Multivar render unit fractions, Reader::term after `/`, and rational 2-var given RHS.
+    let Ok(Step::Wrong { counterexample }) = Ok::<_, StepError>(check_step(
+        "partial dx of x^2/4 = x",
+        "partial dx of x^2/4 = x",
+    )) else {
+        panic!("partial dx of x^2/4 = x must be wrong");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::TwoVariable {
+            expected: "1/2x".to_string(),
+            claimed: "x".to_string(),
+        })
+    );
+    assert_eq!(
+        check_step("partial dx of 1/2 * x^2 = x", "partial dx of 1/2 * x^2 = x"),
+        Step::Right
+    );
+    assert_eq!(
+        GivenScope::new(&["given f(x, y) = x / y"]).check("f(1, 2) = 1/2"),
+        Ok(Step::Right)
+    );
+    assert!(matches!(
+        GivenScope::new(&["given f(x, y) = x / y"]).check("f(1, 2) = 1/3"),
+        Ok(Step::Wrong { .. })
+    ));
+
+    // 17. Systemic 0^0 and (1/u)^0 refusal.
+    for zero_pow in [
+        "maclaurin x^0 / (1 - x) degree 2 = 1 + x + x^2",
+        "sum_{k=0}^n k^0 = n + 1",
+        "0^0 ≡ 1 (mod 5)",
+        "(pi - pi)^0 = 1",
+        "0^0 + pi = 1 + pi",
+        "0^0 + ln(2) = 1 + ln(2)",
+        "0^0 + sqrt(2) = 1 + sqrt(2)",
+        "sin(0^0 - 1) = 0",
+        "cos(x) + sin(x^0 - 1) = cos(x)",
+        "sum_{n=1}^3 0^0 = 3",
+        "0^0 m = 1 m",
+        "partial dx of x*0^0 + y = 1",
+        "(y2 - y1)/(x2 - x1) + (1/x1)^0 = (y2 - y1)/(x2 - x1) + 1",
+        "distance((0, 0), (3, 4)) = 5 * 0^0",
+    ] {
+        assert_ne!(
+            check_step(zero_pow, zero_pow),
+            Step::Right,
+            "0^0 or dropped exclusion must not prove green: {zero_pow}"
+        );
+    }
+    assert_ne!(
+        check(&["y + (1/y)^0", "y + 1"]).lines[1],
+        LineState::Proven
+    );
+    assert!(GivenScope::new(&["given f(x) = 2x + x^0"])
+        .check("f^-1(1) = 0")
+        .is_err());
+
+    // 18 & 35. Hints never mutate the question on self-contained claims, and don't starve RHS edits.
+    assert_eq!(
+        hint("sum_{n=1}^inf 1/n^2 diverges", "sum_{n=1}^inf 1/n^2 diverges"),
+        Some(Hint::Generic)
+    );
+    assert_eq!(
+        hint("-x^2 is increasing on x > 0", "-x^2 is increasing on x > 0"),
+        Some(Hint::Generic)
+    );
+    assert_eq!(
+        hint("int_1^inf 1/x^2 dx diverges", "int_1^inf 1/x^2 dx diverges"),
+        Some(Hint::Generic)
+    );
+    if let Some(Hint::Repair(r)) = hint("ln(2) + ln(3) = ln(4)", "ln(2) + ln(3) = ln(4)") {
+        let eq_pos = "ln(2) + ln(3) = ln(4)".find('=').unwrap();
+        assert!(r.start > eq_pos, "must only repair RHS, got {r:?}");
+    }
+    if let Some(Hint::Repair(r)) = hint(
+        "power series for 1/(1 - 2x) has radius 1",
+        "power series for 1/(1 - 2x) has radius 1",
+    ) {
+        let clause = "power series for 1/(1 - 2x) has radius ".len();
+        assert!(r.start >= clause, "must not mutate question: {r:?}");
+    }
+    assert!(matches!(
+        hint(
+            "mean of [1, 2, 3, 4, 5, 6, 7, 8] = 99",
+            "mean of [1, 2, 3, 4, 5, 6, 7, 8] = 99",
+        ),
+        Some(Hint::Generic | Hint::Repair(_))
+    ));
+    // RHS edit must not be starved by >MAX_EDITS LHS edits.
+    let long_lhs = "mean of [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] = 54";
+    assert!(matches!(hint(long_lhs, long_lhs), Some(Hint::Repair(r)) if r.to == "55"));
+
+    // 19. Bare `r = ...` and `d = ...` do not hijack algebra boxes.
+    assert_eq!(
+        check(&["2r + 6 = 14", "2r = 8", "r = 4"]).lines,
+        vec![LineState::Premise, LineState::Proven, LineState::Proven]
+    );
+    assert!(matches!(
+        check(&["2r + 6 = 14", "2r = 8", "r = 999"]).lines[2],
+        LineState::Wrong { .. }
+    ));
+    assert_eq!(
+        check(&["2d + 6 = 14", "2d = 8", "d = 4"]).lines,
+        vec![LineState::Premise, LineState::Proven, LineState::Proven]
+    );
+    assert_eq!(
+        check(&["mean(2, 4, r) = 5", "r = 9"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+
+    // 21. Stationary point alone with empty computed region is wrong, not green.
+    assert!(matches!(
+        application_claim("x^3 is decreasing on 0 <= x <= 0"),
+        Ok(ApplicationCheck::Wrong { .. })
+    ));
+
+    // 22. Mean equation unknown matching is case-sensitive and ignores function calls.
+    assert_ne!(
+        check(&["mean(2, 4, a) = 5", "A = 9"]).lines[1],
+        LineState::Proven
+    );
+    assert_ne!(
+        check(&["mean(2, 4, a) = 5", "a(2) = 18"]).lines[1],
+        LineState::Proven
+    );
+
+    // 23a. Restricted given cannot be bypassed via symbolic expressions.
+    let restricted = GivenScope::new(&["given f(x) = x^2, x >= 0"]);
+    assert_ne!(
+        restricted.check("f(-x^2 - 1) + f(x) = (x^2 + 1)^2 + x^2"),
+        Ok(Step::Right)
+    );
+    assert!(matches!(
+        restricted.check("f(x - x - 3) + x = 9 + x"),
+        Ok(Step::Wrong { .. })
+    ));
+
+    // 24. Negative percent base refused; stats claims with `%` not hijacked by percent lane.
+    assert!(percent_claim("percent change from -10 to -5 = -50%").is_err());
+    assert!(percent_claim("percent change from -10 to -5 = 50%").is_err());
+    assert!(percent_claim("increase -10 by 50% = -15").is_err());
+    assert!(!is_percent_claim("mean of [50%, 100%] = 75%"));
+
+    // 25. False first numeric line is red Wrong, not grey NoCounterexample.
+    for false_num in ["2 + 2 = 5", "1/2 + 1/4 = 2/3", "2:3 = 4:5", "1/3 ≈ 0.34"] {
+        assert!(
+            matches!(check(&[false_num]).lines[0], LineState::Wrong { .. }),
+            "false first numeric claim must be red: {false_num}"
+        );
+    }
+
+    // 26. Partial fractions witness avoids poles so wrong decompositions are red.
+    assert!(matches!(
+        method_claim("partial fractions 1/(x*(x - 1)) = 1/(x - 1)"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+    assert!(matches!(
+        method_claim("partial fractions 1/x = 1/(x - 1)"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
+
+    // 29. Reversed coordinate claims are not hijacked by vector lane.
+    assert_eq!(
+        check(&["(3, 4) = ((1+5)/2, (2+6)/2)"]).lines,
+        vec![LineState::Proven]
+    );
+    assert_eq!(
+        check(&["(3, 4) = midpoint((1, 2), (5, 6))"]).lines,
+        vec![LineState::Proven]
+    );
+    assert_eq!(
+        check(&["(3/2, 2) = (1.5, 2)"]).lines,
+        vec![LineState::Proven]
+    );
+
+    // 30. English article "a" does not break one_unknown on applications claims.
+    assert_eq!(
+        check(&["t^2 has a local minimum at t = 0"]).lines,
+        vec![LineState::Application]
+    );
+    assert_eq!(
+        check(&["a^2 has a local minimum at a = 0"]).lines,
+        vec![LineState::Application]
+    );
+
+    // 31. Unit parser handles parenthesised numeric denominators/factors.
+    assert_eq!(unit_claim("10 m / (2 s) = 5 m/s"), Ok(UnitCheck::Right));
+    assert_eq!(unit_claim("2 m * (3 s) = 6 m*s"), Ok(UnitCheck::Right));
+    assert_eq!(unit_claim("2 m (3 s) = 6 m*s"), Ok(UnitCheck::Right));
+    assert!(matches!(
+        unit_claim("10 m / (2 s) = 9 m/s"),
+        Ok(UnitCheck::Wrong { .. })
+    ));
+
+    // 32. Radical lane catches half-integer power spellings.
+    assert!(matches!(check(&["2^(0.5) = 1.414"]).lines[0], LineState::Wrong { .. }));
+    assert!(matches!(check(&["2^(1 / 2) = 1.414"]).lines[0], LineState::Wrong { .. }));
+    assert!(matches!(check(&["2^(3/2) = 5"]).lines[0], LineState::Wrong { .. }));
+    assert_eq!(check(&["2^(0.5) < 3/2"]).lines, vec![LineState::Proven]);
+
+    // 33. Squared/unreduced shared denominators prove green across trig, multivar, and coord.
+    assert!(matches!(
+        trig_claim("tan(x) + tan(x) = 2*tan(x)"),
+        Ok(TrigCheck::Right(_))
+    ));
+    assert!(matches!(
+        trig_claim("sec(x) - tan(x) = (1 - sin(x))/cos(x)"),
+        Ok(TrigCheck::Right(_))
+    ));
+    assert!(matches!(
+        trig_claim("tan(x) + tan(x) + tan(y) = 2*tan(x) + tan(y)"),
+        Ok(TrigCheck::Right(_))
+    ));
+    assert_eq!(
+        check(&["1/y + 1/y", "2/y"]).lines,
+        vec![LineState::Premise, LineState::Proven]
+    );
+    assert!(matches!(
+        coord_claim("(y2 - y1)/(x2 - x1) = y2/(x2 - x1) - y1/(x2 - x1)"),
+        Ok(MethodCheck::Right)
+    ));
+    assert!(matches!(
+        coord_claim("(y2 - y1)/(x2 - x1) = (y2 - y1)*(x2 - x1)/(x2 - x1)^2"),
+        Ok(MethodCheck::Right)
+    ));
+
+    // 34. CheckCache::flags stays bounded across >5000 unique lines.
+    let mut cache = CheckCache::new();
+    for k in 0..4200 {
+        let s = format!("x + {k} = {k}");
+        let _ = crate::check::check_with_cache(&[s.as_str()], &mut cache);
+    }
+    assert!(cache.flags_len() <= 4096);
+}

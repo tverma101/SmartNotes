@@ -453,6 +453,16 @@ fn stationary(function: &RationalFunction, at: Rational) -> bool {
     value_at(&derivative, at) == Some(Rational::ZERO)
 }
 
+/// Whether `at` sits on the boundary of at least one monotonic region in
+/// `computed`. An isolated stationary point with no adjacent monotonic region
+/// (such as `x^3 is decreasing on 0 <= x <= 0`) is never a boundary convention.
+fn borders_computed(computed: &Regions, at: Rational) -> bool {
+    computed
+        .spans
+        .iter()
+        .any(|span| span.lo == Some(at) || span.hi == Some(at))
+}
+
 fn compare_regions(
     function: &RationalFunction,
     computed: &Regions,
@@ -464,7 +474,10 @@ fn compare_regions(
     // it names a hole or a point with the opposite sign. A merely partial
     // claim is reported at an exact missing point when no inclusion exists.
     for at in &candidates {
-        if claimed_contains(claimed, *at)? && !computed.contains(*at)? && !stationary(function, *at) {
+        if claimed_contains(claimed, *at)?
+            && !computed.contains(*at)?
+            && !(stationary(function, *at) && borders_computed(computed, *at))
+        {
             return Ok(ApplicationCheck::Wrong {
                 evidence: ApplicationEvidence::MonotonicExtra {
                     at: *at,
@@ -474,7 +487,10 @@ fn compare_regions(
         }
     }
     for at in &candidates {
-        if computed.contains(*at)? && !claimed_contains(claimed, *at)? && !stationary(function, *at) {
+        if computed.contains(*at)?
+            && !claimed_contains(claimed, *at)?
+            && !(stationary(function, *at) && borders_computed(computed, *at))
+        {
             return Ok(ApplicationCheck::Wrong {
                 evidence: ApplicationEvidence::MonotonicMissing {
                     at: *at,

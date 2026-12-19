@@ -9,7 +9,7 @@ use super::*;
 pub fn is_percent_claim(input: &str) -> bool {
     let s = input.trim();
     s.contains('%')
-        && (find_ci(s, " of ").is_some()
+        && (find_ci(s, " of ").is_some_and(|at| s[..at].trim().ends_with('%'))
             || starts_ci(s, "percent change from ")
             || starts_ci(s, "percentage change from ")
             || starts_ci(s, "increase ")
@@ -35,6 +35,9 @@ pub fn percent_claim(input: &str) -> Result<Step, StepError> {
         return compare(actual, number(right)?);
     }
     if let Some((base, rate, up)) = change(left) {
+        if base.numer() < 0 {
+            return Err(StepError::Undefined);
+        }
         let part = base
             .times(rate)
             .ok_or(StepError::Overflow)?
@@ -53,7 +56,7 @@ pub fn percent_claim(input: &str) -> Result<Step, StepError> {
     let (from, to) = split_ci(rest, " to ").ok_or(StepError::NumericForm)?;
     let from = number(from)?;
     let to = number(to)?;
-    if from.is_zero() {
+    if from.numer() <= 0 {
         return Err(StepError::Undefined);
     }
     let claimed = right
