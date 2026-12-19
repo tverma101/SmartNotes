@@ -7,8 +7,10 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.Locale;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -28,6 +30,7 @@ final class ExplainerKeys {
     private static final String ALIAS = "SmartNotesExplainerKey";
     private static final String CIPHERTEXT = "key_ciphertext";
     private static final String IV = "key_iv";
+    private static final String KEY_ORIGIN = "key_origin";
     private static final int TAG_BITS = 128;
 
     private ExplainerKeys() {
@@ -54,13 +57,43 @@ final class ExplainerKeys {
         return (SecretKey) store.getKey(ALIAS, null);
     }
 
-    /** The saved key, or "" when there is none or it cannot be read. */
+    /** Normalized `scheme://host[:port]` origin used to bind a saved key to its endpoint. */
+    static String originOf(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "";
+        try {
+            URI u = new URI(raw.trim());
+            String scheme = u.getScheme();
+            String host = u.getHost();
+            if (scheme == null || host == null) return "";
+            scheme = scheme.toLowerCase(Locale.ROOT);
+            host = host.toLowerCase(Locale.ROOT);
+            int port = u.getPort();
+            boolean defaultPort = port == -1
+                    || ("https".equals(scheme) && port == 443)
+                    || ("http".equals(scheme) && port == 80);
+            return defaultPort ? (scheme + "://" + host) : (scheme + "://" + host + ":" + port);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** The saved key for the configured endpoint, or "" when absent, unreadable, or bound to another origin. */
     static synchronized String key(Context c) {
+        return keyForUrl(c, setting(c, "base_url"));
+    }
+
+    /** The saved key only if it is bound to `url`'s origin (or legacy unbound), else "". */
+    static synchronized String keyForUrl(Context c, String url) {
         if (c == null) return "";
         SharedPreferences p = prefs(c);
         String encoded = p.getString(CIPHERTEXT, "");
         String iv = p.getString(IV, "");
         if (encoded.isEmpty() || iv.isEmpty()) return "";
+        String bound = p.getString(KEY_ORIGIN, "");
+        if (!bound.isEmpty()) {
+            String target = originOf(url);
+            if (target.isEmpty() || !bound.equals(target)) return "";
+        }
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key(),
@@ -79,37 +112,9 @@ final class ExplainerKeys {
         return !key(c).isEmpty();
     }
 
-    static synchronized boolean saveKey(Context c, String value) {
-        String clean = value == null ? "" : value.trim();
-        if (clean.isEmpty()) return clearKey(c);
-        try {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, key());
-            byte[] ciphertext = cipher.doFinal(clean.getBytes(StandardCharsets.UTF_8));
-            boolean saved = prefs(c).edit()
-                    .putString(CIPHERTEXT, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
-                    .putString(IV, Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                    .commit();
-            return saved && clean.equals(key(c));
-        } catch (Exception e) {
-            Log.w(TAG, "could not save the explainer key");
-            clearKey(c);
-            return false;
-        }
-    }
-
     static synchronized boolean clearKey(Context c) {
         if (c == null) return false;
-        return prefs(c).edit().remove(CIPHERTEXT).remove(IV).commit();
-    }
-
-    /** True only once the editor commit has persisted. */
-    static synchronized boolean saveSettings(Context c, String baseUrl, String model) {
-        if (c == null) return false;
-        return prefs(c).edit()
-                .putString("base_url", baseUrl == null ? "" : baseUrl)
-                .putString("model", model == null ? "" : model)
-                .commit();
+        return prefs(c).edit().remove(CIPHERTEXT).remove(IV).remove(KEY_ORIGIN).commit();
     }
 
     static synchronized String setting(Context c, String name) {
@@ -119,30 +124,67 @@ final class ExplainerKeys {
     }
 
     /**
-     * Applies one settings save Rust handed over in memory over JNI: the
-     * address and model become the saved settings, and a key is encrypted
-     * (or removed). The plain key arrives as a String argument and never
-     * touches disk, so process death cannot leave it behind.
+     * Applies one settings save Rust handed over in memory over JNI in a
+     * single atomic SharedPreferences commit, binding any stored key to the
+     * saved endpoint's origin. Process death can never leave a new address
+     * paired with an old key.
      */
     static synchronized boolean applySave(Context c, String baseUrl, String model,
                                             String key, boolean removeKey) {
-        // Persist the address and model first: only a committed settings
-        // write may be followed by a key change, so a failed commit
-        // reports failure and leaves the old pairing standing. Success
-        // is reported only after every write has persisted.
+        if (c == null) return false;
+        SharedPreferences p = prefs(c);
         String oldUrl = setting(c, "base_url");
         String oldModel = setting(c, "model");
-        if (!saveSettings(c, baseUrl, model)) return false;
-        // A failed removal stops here, so a new key is never stored when
-        // the address is about to be put back.
-        boolean ok = !removeKey || clearKey(c);
-        if (ok && key != null) ok = saveKey(c, key);
-        if (!ok) {
-            // The store holds the old key, or none: put the old address
-            // back so that key is never sent to the new one. If even that
-            // commit fails, drop the key rather than leave the two paired.
-            if (!saveSettings(c, oldUrl, oldModel)) clearKey(c);
+        String oldCipher = p.getString(CIPHERTEXT, "");
+        String oldIv = p.getString(IV, "");
+        String oldOrigin = p.getString(KEY_ORIGIN, "");
+
+        String cleanUrl = baseUrl == null ? "" : baseUrl;
+        String cleanModel = model == null ? "" : model;
+        String newOrigin = originOf(cleanUrl);
+        String cleanKey = key == null ? null : key.trim();
+
+        String newCipher = null;
+        String newIv = null;
+        if (cleanKey != null && !cleanKey.isEmpty()) {
+            try {
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, key());
+                byte[] ciphertext = cipher.doFinal(cleanKey.getBytes(StandardCharsets.UTF_8));
+                newCipher = Base64.encodeToString(ciphertext, Base64.NO_WRAP);
+                newIv = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP);
+            } catch (Exception e) {
+                Log.w(TAG, "could not encrypt the explainer key");
+                return false;
+            }
         }
-        return ok;
+
+        boolean originChanged = !oldOrigin.isEmpty() && !oldOrigin.equals(newOrigin);
+        SharedPreferences.Editor ed = p.edit()
+                .putString("base_url", cleanUrl)
+                .putString("model", cleanModel);
+        if (newCipher != null) {
+            ed.putString(CIPHERTEXT, newCipher)
+              .putString(IV, newIv)
+              .putString(KEY_ORIGIN, newOrigin);
+        } else if (removeKey || (cleanKey != null && cleanKey.isEmpty()) || originChanged) {
+            ed.remove(CIPHERTEXT).remove(IV).remove(KEY_ORIGIN);
+        }
+        if (!ed.commit()) return false;
+
+        if (newCipher != null && !cleanKey.equals(keyForUrl(c, cleanUrl))) {
+            // Decryption verification failed: roll back atomically to the old pairing.
+            SharedPreferences.Editor rb = p.edit()
+                    .putString("base_url", oldUrl)
+                    .putString("model", oldModel);
+            if (!oldCipher.isEmpty() && !oldIv.isEmpty()) {
+                rb.putString(CIPHERTEXT, oldCipher).putString(IV, oldIv).putString(KEY_ORIGIN, oldOrigin);
+            } else {
+                rb.remove(CIPHERTEXT).remove(IV).remove(KEY_ORIGIN);
+            }
+            rb.commit();
+            return false;
+        }
+        return true;
     }
 }

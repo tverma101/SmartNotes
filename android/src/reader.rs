@@ -26,6 +26,9 @@ struct Shared {
     last_sent: u64,
     /// Set whenever `set_enabled(true)` is called so load backoff resets immediately.
     reset_retry: bool,
+    /// True while the worker currently holds an open ONNX session or is executing a batch.
+    session_loaded: bool,
+    busy: bool,
     stopped: bool,
 }
 
@@ -93,7 +96,22 @@ impl Reader {
             s.cancelled_through = s.last_sent;
             self.cancel.store(true, Ordering::Release);
         }
-        cv.notify_one();
+        cv.notify_all();
+    }
+
+    /// Disables the reader, cancels any in-flight batch, and waits (up to
+    /// `timeout`) for the worker to drop its ONNX session and exit any active
+    /// file-open before the caller deletes bundle files on disk.
+    #[allow(dead_code)]
+    pub(crate) fn disable_and_wait(&self, timeout: std::time::Duration) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.enabled = false;
+        s.pending = None;
+        s.cancelled_through = s.last_sent;
+        self.cancel.store(true, Ordering::Release);
+        cv.notify_all();
+        let _ = cv.wait_timeout_while(s, timeout, |s| !s.stopped && (s.session_loaded || s.busy));
     }
 
     #[cfg(feature = "reader-fixture")]
@@ -171,6 +189,21 @@ extern "C" {
 /// reader for the life of the process. Attempts happen only when a batch
 /// arrives, so retrying never keeps the app awake.
 #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+fn current_reader_paths() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    #[cfg(target_os = "android")]
+    {
+        crate::reader_paths()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        (
+            std::env::var_os("SMARTNOTES_READER_DIR").map(std::path::PathBuf::from),
+            std::env::var_os("SMARTNOTES_READER_LIB").map(std::path::PathBuf::from),
+        )
+    }
+}
+
+#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
 fn run_onnx(
     shared: Arc<(Mutex<Shared>, Condvar)>,
     reply: impl Fn(u64, Outcome) + Send + 'static,
@@ -181,13 +214,17 @@ fn run_onnx(
     let mut retry = app::reader::LoadRetry::new();
     let mut cache = app::check::CheckCache::new();
     let mut line_cache = LineReadCache::new();
-    let mut last_key: Option<(std::ffi::OsString, Option<std::ffi::OsString>)> = None;
+    let mut last_key: Option<(std::path::PathBuf, Option<std::path::PathBuf>)> = None;
     let (lock, cv) = &*shared;
     loop {
         let (batch, enabled, pre_cancelled) = {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if s.stopped {
+                    drop(reader);
+                    s.session_loaded = false;
+                    s.busy = false;
+                    cv.notify_all();
                     return;
                 }
                 if s.reset_retry {
@@ -197,10 +234,13 @@ fn run_onnx(
                 if !s.enabled && reader.is_some() {
                     reader = None;
                     line_cache.clear();
+                    s.session_loaded = false;
+                    cv.notify_all();
                 }
                 if let Some(batch) = s.pending.take() {
                     let pre_cancelled = !s.enabled || batch.id <= s.cancelled_through;
                     cancel.store(pre_cancelled, Ordering::Release);
+                    s.busy = true;
                     break (batch, s.enabled, pre_cancelled);
                 }
                 s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -217,8 +257,8 @@ fn run_onnx(
                 return outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache);
             }
             if reader.is_none() && enabled {
-                if let Some(dir) = std::env::var_os("SMARTNOTES_READER_DIR") {
-                    let lib = std::env::var_os("SMARTNOTES_READER_LIB");
+                let (dir, lib) = current_reader_paths();
+                if let Some(dir) = dir {
                     let key = (dir.clone(), lib.clone());
                     if last_key.as_ref() != Some(&key) {
                         retry.reset();
@@ -226,10 +266,7 @@ fn run_onnx(
                     }
                     if retry.due(std::time::Instant::now()) {
                         let started = std::time::Instant::now();
-                        match smartnotes_onnx_reader::open_reader(
-                            std::path::Path::new(&dir),
-                            lib.as_deref().map(std::path::Path::new),
-                        ) {
+                        match smartnotes_onnx_reader::open_reader(&dir, lib.as_deref()) {
                             Ok(mut r) => {
                                 retry.succeeded();
                                 r.set_cancel(cancel.clone());
@@ -310,6 +347,16 @@ fn run_onnx(
                 outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache)
             }
         };
+        {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.enabled && reader.is_some() {
+                reader = None;
+                line_cache.clear();
+            }
+            s.session_loaded = reader.is_some();
+            s.busy = false;
+            cv.notify_all();
+        }
         log_line(&format!("reply batch {} texts={:?} states={:?}", batch_id, outcome.texts, outcome.states));
         reply(batch_id, outcome);
     }

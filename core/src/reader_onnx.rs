@@ -154,6 +154,13 @@ fn install_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Runs `f` while holding the bundle provisioning lock so filesystem
+/// swaps and deletions cannot interleave with bundle verification or open.
+pub fn with_install_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = install_lock();
+    f()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BoundedError {
     Io,
@@ -228,6 +235,15 @@ impl Bundle {
     pub fn load(dir: &Path) -> Result<Bundle, BundleError> {
         let _guard = install_lock();
         Self::load_inner(dir)
+    }
+
+    /// Loads `dir` and invokes `f` while continuously holding the provisioning
+    /// lock so `Session::open` and calibration reads cannot TOCTOU-race a
+    /// concurrent `install_bundle` or deletion.
+    pub fn load_with<T>(dir: &Path, f: impl FnOnce(Bundle) -> Result<T, String>) -> Result<T, String> {
+        let _guard = install_lock();
+        let bundle = Self::load_inner(dir).map_err(|e| format!("bundle refused: {e:?}"))?;
+        f(bundle)
     }
 
     /// The loader without the provisioning lock, for validation inside

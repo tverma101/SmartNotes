@@ -1,6 +1,7 @@
 package com.tverma101.smartnotes;
 
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -14,6 +15,11 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * One bounded call to the configured explainer provider, on its own thread.
@@ -26,6 +32,12 @@ import java.nio.file.Files;
 final class ExplainerHttp {
     private static final String TAG = "ExplainerHttp";
     private static final int MAX_BYTES = 256 * 1024;
+    /** Enforces whole-call deadlines even when an already-connected socket blocks in read(). */
+    private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "explainer-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
 
     private ExplainerHttp() {
     }
@@ -41,7 +53,7 @@ final class ExplainerHttp {
             String url = request.optString("url");
             String body = request.optString("body");
             long timeoutMs = Math.max(250, request.optLong("timeout_ms", 8000));
-            String key = ExplainerKeys.key(c);
+            String key = ExplainerKeys.keyForUrl(c, url);
             if (key.isEmpty() || url.isEmpty()) {
                 result.put("kind", "nokey");
             } else {
@@ -65,9 +77,9 @@ final class ExplainerHttp {
 
     private static void call(String url, String body, String key, long timeoutMs, JSONObject result)
             throws Exception {
-        long deadline = System.currentTimeMillis() + timeoutMs;
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         for (int attempt = 0; attempt < 2; attempt++) {
-            long remaining = deadline - System.currentTimeMillis();
+            long remaining = deadline - SystemClock.elapsedRealtime();
             if (remaining <= 0) {
                 result.put("kind", "timeout");
                 return;
@@ -82,13 +94,18 @@ final class ExplainerHttp {
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept", "application/json");
             conn.setDoOutput(true);
+            AtomicBoolean timedOut = new AtomicBoolean(false);
+            ScheduledFuture<?> cut = WATCHDOG.schedule(() -> {
+                timedOut.set(true);
+                conn.disconnect();
+            }, remaining, TimeUnit.MILLISECONDS);
             try {
                 try (OutputStream out = conn.getOutputStream()) {
                     out.write(body.getBytes(StandardCharsets.UTF_8));
                 }
                 int status = conn.getResponseCode();
                 InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                byte[] data = readCapped(in, conn, deadline);
+                byte[] data = readCapped(in, deadline, timedOut);
                 long retryAfter = retryAfter(conn.getHeaderField("Retry-After"));
                 result.put("status", status);
                 result.put("body", new String(data, StandardCharsets.UTF_8));
@@ -96,42 +113,46 @@ final class ExplainerHttp {
                 boolean retryable = status == 408 || status == 429 || (status >= 500 && status <= 599);
                 if (!retryable || attempt == 1) return;
                 long delay = retryAfter >= 0 ? retryAfter * 1000 : 500;
-                if (System.currentTimeMillis() + delay >= deadline) return;
+                if (SystemClock.elapsedRealtime() + delay >= deadline) return;
                 Thread.sleep(delay);
             } catch (SocketTimeoutException e) {
                 result.put("kind", "timeout");
                 return;
             } catch (Exception e) {
-                if (attempt == 1 || System.currentTimeMillis() + 500 >= deadline) {
+                if (timedOut.get() || SystemClock.elapsedRealtime() >= deadline) {
+                    result.put("kind", "timeout");
+                    return;
+                }
+                if (attempt == 1 || SystemClock.elapsedRealtime() + 500 >= deadline) {
                     result.put("kind", "offline");
                     return;
                 }
                 Thread.sleep(500);
             } finally {
+                cut.cancel(false);
                 conn.disconnect();
             }
         }
     }
 
     /**
-     * Reads at most the cap, but never past the whole-call deadline: a
-     * slow trickle of single bytes must not outlive the budget, so the
-     * socket timeout is re-armed to the time left before every read and
-     * the deadline is checked again after each one.
+     * Reads at most the cap, never past the monotonic whole-call deadline.
+     * The watchdog disconnects `conn` at `deadline` so even a stalled read()
+     * on an already-connected socket cannot outlive the budget.
      */
-    private static byte[] readCapped(InputStream in, HttpURLConnection conn, long deadline)
+    private static byte[] readCapped(InputStream in, long deadline, AtomicBoolean timedOut)
             throws Exception {
         if (in == null) return new byte[0];
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         try (InputStream stream = in) {
             while (out.size() <= MAX_BYTES) {
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) throw new SocketTimeoutException("deadline");
-                conn.setReadTimeout((int) Math.min(Integer.MAX_VALUE, Math.max(1, remaining)));
+                if (timedOut.get() || SystemClock.elapsedRealtime() >= deadline) {
+                    throw new SocketTimeoutException("deadline");
+                }
                 int n = stream.read(buf);
                 if (n < 0) break;
-                if (System.currentTimeMillis() >= deadline) {
+                if (timedOut.get() || SystemClock.elapsedRealtime() >= deadline) {
                     throw new SocketTimeoutException("deadline");
                 }
                 out.write(buf, 0, n);

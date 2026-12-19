@@ -1021,8 +1021,8 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
-    /// The note settings were opened from.
-    came: Option<usize>,
+    /// The note settings were opened from (by stable note ID, never vec index).
+    came: Option<Id>,
     /// The last switch flipped, on its way over.
     pub(crate) flip: Option<(Set, Ease)>,
     pub(crate) side_y: f32,
@@ -1605,15 +1605,15 @@ impl App {
 
     /// Out of the settings, back to wherever they were opened from.
     fn leave_for_home(&mut self) {
-        match self.came.take() {
-            Some(i) if i < self.notes.len() => self.open(i),
+        match self.came.take().and_then(|id| self.notes.iter().position(|n| n.id == id)) {
+            Some(i) if self.notes[i].trashed.is_none() => self.open(i),
             _ => self.go_home(),
         }
     }
 
     pub(crate) fn open_settings(&mut self, t: Topic) {
         if self.screen != Screen::Settings {
-            let from = if let Screen::Note(i) = self.screen { Some(i) } else { None };
+            let from = if let Screen::Note(i) = self.screen { Some(self.notes[i].id) } else { None };
             self.leave();
             self.fade_in();
             self.came = from;
@@ -1702,13 +1702,24 @@ impl App {
         self.save_at = None;
         let Some(dir) = self.store.clone() else { return };
         let mut failed = false;
+        let mut wrote_any = false;
         for n in self.notes.iter_mut().filter(|n| n.unsaved) {
-            n.unsaved = store::save_note(&dir, n).is_err();
-            failed |= n.unsaved;
+            let err = store::save_note_nosync_dir(&dir, n).is_err();
+            n.unsaved = err;
+            wrote_any |= !err;
+            failed |= err;
         }
         if self.shelf_unsaved {
-            self.shelf_unsaved = store::save_shelf(&dir, &self.shelf).is_err();
-            failed |= self.shelf_unsaved;
+            let err = store::save_shelf(&dir, &self.shelf).is_err();
+            self.shelf_unsaved = err;
+            if !err {
+                // `save_shelf` already synced the directory.
+                wrote_any = false;
+            }
+            failed |= err;
+        }
+        if wrote_any {
+            store::sync_dir(&dir);
         }
         if failed {
             self.say("Couldn't save. Is the tablet full?");
@@ -2051,7 +2062,7 @@ impl App {
     fn reader_reopen(&mut self) {
         let at = match self.screen {
             Screen::Note(i) => Some(i),
-            _ => self.came,
+            _ => self.came.and_then(|id| self.notes.iter().position(|n| n.id == id)),
         };
         if let Some(i) = at {
             if i < self.notes.len() {
@@ -2686,13 +2697,35 @@ impl App {
                 }
             }
             Phase::Cancel => {
+                // Scope cancellation to `p.id` so Android palm rejection
+                // (`ACTION_POINTER_UP | FLAG_CANCELED` on a palm finger)
+                // never aborts an active stylus stroke on another pointer ID.
                 self.dirty = true;
-                self.drop_plot();
-                self.pressed = None;
-                self.held = None;
-                self.touches = Touches::default();
-                self.pinch = None;
-                self.cancel();
+                if self.pressed.is_some_and(|h| h.0 == p.id) {
+                    self.pressed = None;
+                    self.pressed_path.clear();
+                }
+                if self.held.is_some_and(|h| h.0 == p.id) {
+                    self.held = None;
+                }
+                if let Some(pos) = self.touches.down.iter().position(|d| d.0 == p.id) {
+                    self.touches.down.remove(pos);
+                    let empty = self.touches.down.is_empty();
+                    if empty {
+                        self.touches = Touches::default();
+                    }
+                    if self.pinch.is_some_and(|pr| pr.ids.contains(&p.id)) {
+                        self.pinch = if empty {
+                            None
+                        } else {
+                            self.pinch.map(|pr| PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr })
+                        };
+                    }
+                }
+                self.drop_plot_pointer(p.id);
+                if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
+                    self.cancel();
+                }
             }
         }
         if !finger {
@@ -3259,8 +3292,11 @@ impl App {
                 let n = &mut self.notes[i];
                 n.clips.remove(k);
                 n.items_mut().iter_mut().filter(|i| i.heard.is_some_and(|h| h.0 == c.id)).for_each(|i| i.heard = None);
-                if let Some(dir) = &self.store {
-                    let _ = std::fs::remove_file(dir.join(format!("clip-{}.m4a", c.id)));
+                let shared = self.notes.iter().any(|o| o.clips.iter().any(|x| x.id == c.id));
+                if !shared {
+                    if let Some(dir) = &self.store {
+                        store::discard_clip(dir, c.id);
+                    }
                 }
                 if self.notes[i].clips.is_empty() {
                     self.menu = None;
@@ -3341,16 +3377,27 @@ impl App {
         self.touch(i);
     }
 
+    fn clipboard_pictures(&self) -> Vec<Id> {
+        self.clipboard
+            .iter()
+            .filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None })
+            .collect()
+    }
+
     fn destroy(&mut self, i: usize) {
         if i >= self.notes.len() {
             return;
         }
         let n = self.notes.remove(i);
         if let Some(dir) = &self.store {
-            if !store::remove(dir, &n, &self.notes) {
+            let extra = self.clipboard_pictures();
+            if !store::remove_with_extra(dir, &n, &self.notes, &extra) {
                 self.notes.insert(i, n);
                 return self.say("Couldn't delete that note.");
             }
+        }
+        if self.came == Some(n.id) {
+            self.came = None;
         }
         if self.shelf.ignored.remove(&n.id).is_some() {
             self.shelf_changed();
@@ -3360,10 +3407,66 @@ impl App {
         self.picked = None;
     }
 
-    /// Destroys notes from the highest index down, so each removal keeps the rest valid.
+    /// Destroys a batch of notes in one pass so shared assets and clips are
+    /// scanned at most once across the remaining library.
     fn destroy_all(&mut self, mut ids: Vec<usize>) {
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        ids.into_iter().for_each(|i| self.destroy(i));
+        ids.retain(|&i| i < self.notes.len());
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() == 1 {
+            self.destroy(ids[0]);
+            return;
+        }
+        let doomed_set: std::collections::HashSet<usize> = ids.iter().copied().collect();
+        let mut kept_notes = Vec::with_capacity(self.notes.len() - ids.len());
+        let mut kept_idx = Vec::with_capacity(self.notes.len() - ids.len());
+        let mut doomed_notes = Vec::with_capacity(ids.len());
+        let mut doomed_idx = Vec::with_capacity(ids.len());
+        for (idx, note) in self.notes.drain(..).enumerate() {
+            if doomed_set.contains(&idx) {
+                doomed_idx.push(idx);
+                doomed_notes.push(note);
+            } else {
+                kept_idx.push(idx);
+                kept_notes.push(note);
+            }
+        }
+        let removed = if let Some(dir) = &self.store {
+            let extra = self.clipboard_pictures();
+            store::remove_many(dir, &doomed_notes, &kept_notes, &extra)
+        } else {
+            vec![true; doomed_notes.len()]
+        };
+        let mut failed = false;
+        let mut ignored_changed = false;
+        let mut survivors: Vec<(usize, Note)> = kept_idx.into_iter().zip(kept_notes).collect();
+        for ((idx, n), ok) in doomed_idx.into_iter().zip(doomed_notes).zip(removed) {
+            if ok {
+                if self.came == Some(n.id) {
+                    self.came = None;
+                }
+                if self.shelf.ignored.remove(&n.id).is_some() {
+                    ignored_changed = true;
+                }
+                self.names.borrow_mut().remove(&n.id);
+                self.read.forget_note(n.id);
+            } else {
+                failed = true;
+                survivors.push((idx, n));
+            }
+        }
+        survivors.sort_unstable_by_key(|(idx, _)| *idx);
+        self.notes = survivors.into_iter().map(|(_, n)| n).collect();
+        if ignored_changed {
+            self.shelf_changed();
+        }
+        if failed {
+            self.say("Couldn't delete that note.");
+        }
+        self.picked = None;
     }
 
     /// The notes on screen, in order.
@@ -3467,10 +3570,23 @@ impl App {
     pub(crate) fn tree(&self) -> Vec<(usize, usize)> {
         let all = &self.shelf.folders;
         let mut out = Vec::new();
-        let mut todo: Vec<(usize, usize)> = (0..all.len()).rev().filter(|&i| all[i].parent.is_none_or(|p| all.iter().all(|o| o.id != p))).map(|i| (0, i)).collect();
+        let mut seen = std::collections::HashSet::with_capacity(all.len());
+        let mut todo: Vec<(usize, usize)> = (0..all.len())
+            .rev()
+            .filter(|&i| all[i].parent.is_none_or(|p| all.iter().all(|o| o.id != p)))
+            .map(|i| (0, i))
+            .collect();
         while let Some((deep, i)) = todo.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
             out.push((deep, i));
-            todo.extend((0..all.len()).rev().filter(|&k| all[k].parent == Some(all[i].id)).map(|k| (deep + 1, k)));
+            todo.extend(
+                (0..all.len())
+                    .rev()
+                    .filter(|&k| !seen.contains(&k) && all[k].parent == Some(all[i].id))
+                    .map(|k| (deep + 1, k)),
+            );
         }
         out
     }
@@ -3487,12 +3603,18 @@ impl App {
     /// Clears out what has been in the trash too long.
     fn sweep(&mut self) {
         let keep = self.shelf.prefs.keep as u64 * 86400;
-        let old = |n: &Note| keep > 0 && n.trashed.is_some_and(|t| t + keep < store::now());
-        for i in (0..self.notes.len()).rev() {
-            if old(&self.notes[i]) {
-                self.destroy(i);
-            }
+        if keep == 0 {
+            return;
         }
+        let now = store::now();
+        let doomed: Vec<usize> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.trashed.is_some_and(|t| t.saturating_add(keep) < now))
+            .map(|(i, _)| i)
+            .collect();
+        self.destroy_all(doomed);
     }
 
     /// Saves before going out of view. Back in view, locked notes may shut.
@@ -3506,7 +3628,7 @@ impl App {
         if !long {
             return;
         }
-        if self.came.is_some_and(|i| self.notes[i].locked) {
+        if self.came.is_some_and(|id| self.notes.iter().find(|n| n.id == id).is_none_or(|n| n.locked)) {
             self.came = None;
         }
         if self.note().is_some_and(|n| n.locked) {
@@ -4144,6 +4266,17 @@ impl App {
         }
     }
 
+    /// The shell stopped an active recording itself (for example when the
+    /// Android activity went into `onStop`), finalizing the clip on disk.
+    pub fn recording_stopped(&mut self) {
+        let Some((id, since)) = self.recording.take() else { return };
+        if let (Screen::Note(i), Some(since)) = (self.screen, since) {
+            self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
+            self.touch(i);
+        }
+        self.dirty = true;
+    }
+
     /// The recorder really started, after any permission or setup wait.
     pub fn recording_started(&mut self, id: Id, at: f64) {
         if self.recording.is_some_and(|(r, _)| r == id) {
@@ -4531,6 +4664,10 @@ impl App {
     /// the model. A new origin drops the old key, so a key is never silently
     /// sent to a new destination.
     pub(crate) fn save_explainer_settings(&mut self) {
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return;
+        }
         let endpoint_raw = self
             .explain_endpoint
             .clone()
@@ -4607,6 +4744,10 @@ impl App {
     }
 
     pub(crate) fn remove_explainer_key(&mut self) {
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return;
+        }
         // Revoke at the tap, not only when the shell confirms: cached
         // answers go and any reply still in flight is retired, so nothing
         // can land after the writer asked for the key to come out.

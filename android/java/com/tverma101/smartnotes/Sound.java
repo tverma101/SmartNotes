@@ -9,10 +9,15 @@ import java.io.IOException;
 /** Recording and playing. One of each at a time, on the main thread. */
 final class Sound {
     private static MediaRecorder recorder;
+    private static long recordingId = -1;
     private static MediaPlayer player;
 
     private static String file(Context c, long id) {
         return new File(c.getFilesDir(), "clip-" + id + ".m4a").getPath();
+    }
+
+    static boolean isRecording() {
+        return recorder != null;
     }
 
     @SuppressWarnings("deprecation") // The other constructor needs a newer Android.
@@ -29,6 +34,7 @@ final class Sound {
             r.prepare();
             r.start();
             recorder = r;
+            recordingId = id;
             Pad.done(Pad.RECORD, id, 1);
         } catch (IOException | RuntimeException e) {
             r.release();
@@ -36,8 +42,10 @@ final class Sound {
         }
     }
 
-    static void stopRecording() {
-        if (recorder == null) return;
+    static long stopRecording() {
+        if (recorder == null) return -1;
+        long id = recordingId;
+        recordingId = -1;
         try {
             recorder.stop();
         } catch (RuntimeException e) {
@@ -45,6 +53,7 @@ final class Sound {
         }
         recorder.release();
         recorder = null;
+        return id;
     }
 
     static void play(Context c, long id) {
@@ -52,7 +61,11 @@ final class Sound {
         MediaPlayer p = new MediaPlayer();
         try {
             p.setDataSource(file(c, id));
-            p.setOnCompletionListener(x -> Pad.done(Pad.PLAY, id, 0));
+            p.setOnCompletionListener(x -> {
+                if (player == p) player = null;
+                x.release();
+                Pad.done(Pad.PLAY, id, 0);
+            });
             p.prepare();
             p.start();
             player = p;

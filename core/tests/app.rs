@@ -13526,3 +13526,193 @@ fn insert_space_preserves_later_premises_and_arrange_keeps_cross_page_strokes() 
     m.arrange(&[Some(1), Some(2)]);
     assert_eq!(m.items()[cid].question, Some(0), "cross-page stroke stays attached to its question");
 }
+
+#[test]
+fn empty_trash_from_settings_never_bypasses_pin_or_panics_on_resume() {
+    use smartnotes::model::Note;
+    use smartnotes::settings::Topic;
+    use smartnotes::theme::INK;
+
+    // Case 1: [trashed, live unlocked, PIN-locked]. Opening settings from live note (index 1)
+    // and emptying trash removes index 0, shifting PIN-locked note into index 1.
+    // Back must return to the original live note, NEVER the PIN-locked note.
+    let dir = folder("came-pin-bypass");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.notes.clear();
+    let mut n0 = Note::blank(10, "trashed", INK);
+    n0.trashed = Some(1);
+    let n1 = Note::blank(11, "live-unlocked", INK);
+    let n2 = Note::blank(12, "secret-locked", INK);
+    app.notes.extend([n0, n1, n2]);
+    let mut d = Desk::of(app, |_| {});
+    d.app.tap(Hit::LockNote(2));
+    d.write("12341234");
+    assert!(d.app.shelf.prefs.pin.is_some() && d.app.notes[2].locked);
+    d.app.open(1);
+    assert_eq!(d.app.note().unwrap().id, 11);
+    d.app.tap(Hit::Settings(Topic::Ai));
+    assert_eq!(d.app.screen, Screen::Settings);
+    d.app.tap(Hit::Settings(Topic::Backup));
+    d.app.tap(Hit::EmptyTrash);
+    assert_eq!(d.app.notes.len(), 2);
+    // Returning from Settings must open note 11 (now at index 0), never locked note 12 (now at index 1).
+    assert!(d.app.back());
+    assert_eq!(d.app.note().map(|n| n.id), Some(11), "must return to the original unlocked note, never the shifted locked note");
+
+    // Case 2: [trashed, live]. Emptying trash shrinks notes.len() to 1; show() must not panic OOB.
+    d.app.notes.clear();
+    let mut t0 = Note::blank(20, "trashed2", INK);
+    t0.trashed = Some(1);
+    let live = Note::blank(21, "live2", INK);
+    d.app.notes.extend([t0, live]);
+    d.app.open(1);
+    d.app.tap(Hit::Settings(Topic::Backup));
+    d.app.tap(Hit::EmptyTrash);
+    assert_eq!(d.app.notes.len(), 1);
+    d.app.hide();
+    d.app.show();
+    assert!(d.app.back());
+    assert_eq!(d.app.note().map(|n| n.id), Some(21));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_explainer_save_is_refused_while_first_save_is_pending() {
+    use smartnotes::app::Ask;
+    use smartnotes::settings::Topic;
+
+    let dir = folder("explainer-concurrent-save");
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://a.example.com".into(),
+        model: "model-a".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+
+    // Save #1: change URL to B (sets explainer_pending and explainer_before = A).
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://b.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks1 = std::mem::take(&mut d.app.asks);
+    assert!(asks1.iter().any(|a| matches!(a, Ask::ExplainerSave(_))), "first save is queued");
+
+    // Save #2 while Save #1 is still in flight: must be refused without overwriting explainer_before.
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://c.example.com");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerKey);
+    d.write("secret-k2");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerSaveSettings);
+    d.app.tap(Hit::ExplainerRemoveKey);
+    let asks2 = std::mem::take(&mut d.app.asks);
+    assert!(
+        !asks2.iter().any(|a| matches!(a, Ask::ExplainerSave(_))),
+        "second save/remove while first is pending must be refused"
+    );
+
+    // When Save #1 fails, core rolls back cleanly to A (never unconfirmed B or C).
+    d.app.explainer_saved(false);
+    assert_eq!(d.app.explainer_settings().base_url, "https://a.example.com");
+    assert!(d.app.explainer_settings().key_saved);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palm_cancel_pointer_does_not_abort_active_stylus_stroke() {
+    let mut d = Desk::new();
+    let before = d.ink();
+
+    // Stylus (id=0) starts writing.
+    d.send(0, Kind::Pen, Phase::Down, 300.0, 300.0);
+    d.send(0, Kind::Pen, Phase::Move, 360.0, 310.0);
+    // Palm (id=1) touches down and Android sends FLAG_CANCELED for pointer 1 only.
+    d.send(1, Kind::Finger, Phase::Down, 500.0, 500.0);
+    d.send(1, Kind::Finger, Phase::Cancel, 500.0, 500.0);
+    // Stylus finishes the stroke.
+    d.send(0, Kind::Pen, Phase::Move, 440.0, 320.0);
+    d.send(0, Kind::Pen, Phase::Up, 440.0, 320.0);
+    d.app.frame(d.t);
+
+    assert_eq!(d.ink(), before + 1, "cancelling a palm pointer must not cancel the active stylus stroke");
+}
+
+#[test]
+fn cyclic_folders_and_overflow_trashed_timestamp_never_hang_or_delete() {
+    use smartnotes::model::Note;
+    use smartnotes::store::{self, Folder, Shelf};
+    use smartnotes::theme::INK;
+    let dir = folder("cyclic-folders-sweep");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shelf = Shelf::default();
+    shelf.prefs.keep = 30;
+    shelf.folders.push(Folder { id: 1, name: "Root".into(), color: INK, parent: None });
+    shelf.folders.push(Folder { id: 1, name: "Loop".into(), color: INK, parent: Some(1) });
+    let mut n = Note::blank(5, "corrupt-trash-ts", INK);
+    n.trashed = Some(u64::MAX);
+    store::save_shelf(&dir, &shelf).unwrap();
+    store::save_note(&dir, &n).unwrap();
+
+    // Load must not panic or destroy the note with trashed = u64::MAX.
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(app.notes.len(), 1, "overflowing trashed timestamp must not delete the note");
+    // Even if duplicate cyclic folders are injected into shelf in memory, rendering library must terminate.
+    app.shelf.folders.push(Folder { id: 1, name: "LoopInMem".into(), color: INK, parent: Some(1) });
+    app.frame(0.1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_picture_and_shared_clip_survive_note_or_clip_deletion() {
+    use smartnotes::model::{Body, Clip, Item, Note};
+    use smartnotes::store;
+    use smartnotes::theme::INK;
+
+    let dir = folder("clipboard-and-shared-clip");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.notes.clear();
+
+    // Create note A with picture 70 and clip 80, save both files on disk.
+    let mut a = Note::blank(1, "A", INK);
+    a.items_mut().push(Item::new(Body::Picture(70), smartnotes::draw::rect(100.0, 100.0, 120.0, 120.0)));
+    a.clips.push(Clip { id: 80, seconds: 3 });
+    let mut b = Note::blank(2, "B", INK);
+    b.clips.push(Clip { id: 80, seconds: 3 });
+    store::save_note(&dir, &a).unwrap();
+    store::save_note(&dir, &b).unwrap();
+    let bmp = store::Bitmap { w: 2, h: 2, rgba: vec![200; 16] };
+    store::save_picture(&dir, 70, &bmp).unwrap();
+    std::fs::write(dir.join("clip-80.m4a"), b"audio-bytes").unwrap();
+    std::fs::write(dir.join("clip-80.m4a.new"), b"audio-temp").unwrap();
+    app.notes.extend([a, b]);
+
+    // Copy picture 70 from note A to clipboard, then trash & permanently destroy note A.
+    app.open(0);
+    app.frame(0.1);
+    app.tap(Hit::SelectAll);
+    app.tap(Hit::Copy);
+    app.go_home();
+    app.notes[0].trashed = Some(1);
+    app.tap(Hit::EmptyTrash);
+    assert!(store::asset(&dir, 70).exists(), "clipboard picture must survive deletion of source note");
+    assert!(dir.join("clip-80.m4a").exists(), "shared clip must survive deletion of note A");
+
+    // Dropping clip 80 from remaining note B removes both clip-80.m4a and clip-80.m4a.new.
+    app.open(0);
+    app.tap(Hit::DropClipSure(0, 0));
+    assert!(!dir.join("clip-80.m4a").exists());
+    assert!(!dir.join("clip-80.m4a.new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
