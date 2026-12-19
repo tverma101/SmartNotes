@@ -224,9 +224,10 @@ fn read_shelf(dir: &Path) -> (Option<Shelf>, bool) {
         let _ = fs::remove_file(fresh(&path));
     } else if let Ok(bytes) = fs::read(fresh(&path)) {
         // The committed shelf is the corrupt one, and a complete
-        // uncommitted save may be the only copy that opens.
+        // uncommitted save may be the only copy that opens. It is set
+        // aside like any file that won't open, then the save is promoted.
         shelf = serde_json::from_slice(&bytes).ok();
-        if shelf.is_some() {
+        if shelf.is_some() && set_aside(&path).is_ok() {
             let _ = fs::rename(fresh(&path), &path);
         }
     }
@@ -271,12 +272,20 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
             let pending = fresh(&path);
             let read = read_note(&path).or_else(|| {
                 let n = read_note(&pending)?;
-                let _ = fs::rename(&pending, &path);
+                // The committed file won't open: set it aside, as
+                // everywhere else, and promote the save only when that
+                // works. A failed rename keeps the .new for the next start
+                // instead of deleting the only copy that opens.
+                set_aside(&path).ok()?;
+                fs::rename(&pending, &path).ok()?;
                 Some(n)
             });
             match read {
                 Some(mut n) => {
+                    // A copy of the note opened, so both uncommitted names
+                    // are stale: the current one and the old writer's.
                     let _ = fs::remove_file(&pending);
+                    let _ = fs::remove_file(path.with_extension("new"));
                     // The file name is where the note lives, so it is the
                     // note's number: a copied file must not save over the
                     // note it was copied from.
@@ -1325,9 +1334,32 @@ mod tests {
         let (_, notes, _) = load(&dir).unwrap().unwrap();
         assert_eq!(notes.len(), 1, "the uncommitted save is the only copy that opens");
         assert_eq!(notes[0].name, "one");
-        // It was promoted into place, not just read once.
+        // It was promoted into place, not just read once, and the corrupt
+        // file was set aside rather than overwritten.
         assert_eq!(fs::read(dir.join("note-5.bin")).unwrap(), good);
         assert!(!dir.join("note-5.bin.new").exists());
+        assert!(dir.join("note-5.unreadable").exists(), "the file that would not open is kept");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_promoted_is_kept() {
+        let dir = temp_folder("store-kept-new");
+        fs::create_dir(dir.join("note-5.bin")).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        let bytes = postcard::to_extend(&Save(&Note::blank(5, "one", crate::theme::INK)), vec![VERSION]).unwrap();
+        fs::write(dir.join("note-5.bin.new"), &bytes).unwrap();
+        // Nothing can be renamed in a read-only notes folder, so neither the
+        // directory in the way nor the save can be moved.
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dir, perms).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert!(notes.is_empty(), "nothing that cannot be placed is loaded");
+        assert!(dir.join("note-5.bin.new").exists(), "the only copy that opens is kept");
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&dir, perms).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1408,6 +1440,7 @@ mod tests {
         assert!(complete);
         assert_eq!(loaded.map(|s| s.sort), Some(Sort::Name), "the uncommitted shelf is the one that opens");
         assert!(!dir.join(format!("{SHELF}.new")).exists(), "it was promoted, not left behind");
+        assert!(dir.join("library.unreadable").exists(), "the corrupt shelf is kept");
         fs::remove_dir_all(dir).unwrap();
     }
 
