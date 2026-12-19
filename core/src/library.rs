@@ -425,8 +425,9 @@ impl App {
         let ox = area.x + area.w / 2.0 - (cols as f32 - rows as f32) * PITCH * u / 2.0;
         let oy = area.y + ((area.h - span * v + top) / 2.0).max(top + 40.0) - self.scroll_y;
         let at = |i: f32, j: f32, z: f32| [ox + (i - j) * u, oy + (i + j) * v - z];
-        // One pass over the ink per note, not two.
-        let much: Vec<f32> = shown.iter().map(|&i| self.notes[i].live_items().map(|s| s.points().len() as f32 + 60.0).sum::<f32>()).collect();
+        // Cached per note until its ink changes, so a still library does
+        // not walk every stroke on every frame.
+        let much: Vec<f32> = shown.iter().map(|&i| self.notes[i].ink_mass()).collect();
         let most = much.iter().copied().fold(1.0, f32::max);
         // They rise one after another.
         let rise = |n: usize| (self.rise.now(self.now) * 1.6 - 0.6 * n as f32 / count as f32).clamp(0.0, 1.0);
@@ -443,12 +444,24 @@ impl App {
         }
         let pad = (PITCH - 1.0) / 2.0;
         let spot = |n: usize| ((n % cols) as f32 * PITCH + pad, (n / cols) as f32 * PITCH + pad);
-        for &n in &order {
+        // A block is at its highest while it rises, so cull with that
+        // height: one that is below the screen now may still come up.
+        let (vw, vh) = (self.w, self.h);
+        // A label is at most 2u wide, and its tap box grows 6 more; a line
+        // is 2 wide. Keep both when deciding what is off screen.
+        let (over, edge) = (u + 24.0, 6.0);
+        let visible = |n: usize| {
+            let (i, j) = spot(n);
+            let (x0, x1) = (ox + (i - j - 1.0) * u - over, ox + (i - j + 1.0) * u + over);
+            let (y0, y1) = (oy + (i + j) * v - top - edge, oy + (i + j + 2.0) * v + edge);
+            x1 >= 0.0 && x0 <= vw && y1 >= 0.0 && y0 <= vh
+        };
+        for &n in order.iter().filter(|&&n| visible(n)) {
             let (i, j) = spot(n);
             l.face(at(i, j, 0.0), [u, v], [-u, v], 1.0, CARD, LINE);
         }
         let (mut tags, mut faces) = (Vec::new(), Vec::new());
-        for &n in order.iter().filter(|&&n| n < count) {
+        for &n in order.iter().filter(|&&n| n < count && visible(n)) {
             let z = high[n];
             let (i, j) = spot(n);
             let c = self.notes[shown[n]].color;

@@ -2857,6 +2857,24 @@ fn an_import_settles_a_text_edit_before_items_are_renumbered() {
 // ---- library ----
 
 #[test]
+fn blocks_view_builds_only_the_blocks_that_can_show() {
+    let d = Desk::of(App::new(800.0, 400.0, 2.0), |a| {
+        a.shelf.view = smartnotes::store::View::Blocks;
+        a.shelf.sort = smartnotes::store::Sort::Name;
+        for i in 0..60 {
+            let mut n = smartnotes::model::Note::blank(1000 + i as u64, &format!("Note {i:04}"), smartnotes::theme::INK);
+            (n.edited, n.made) = (1, 1);
+            a.notes.push(n);
+        }
+    });
+    assert!(d.app.place(Hit::Card(1)).is_some(), "a visible card keeps its tap target");
+    // The grid overflows this short window. Nothing may be built far
+    // below it, where no pixel can reach.
+    let low = d.app.scene.mid.shapes.iter().map(|s| s.a[1]).fold(f32::MIN, f32::max);
+    assert!(low < d.app.h + 120.0, "a block below the window was built at {low}");
+}
+
+#[test]
 fn a_pdf_import_stays_with_the_note_it_started_in() {
     let dir = folder("import-bound");
     std::fs::create_dir_all(&dir).unwrap();
