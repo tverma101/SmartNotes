@@ -6,7 +6,7 @@ use crate::draw::{rect, Camera, Rect, Scene, Shape as Mark};
 use crate::lock::Pad;
 use crate::graph::Aid;
 use crate::model::{page_at, Body, Clip, Graph, Id, Item, Look, Nib, Note, State, Template, Undo, PAGE_W, STRIDE};
-use crate::settings::{Button, Set, Theme, Topic};
+use crate::settings::{Set, Theme, Topic};
 use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
@@ -1051,6 +1051,15 @@ pub(crate) struct LiveCache {
     pub built: usize,
 }
 
+/// Which notes are picked, and whether the picking bar is up.
+#[derive(Default)]
+pub(crate) struct Picked {
+    pub(crate) active: bool,
+    pub(crate) notes: Vec<usize>,
+    /// Set when a tap opens the bar, so that tap's cleanup keeps it.
+    fresh: bool,
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -1108,7 +1117,7 @@ pub struct App {
     popped: Option<Menu>,
     /// How far the library's blocks have risen.
     pub(crate) rise: Ease,
-    pub(crate) picked: Option<Vec<usize>>,
+    pub(crate) picked: Picked,
     pub(crate) menu: Option<Menu>,
     /// Where menus open: the last tap.
     pub menu_at: [f32; 2],
@@ -1148,6 +1157,8 @@ pub struct App {
     steps_cue: Option<(usize, u32, u32, Option<usize>)>,
     /// The read-only explanation shown for a live handwritten line.
     pub(crate) live_tip: Option<LiveTip>,
+    /// The last live tip stage glided into view, so one reveal glides at most once.
+    tip_shown: Option<(usize, usize, u8)>,
     /// Wrong-step tips the user explicitly dismissed, keyed by `(note, q, line, text)`
     /// so adaptive auto-open won't pop the same dismissed tip right back up.
     dismissed_tips: std::collections::HashSet<(Id, usize, usize, String)>,
@@ -1494,7 +1505,7 @@ impl App {
             pop: Ease::at(1.0),
             popped: None,
             rise: Ease::at(1.0),
-            picked: None,
+            picked: Picked::default(),
             menu: None,
             menu_at: [0.0; 2],
             typing: None,
@@ -1521,6 +1532,7 @@ impl App {
             word_hint: None,
             steps_cue: None,
             live_tip: None,
+            tip_shown: None,
             dismissed_tips: std::collections::HashSet::new(),
             tip_drag: None,
             wrong_span_cache: ((0, 0, 0), HashMap::new()),
@@ -1721,6 +1733,7 @@ impl App {
         self.word_hint = None;
         self.steps_cue = None;
         self.live_tip = None;
+        self.tip_shown = None;
         self.tip_drag = None;
         self.wrong_span_cache.1.clear();
         self.premise_pick = None;
@@ -1738,7 +1751,7 @@ impl App {
         self.reading = false;
         self.panel = false;
         self.panel_y = 0.0;
-        self.picked = None;
+        self.picked = Picked::default();
         self.chrome = Ease::at(1.0);
         self.chrome_at = None;
         self.dock = Dock::new(self.tool);
@@ -2691,22 +2704,17 @@ impl App {
                 if let Some((_, h @ (Hit::Hue | Hit::Shade | Hit::Weight), ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     return self.slide_on(h, p.x, p.y);
                 }
-                // A stroke that starts inside a line with no verdict yet is
-                // writing, not a tap that wandered: while the press could
-                // still become either, keep its path, so once it moves like
-                // a stroke it can begin where the pointer came down. A tap
-                // that stays put still opens the line's feedback.
+                // A stroke that starts inside a line is writing, not a tap
+                // that wandered, whether or not the line has a verdict yet:
+                // the reader marks a line as soon as the hand pauses, and
+                // the next stroke of that line, or a correction to it, must
+                // still land. While the press could still become either,
+                // keep its path, so once it moves like a stroke it can begin
+                // where the pointer came down. A tap that stays put still
+                // opens the line's feedback.
                 let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
                     || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
-                // Rubbing is never a wandered tap, so an eraser (the pen's
-                // other end, its button, or the tool) erases a checked
-                // line even when the rub starts on its ink.
-                let erasing = match (p.kind, self.shelf.prefs.button) {
-                    (Kind::Eraser, _) | (Kind::Button, Button::Erase) => true,
-                    (Kind::Button, Button::Select | Button::Highlight) => false,
-                    _ => self.tool == Tool::Eraser,
-                };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), ..)) if id == p.id && (erasing || !self.line_judged(q, l)));
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..), ..)) if id == p.id);
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
                 let write = ink
@@ -2998,16 +3006,22 @@ impl App {
             self.tap_settings(h);
             self.tap_note(h, menu);
         }
-        // "Select notes" and "Select all" set the selection on purpose.
-        if h != Hit::SelectNone && h != Hit::PickAll {
-            self.keep_picked_visible();
-        }
+        self.keep_picked_visible();
     }
     fn keep_picked_visible(&mut self) {
-        let Some(mut picked) = self.picked.take() else { return };
+        // A fresh bar is shown once; the next tap filters or closes it.
+        if !self.picked.active || std::mem::take(&mut self.picked.fresh) {
+            return;
+        }
         let needle = (!self.search.trim().is_empty()).then(|| self.search.trim().to_lowercase());
-        picked.retain(|&i| self.matches_view(i, needle.as_deref()));
-        self.picked = (!picked.is_empty()).then_some(picked);
+        let mut notes = std::mem::take(&mut self.picked.notes);
+        notes.retain(|&i| self.matches_view(i, needle.as_deref()));
+        self.picked = Picked { active: !notes.is_empty(), notes, fresh: false };
+    }
+
+    /// Whether the star action will star the picked notes.
+    pub(crate) fn star_picked_on(&self) -> bool {
+        self.picked.notes.iter().any(|&i| !self.notes[i].starred)
     }
 
     fn tap_library(&mut self, h: Hit) {
@@ -3017,13 +3031,13 @@ impl App {
                 if self.w < ROOMY {
                     self.slide_drawer(false);
                 }
-                (self.section, self.scroll_y, self.picked) = (s, 0.0, None);
+                (self.section, self.scroll_y, self.picked) = (s, 0.0, Picked::default());
                 self.tag = None;
             }
             Hit::Tag(i) => {
                 if self.w < ROOMY { self.slide_drawer(false); }
                 self.tag = self.tags().get(i).cloned();
-                (self.section, self.scroll_y, self.picked) = (Section::Tag, 0.0, None);
+                (self.section, self.scroll_y, self.picked) = (Section::Tag, 0.0, Picked::default());
             }
             Hit::NewFolder => self.type_into(Field::NewFolder(None), String::new()),
             Hit::SubFolder(i) => self.type_into(Field::NewFolder(Some(self.shelf.folders[i].id)), String::new()),
@@ -3057,18 +3071,16 @@ impl App {
                 }
                 self.shelf_changed();
             }
-            Hit::Card(i) => match &mut self.picked {
-                Some(p) => match p.iter().position(|&k| k == i) {
-                    Some(at) => {
-                        p.remove(at);
-                    }
-                    None => p.push(i),
-                },
-                None if self.section == Section::Trash => self.menu = Some(Menu::Note(i)),
-                None => self.visit(i),
+            Hit::Card(i) if self.picked.active => match self.picked.notes.iter().position(|&k| k == i) {
+                Some(at) => {
+                    self.picked.notes.remove(at);
+                }
+                None => self.picked.notes.push(i),
             },
-            Hit::SelectNone => self.picked = Some(Vec::new()),
-            Hit::PickAll => self.picked = Some(self.shown()),
+            Hit::Card(i) if self.section == Section::Trash => self.menu = Some(Menu::Note(i)),
+            Hit::Card(i) => self.visit(i),
+            Hit::SelectNone => self.picked = Picked { active: true, notes: Vec::new(), fresh: true },
+            Hit::PickAll => self.picked = Picked { active: true, notes: self.shown(), fresh: true },
             Hit::Tags(i) => {
                 let t: Vec<String> = self.notes[i].tags.iter().map(|t| format!("#{t}")).collect();
                 self.type_into(Field::Tags(i), t.join(" "));
@@ -3078,28 +3090,20 @@ impl App {
             Hit::Sure(s) => self.sure = Some(s),
             Hit::New if self.can.pdfs || self.can.camera => self.menu = Some(Menu::New),
             Hit::New | Hit::BlankNote => self.new_note(),
-            Hit::Select(i) => self.picked = Some(vec![i]),
-            Hit::DoneSelecting => self.picked = None,
+            Hit::Select(i) => self.picked = Picked { active: true, notes: vec![i], fresh: false },
+            Hit::DoneSelecting => self.picked = Picked::default(),
             Hit::StarPicked => {
-                let p = self.picked.take().unwrap_or_default();
-                let on = p.iter().any(|&i| !self.notes[i].starred);
-                for i in p {
+                let on = self.star_picked_on();
+                for i in std::mem::take(&mut self.picked).notes {
                     self.notes[i].starred = on;
                     self.touch(i);
                 }
             }
             Hit::MovePicked => self.menu = Some(Menu::Move),
-            Hit::TrashPicked => {
-                if self.section == Section::Trash {
-                    self.sure = Some(Sure::DestroyPicked);
-                } else {
-                    for i in self.picked.take().unwrap_or_default() {
-                        self.trash(i);
-                    }
-                }
-            }
+            Hit::TrashPicked if self.section == Section::Trash => self.sure = Some(Sure::DestroyPicked),
+            Hit::TrashPicked => std::mem::take(&mut self.picked).notes.into_iter().for_each(|i| self.trash(i)),
             Hit::DestroyPicked => {
-                let picked = self.picked.take().unwrap_or_default();
+                let picked = std::mem::take(&mut self.picked).notes;
                 self.destroy_all(picked);
             }
             Hit::EmptyTrash => {
@@ -3138,14 +3142,14 @@ impl App {
             Hit::Destroy(i) => self.destroy(i),
             Hit::MoveNote(i) => {
                 if self.note().is_none() {
-                    self.picked = Some(vec![i]);
+                    self.picked = Picked { active: true, notes: vec![i], fresh: false };
                 }
                 self.menu = Some(Menu::Move);
             }
             Hit::MoveTo(f) => {
                 let moving = match self.screen {
                     Screen::Note(i) => vec![i],
-                    _ => self.picked.take().unwrap_or_default(),
+                    _ => std::mem::take(&mut self.picked).notes,
                 };
                 for i in moving {
                     self.notes[i].folder = f;
@@ -3550,7 +3554,7 @@ impl App {
         }
         self.names.borrow_mut().remove(&n.id);
         self.read.forget_note(n.id);
-        self.picked = None;
+        self.picked = Picked::default();
     }
 
     /// Destroys a batch of notes in one pass so shared assets and clips are
@@ -3612,7 +3616,7 @@ impl App {
         if failed {
             self.say("Couldn't delete that note.");
         }
-        self.picked = None;
+        self.picked = Picked::default();
     }
 
     /// The notes on screen, in order.
@@ -4031,6 +4035,7 @@ impl App {
         self.hint = None;
         self.word_hint = None;
         self.live_tip = None;
+        self.tip_shown = None;
         self.tip_drag = None;
         self.wrong_span_cache.1.clear();
         self.premise_pick = None;
@@ -4539,7 +4544,7 @@ impl App {
         if self.pad.take().is_some() || self.sure.take().is_some() {
         } else if self.typing.is_some() {
             self.stop_typing(false);
-        } else if self.menu.take().is_some() || self.selection.take().is_some() || self.picked.take().is_some() {
+        } else if self.menu.take().is_some() || self.selection.take().is_some() || std::mem::take(&mut self.picked).active {
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
@@ -4675,6 +4680,7 @@ impl App {
             .map(ExplainUi::Done);
         self.hint = None;
         self.word_hint = None;
+        self.tip_shown = None;
         self.live_tip = Some(LiveTip {
             q,
             line: l,
@@ -6897,12 +6903,6 @@ impl App {
         line_check(&self.notes[i], q, l, self.reader_seen)
     }
 
-    /// Whether the checker has left a verdict on this line of work.
-    fn line_judged(&self, q: usize, l: usize) -> bool {
-        let Screen::Note(i) = self.screen else { return false };
-        self.notes[i].line_states().get(&q).and_then(|s| s.get(l)).is_some()
-    }
-
     /// The confident transcript of one handwritten line, if it has been read.
     pub(crate) fn line_transcript(&self, i: usize, q: usize, l: usize) -> Option<String> {
         self.notes[i].line_texts.get(&q).and_then(|t| t.get(l)).cloned()
@@ -7246,6 +7246,37 @@ impl App {
     pub(crate) fn glide(&mut self, dy: f32) {
         self.live_ribbon = None;
         self.travel = Some((self.camera, Camera { y: self.camera.y + dy, ..self.camera }, self.now));
+    }
+
+    fn camera_moving(&self) -> bool {
+        self.travel.is_some() || self.fling.is_some()
+    }
+
+    pub(crate) fn forget_tip_shown(&mut self) {
+        self.tip_shown = None;
+    }
+
+    /// Glides the page up if a live tip or expanded explanation extends under
+    /// the bottom tools (or focus stepper), once per `(q, line, stage)`.
+    pub(crate) fn reveal_live_tip(&mut self, key: (usize, usize, u8), top: f32, bottom: f32) {
+        if self.tip_shown == Some(key) || self.camera_moving() {
+            return;
+        }
+        let z = self.camera.zoom;
+        let top_screen = top * z + self.camera.y;
+        let bottom_screen = bottom * z + self.camera.y;
+        let mut low = self.floor() - 12.0;
+        if self.focus.is_some() {
+            low -= 88.0;
+        }
+        let mut dy = (low - bottom_screen).min(0.0);
+        dy = dy.max((self.head() + 8.0 - top_screen).min(0.0));
+        let y = self.clamped_y(self.camera.y + dy, z);
+        let dy = y - self.camera.y;
+        if dy.abs() >= 0.5 {
+            self.glide(dy);
+        }
+        self.tip_shown = Some(key);
     }
 
     fn touch_down(&mut self, p: &Pointer) {
@@ -7738,11 +7769,16 @@ impl App {
         Camera { x: MARGIN, y: self.head() + MARGIN, zoom: self.fit() }
     }
 
+    fn clamped_y(&self, y: f32, z: f32) -> f32 {
+        let low = self.note().map_or(0.0, |n| n.bottom());
+        let top = self.head() + MARGIN;
+        y.clamp((self.h - self.foot() - 42.0 - low * z).min(top), top)
+    }
+
     fn clamp(&mut self) {
         if !self.camera.zoom.is_finite() || self.camera.zoom < 0.1 {
             self.camera.zoom = self.fit();
         }
-        let low = self.note().map_or(0.0, |n| n.bottom());
         let z = self.camera.zoom;
         let wide = PAGE_W * z;
         self.camera.x = if wide + 2.0 * MARGIN <= self.w + 1.0 {
@@ -7750,8 +7786,7 @@ impl App {
         } else {
             self.camera.x.clamp(self.w - wide - MARGIN, MARGIN)
         };
-        let top = self.head() + MARGIN;
-        self.camera.y = self.camera.y.clamp((self.h - self.foot() - 42.0 - low * z).min(top), top);
+        self.camera.y = self.clamped_y(self.camera.y, z);
     }
 
     pub(crate) fn go_page(&mut self, p: usize) {

@@ -1,5 +1,8 @@
 //! Calc I qualification runner over the pinned line-reader bundle.
-//! `cargo run --release -p smartnotes-onnx-reader --bin calcqual -- OUT.json`
+//! `cargo run --release -p smartnotes-onnx-reader --bin calcqual -- OUT.json [NEATEN]`
+//!
+//! `NEATEN` (0 to 3, default 0) neatens every generated stroke first, as the
+//! pen does when it lifts, to show what neatening does to the reads.
 //!
 //! Environment: `SMARTNOTES_ONNX_BUNDLE` (required, a verified bundle
 //! directory), `SMARTNOTES_ONNX_LIBRARY` (optional pinned ONNX Runtime
@@ -7,7 +10,7 @@
 //! Ink is generated only (see `smartnotes::bench::calc_i`). The output path is
 //! required. Write the report outside the repository. Environment paths are
 //! not written to the report.
-use smartnotes::bench::{calc_i, score_calc, CalcObs};
+use smartnotes::bench::{calc_i_neatened, score_calc, CalcObs};
 use smartnotes::check::{check, LineState};
 use smartnotes::reader::{transcript, TextFormat};
 use std::fs::File;
@@ -43,7 +46,7 @@ fn state_label(state: &LineState) -> &'static str {
 
 fn main() {
     let Some(out) = std::env::args().nth(1) else {
-        eprintln!("usage: calcqual OUT.json");
+        eprintln!("usage: calcqual OUT.json [NEATEN]");
         eprintln!("write the report outside the repository");
         eprintln!("set SMARTNOTES_ONNX_BUNDLE to a verified local bundle directory");
         eprintln!("set SMARTNOTES_ONNX_LIBRARY to the pinned ONNX Runtime library when needed");
@@ -69,7 +72,15 @@ fn main() {
         }
     };
     let digest_prefix = reader.bundle.digest[..16].to_string();
-    let cases = calc_i();
+    let neaten = match std::env::args().nth(2).map(|a| a.parse::<u8>()) {
+        None => 0,
+        Some(Ok(k)) if (k as usize) < smartnotes::neaten::NAMES.len() => k,
+        Some(_) => {
+            eprintln!("NEATEN is a level from 0 to {}", smartnotes::neaten::NAMES.len() - 1);
+            std::process::exit(2);
+        }
+    };
+    let cases = calc_i_neatened(neaten);
 
     // One untimed warm-up line so session/JIT costs stay out of the timings.
     if let Some(first) = cases.iter().find_map(|c| c.input.as_ref()) {
@@ -147,5 +158,8 @@ fn main() {
         g.latency_pass,
         if g.go { "GO" } else { "NO-GO" }
     );
+    if neaten > 0 {
+        println!("strokes neatened: {}", smartnotes::neaten::NAMES[neaten as usize]);
+    }
     println!("{out}");
 }

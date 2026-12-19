@@ -415,7 +415,7 @@ impl App {
         let t = &mut self.scene.text;
         let w = t.width(Face::Regular, 16.0, s) + 48.0;
         // Above anything else floating down there.
-        let up = if self.focus.is_some() || self.picked.is_some() || self.aid.said() { 72.0 } else { 0.0 };
+        let up = if self.focus.is_some() || self.picked.active || self.aid.said() { 72.0 } else { 0.0 };
         let r = rect((self.w - w) / 2.0, (floor - 64.0).min(self.h - 92.0) - up, w, 48.0);
         self.scene.ui.round(r, 14.0, 0.0, TEXT, TEXT);
         self.scene.ui.text_mid(t, Face::Regular, 16.0, self.w / 2.0, r.y + 30.0, CARD, s);

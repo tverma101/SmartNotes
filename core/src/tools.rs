@@ -404,7 +404,7 @@ impl App {
         let Some((_, live)) = self.live.take() else { return };
         self.live_ribbon = None;
         self.chrome_at = Some(self.now + CHROME_BACK);
-        let (kit, tool) = (self.shelf.kit, self.tool);
+        let (kit, tool, neaten) = (self.shelf.kit, self.tool, self.shelf.prefs.neaten);
         let heard = self.recording.and_then(|(id, since)| since.map(|since| (id, (self.now - since) as f32)));
         if let Live::Grow { q, from, to } = &live {
             let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX);
@@ -423,9 +423,12 @@ impl App {
         let mut drag_note: Option<String> = None;
         let mut drag_question: Option<usize> = None;
         match live {
-            Live::Draw { mut points, start, nib, color, dy, .. } => {
+            Live::Draw { mut points, start, nib, color, dy, held, .. } => {
                 if tool == Tool::Shape && nib != Nib::Marker {
                     points = shapes::tidy(&points).unwrap_or(points);
+                } else if tool == Tool::Pen && nib != Nib::Marker && !held {
+                    // A shape held into place is already as neat as it gets.
+                    points = crate::neaten::neaten(&points, neaten);
                 }
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);

@@ -223,6 +223,20 @@ pub struct CalcCase {
     pub hard_negative: bool,
 }
 
+thread_local! {
+    /// How much generated strokes are neatened, as the pen does on lift.
+    static NEATEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// [`calc_i`] with every stroke neatened at `level`, the way the pen neatens
+/// a stroke as it lifts. Level 0 is [`calc_i`] itself.
+pub fn calc_i_neatened(level: u8) -> Vec<CalcCase> {
+    NEATEN.set(level);
+    let cases = calc_i();
+    NEATEN.set(0);
+    cases
+}
+
 /// Width of one `hand::write` run at `size` under `seed`, in page units.
 fn measure(s: &str, size: f32, seed: u32) -> f32 {
     let mut lo = f32::INFINITY;
@@ -400,7 +414,7 @@ impl Builder {
             .strokes
             .into_iter()
             .filter(|p| !p.is_empty())
-            .map(|points| Item::ink(points, Nib::Ball, INK))
+            .map(|points| Item::ink(crate::neaten::neaten(&points, NEATEN.get()), Nib::Ball, INK))
             .collect();
         let refs: Vec<&Item> = items.iter().collect();
         let groups = group(&refs);
@@ -1220,6 +1234,10 @@ mod tests {
         assert_eq!(cases.iter().filter(|c| c.input.is_some()).count(), 26);
         assert_eq!(cases.iter().filter(|c| matches!(c.render, Render::Cannot(_))).count(), 3);
         assert_eq!(calc_i(), cases);
+        assert_eq!(calc_i_neatened(0), cases, "level 0 is the plain set");
+        let neat = calc_i_neatened(crate::neaten::DEFAULT);
+        assert!(neat.iter().zip(&cases).all(|(a, b)| a.input.is_some() == b.input.is_some()), "neatening keeps every line one line");
+        assert_eq!(calc_i(), cases, "the level does not stick");
         let mut fingerprints: Vec<u64> = Vec::new();
         for case in &cases {
             if let Some(input) = &case.input {

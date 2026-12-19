@@ -1390,9 +1390,13 @@ impl App {
     /// A small read-only explanation under a live handwritten line, with
     /// wrong-glyph highlighting and optional ghost math correction row.
     fn draw_live_tip(&mut self) {
-        let Some(h) = self.live_tip.clone() else { return };
+        let Some(h) = self.live_tip.clone() else {
+            self.forget_tip_shown();
+            return;
+        };
         let k = self.hint_open.now(self.now);
         if k <= 0.0 {
+            self.forget_tip_shown();
             return;
         }
         let x = h.x;
@@ -1588,6 +1592,7 @@ impl App {
         if let Some(gr) = ghost_hit {
             self.hit(gr, Hit::LiveTipGhost(hq, hline));
         }
+        let mut tip_bottom = yy.max(y + 2.0 + tip_h) + 8.0;
         if can_explain {
             // An underlined text button, like Ignore on a typed hint.
             let button = |app: &mut App, bx: f32, baseline: f32, label: &str, bold: bool, hit: Hit| {
@@ -1619,6 +1624,7 @@ impl App {
                         + 16.0
                         + 34.0
                         + 16.0;
+                    tip_bottom = tip_bottom.max(bottom);
                     l.fill(rect(x - 8.0, yy + 10.0, w + 16.0, bottom - yy - 10.0), alpha(paper, k));
                     yy += 14.0;
                     for line in &dest {
@@ -1641,6 +1647,7 @@ impl App {
                 }
                 Some(ExplainUi::Waiting { host, .. }) => {
                     yy += 18.0;
+                    tip_bottom = tip_bottom.max(yy + 32.0);
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
                     l.text(t, Face::Regular, 18.0, x, yy + 22.0, alpha(muted, k), &format!("Asking {host}…"));
@@ -1650,6 +1657,7 @@ impl App {
                     let l = &mut self.scene.over;
                     let rows = t.wrap(Face::Regular, 18.0, text, w);
                     let bottom = yy + 16.0 + 28.0 + 24.0 * rows.len() as f32 + 8.0;
+                    tip_bottom = tip_bottom.max(bottom);
                     l.fill(rect(x - 8.0, yy + 12.0, w + 16.0, bottom - yy - 12.0), alpha(paper, k));
                     yy += 16.0;
                     l.text(t, Face::SemiBold, 17.0, x, yy + 22.0, alpha(ink, k), "AI explanation (may be wrong):");
@@ -1661,11 +1669,23 @@ impl App {
                 }
                 Some(ExplainUi::Failed(error)) => {
                     yy += 18.0;
+                    tip_bottom = tip_bottom.max(yy + 32.0);
                     let l = &mut self.scene.over;
                     let t = &mut self.scene.text;
                     l.text(t, Face::Regular, 17.0, x, yy + 22.0, alpha(muted, k), &error.message());
                 }
             }
+        }
+        if self.hint_open.to > 0.0 {
+            let explain_stage = match &explain {
+                None => 0u8,
+                Some(ExplainUi::Consent { .. }) => 1,
+                Some(ExplainUi::Waiting { .. }) => 2,
+                Some(ExplainUi::Done(_)) => 3,
+                Some(ExplainUi::Failed(_)) => 4,
+            };
+            let stage = (explain_stage << 2) | (h.reveal as u8);
+            self.reveal_live_tip((hq, hline, stage), y, tip_bottom);
         }
     }
 

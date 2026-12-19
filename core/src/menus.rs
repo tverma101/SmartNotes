@@ -427,8 +427,8 @@ impl App {
                 self.rows(v, mx - 20.0, my + 14.0);
             }
             Menu::Move => {
-                let here = match (self.screen, self.picked.as_deref()) {
-                    (Screen::Note(i), _) | (_, Some(&[i])) => Some(self.notes[i].folder),
+                let here = match (self.screen, self.picked.notes.as_slice()) {
+                    (Screen::Note(i), _) | (_, &[i]) => Some(self.notes[i].folder),
                     _ => None,
                 };
                 let mut v = vec![Row { on: here == Some(None), ..row(NOTE, "No folder", Hit::MoveTo(None)) }];
@@ -649,20 +649,43 @@ impl App {
     fn draw_helper(&mut self, y: f32) {
         let Screen::Note(i) = self.screen else { return };
         let n = &self.notes[i];
-        let qs: Vec<(usize, usize, State)> = n.alive().map(|q| (q, n.number(q), n.state(q))).collect();
+        // A scripted question has its own marks. Any other question says
+        // what its box's mark says, from the checker's verdicts on its
+        // handwriting, so the list never disagrees with the box.
+        let qs: Vec<(usize, usize, State, &str)> = n
+            .alive()
+            .map(|q| {
+                let (s, what) = if n.questions[q].script.is_some() {
+                    let s = n.state(q);
+                    let what = match s {
+                        State::Right => "solved",
+                        State::Wrong => "has a mistake",
+                        State::DomainOnly => "true where both sides are defined",
+                        State::Reading => "started",
+                        State::Unread if n.answered(q) => "answered",
+                        State::Unread => "not started",
+                    };
+                    (s, what)
+                } else {
+                    match check_state(n, q, n.row(q).as_deref(), self.reader_seen) {
+                        CheckState::Proven => (State::Right, "work proven"),
+                        CheckState::Wrong => (State::Wrong, "a line is wrong"),
+                        CheckState::DomainOnly => (State::DomainOnly, "true where both sides are defined"),
+                        CheckState::Context => (State::Reading, "only the starting line"),
+                        CheckState::Uncertain => (State::Unread, "some lines stay grey"),
+                        CheckState::Pending => (State::Unread, "not checked yet"),
+                        CheckState::Unavailable => (State::Unread, "answered"),
+                        CheckState::NotStarted => (State::Unread, "not started"),
+                    }
+                };
+                (q, n.number(q), s, what)
+            })
+            .collect();
         let mut v = vec![Row { on: self.tool == Tool::Question, ..row(FRAME, "Box a question", Hit::Tool(Tool::Question)) }];
         if n.pages.iter().any(|p| p.back.is_some()) {
             v.push(row(SPARK, "Find questions on the pages", Hit::FindQuestions));
         }
-        for &(q, k, s) in qs.iter().take(6) {
-            let what = match s {
-                State::Right => "solved",
-                State::Wrong => "has a mistake",
-                State::DomainOnly => "true where both sides are defined",
-                State::Reading => "started",
-                State::Unread if n.answered(q) => "answered",
-                State::Unread => "not started",
-            };
+        for &(q, k, s, what) in qs.iter().take(6) {
             v.push(Row { color: Some(self.mark(s)), ..row(if s == State::Right { CHECK } else if s == State::DomainOnly { DIAMOND } else { SEARCH }, &format!("Question {k}: {what}"), Hit::Question(q)) });
         }
         v.push(Row { on: self.shelf.prefs.sums, ..row(PLUS, "Work out typed sums", Hit::Set(Set::Sums)) });

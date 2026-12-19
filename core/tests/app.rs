@@ -445,6 +445,89 @@ fn harder_presses_make_wider_fountain_lines() {
     assert!(wide(0.9) > wide(0.1) * 1.8);
 }
 
+/// Draws a shaky arc around screen (600, 400) and returns the stroke kept,
+/// with how far its points sit, on average, from the arc that was meant.
+fn shaky_arc(d: &mut Desk) -> (Vec<smartnotes::model::Point>, f32) {
+    let (c, r) = ([600.0f32, 400.0f32], 120.0f32);
+    let at = |i: usize, shake: f32| {
+        let t = i as f32 / 80.0 * 2.8;
+        let k = i as f32;
+        let e = shake * ((k * 2.3).sin() * 0.7 + (k * 5.1 + 1.0).sin() * 0.5 + (k * 0.9).cos() * 0.3);
+        [c[0] + (r + e) * t.cos(), c[1] + (r + e) * t.sin()]
+    };
+    let p0 = at(0, 3.0);
+    d.send(1, Kind::Pen, Phase::Down, p0[0], p0[1]);
+    for i in 1..=80 {
+        let p = at(i, 3.0);
+        d.send(1, Kind::Pen, Phase::Move, p[0], p[1]);
+    }
+    let end = at(80, 3.0);
+    d.send(1, Kind::Pen, Phase::Up, end[0], end[1]);
+    d.wait(1.0);
+    let points = d.app.note().unwrap().live_items().next().unwrap().points().to_vec();
+    let centre = d.page(c[0], c[1]);
+    let edge = d.page(c[0] + r, c[1]);
+    let radius = (edge[0] - centre[0]).hypot(edge[1] - centre[1]);
+    let off = points.iter().map(|p| ((p.x - centre[0]).hypot(p.y - centre[1]) - radius).abs()).sum::<f32>() / points.len() as f32;
+    (points, off)
+}
+
+#[test]
+fn a_shaky_pen_stroke_is_neatened_as_the_pen_lifts() {
+    use smartnotes::settings::Set;
+    let mut neat = Desk::new();
+    assert_eq!(neat.app.shelf.prefs.neaten, smartnotes::neaten::DEFAULT, "neatening starts on");
+    let (kept, wobble) = shaky_arc(&mut neat);
+    let mut plain = Desk::new();
+    plain.app.tap(Hit::Set(Set::Neaten(0)));
+    let (drawn, raw) = shaky_arc(&mut plain);
+    assert_eq!(kept.len(), drawn.len(), "no point is added or taken away");
+    assert_eq!((kept[0], kept[kept.len() - 1]), (drawn[0], drawn[drawn.len() - 1]), "the ends stay where the pen put them");
+    assert!(kept.iter().zip(&drawn).all(|(a, b)| a.r == b.r), "widths are the pen's own");
+    assert!(wobble < raw * 0.8, "neatened {wobble} is not much closer to the arc than {raw}");
+    // The neatened stroke is still one stroke: one undo takes it away.
+    neat.app.undo();
+    assert_eq!(neat.ink(), 0);
+}
+
+#[test]
+fn neatening_leaves_highlighter_alone() {
+    use smartnotes::settings::Set;
+    let marker = |level: u8| {
+        let mut d = Desk::new();
+        d.app.tap(Hit::Set(Set::Neaten(level)));
+        d.app.tap(Hit::Tool(Tool::Marker));
+        d.path(Kind::Pen, &[[300.0, 300.0], [340.0, 306.0], [380.0, 297.0], [420.0, 305.0], [460.0, 299.0]]);
+        let item = d.app.note().unwrap().live_items().next().unwrap();
+        assert!(matches!(item.body, Body::Ink { nib: Nib::Marker, .. }), "drew with the highlighter");
+        item.points().to_vec()
+    };
+    assert_eq!(marker(3), marker(0));
+}
+
+#[test]
+fn the_neaten_setting_is_in_writing_and_is_kept() {
+    use smartnotes::settings::{Set, Topic};
+    let dir = folder("neaten-setting");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    d.app.tap(Hit::Settings(Topic::Writing));
+    d.wait(1.0);
+    d.press(Hit::Set(Set::Neaten(3)));
+    assert_eq!(d.app.shelf.prefs.neaten, 3);
+    d.app.save();
+    drop(d);
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(app.shelf.prefs.neaten, 3);
+    // A shelf saved before the setting existed starts at the default.
+    let shelf = dir.join("library.json");
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&shelf).unwrap()).unwrap();
+    assert!(json["prefs"].as_object_mut().unwrap().remove("neaten").is_some());
+    std::fs::write(&shelf, json.to_string()).unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(app.shelf.prefs.neaten, smartnotes::neaten::DEFAULT);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // ---- selecting ----
 
 #[test]
@@ -3327,6 +3410,7 @@ fn the_trash_selection_bar_says_delete_forever() {
     d.app.scene.text.record_text(true);
     d.wait(0.1);
     let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "Favorite"), "an unstarred pick offers Favorite: {drawn:?}");
     assert!(drawn.iter().any(|s| s == "Delete forever"), "the trash says delete forever: {drawn:?}");
 }
 #[test]
@@ -3347,6 +3431,23 @@ fn the_selection_bar_says_unfavorite_when_every_picked_note_is_starred() {
     assert!(!d.app.notes[3].starred, "the action clears the second star");
 }
 #[test]
+fn tapping_a_picked_note_again_unpicks_it_and_the_last_one_closes_the_bar() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::Select(2));
+    d.app.tap(Hit::Card(3));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "2 selected"), "both notes are picked");
+    d.app.tap(Hit::Card(3));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "1 selected"), "the second tap unpicks the note");
+    d.app.tap(Hit::Card(2));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s.contains("selected")), "the last unpick closes the bar");
+}
+#[test]
 fn an_empty_selection_bar_offers_only_select_all() {
     let mut d = Desk::with(|a| {
         a.notes[2].trashed = Some(1);
@@ -3358,11 +3459,44 @@ fn an_empty_selection_bar_offers_only_select_all() {
     let drawn = d.app.scene.text.drawn_text();
     assert!(drawn.iter().any(|s| s == "Select all"), "select all is offered: {drawn:?}");
     assert!(!drawn.iter().any(|s| s == "Delete forever"), "nothing picked means no delete: {drawn:?}");
+    assert!(d.find(Hit::PickAll)[0] > d.app.w / 2.0, "the only button spans the bar");
     d.app.tap(Hit::PickAll);
     d.app.scene.text.record_text(true);
     d.wait(0.1);
     let drawn = d.app.scene.text.drawn_text();
     assert!(drawn.iter().any(|s| s == "Delete forever"), "select all brings the actions back: {drawn:?}");
+}
+#[test]
+fn tapping_the_empty_selection_bar_closes_it() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::SelectNone);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "0 selected"), "the empty bar is open first");
+    assert!(d.app.place(Hit::PickAll).is_some(), "the select-all hit is there first");
+    d.app.tap(Hit::Chrome);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "0 selected"), "the empty bar closes on the next tap");
+    assert!(d.app.place(Hit::PickAll).is_none(), "the select-all hit is gone");
+}
+#[test]
+fn picking_a_note_from_the_empty_bar_keeps_it_open() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::SelectNone);
+    d.app.tap(Hit::Card(2));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "1 selected"), "the picked note keeps the bar open");
+}
+#[test]
+fn opening_the_drawer_closes_the_empty_selection_bar() {
+    let mut d = Desk::of(App::new(800.0, 750.0, 2.0), |_| {});
+    d.app.tap(Hit::SelectNone);
+    d.app.tap(Hit::Drawer);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "0 selected"), "the drawer closes the empty bar");
 }
 #[test]
 fn select_all_with_no_results_keeps_the_bar_open() {
@@ -6632,6 +6766,56 @@ fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() 
 }
 
 #[test]
+fn a_low_consent_card_is_brought_clear_of_the_tools() {
+    let mut d = wrong_step_desk();
+    d.app.look_at(Some(0));
+    d.wait(0.8);
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 2);
+    }
+    assert!(d.app.shown_live_tip().is_some());
+    let before = d.app.scene.camera;
+    d.app.tap(Hit::ExplainOnline);
+    d.wait(0.8);
+    let send = d.app.place(Hit::ExplainSend);
+    assert!(send.is_some(), "the Send button stays tappable, not hidden under the tools");
+    assert!(d.app.scene.camera.y < before.y - 1.0, "the page glided up to show the card");
+    d.wait(0.5);
+    assert_eq!(d.app.wake(), None, "settled idle after gliding");
+}
+
+#[test]
+fn a_low_wrong_step_tip_glides_clear_of_the_tools_when_expanded() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    // Place the wrong step low on the page so expanding its tip would extend
+    // under the bottom dock unless the camera glides up.
+    if let Screen::Note(i) = d.app.screen {
+        d.app.notes[i].questions[0].frame.h = 620.0;
+    }
+    draw_line(&mut d, 430.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    assert!(d.app.shown_live_tip().is_some(), "wrong tip auto-opened");
+    let before = d.app.scene.camera;
+    let card = d.find(Hit::LiveTipCard(0, 2));
+    d.send(1, Kind::Finger, Phase::Down, card[0], card[1]);
+    d.send(1, Kind::Finger, Phase::Move, card[0], card[1] + 50.0);
+    d.send(1, Kind::Finger, Phase::Up, card[0], card[1] + 50.0);
+    d.wait(0.8);
+    assert!(d.app.place(Hit::LiveTipGhost(0, 2)).is_some(), "corrected equation row revealed");
+    assert!(d.app.scene.camera.y < before.y - 1.0, "the page glided up to keep the expanded tip clear of the tools");
+    d.wait(0.5);
+    assert_eq!(d.app.wake(), None, "settled idle after gliding");
+}
+
+#[test]
 fn reversing_a_step_spread_past_its_start_leaves_a_closed_tip_closed() {
     let mut d = wrong_step_desk();
     let c = step_screen(&d, 2);
@@ -8958,6 +9142,74 @@ fn a_second_stroke_begins_inside_a_fresh_line() {
     let (x, y) = (c.x + c.zoom * 80.0, c.y + c.zoom * 285.0);
     d.path(Kind::Pen, &[[x, y], [x + c.zoom * 30.0, y + c.zoom * 25.0]]);
     assert_eq!(d.ink(), before + 1, "the second stroke lands inside the fresh line");
+}
+
+/// The spark menu's list of questions says what each box's mark says, so a
+/// handwritten question the checker proved is not "started" in the list
+/// while its box is green, and a grey one is not called checked.
+#[test]
+fn the_spark_menu_says_what_each_checked_box_says() {
+    use smartnotes::reader::Read;
+    for (reads, box_says, list_says) in [
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")], CheckState::Proven, "Question 1: work proven"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")], CheckState::Wrong, "Question 1: a line is wrong"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), Read::unsure()], CheckState::Uncertain, "Question 1: some lines stay grey"),
+    ] {
+        let mut d = checked_step_desk(reads);
+        assert_eq!(d.app.question_check(0), box_says);
+        d.app.tap(Hit::Menu(Menu::Ai));
+        d.app.scene.text.record_text(true);
+        d.wait(0.1);
+        let drawn = d.app.scene.text.drawn_text();
+        assert!(drawn.iter().any(|s| s == list_says), "the list says {list_says:?} like the box: {drawn:?}");
+    }
+}
+
+/// The reader marks a line as soon as the hand pauses, so the rest of
+/// that line, or a correction to it, starts on a line that already has a
+/// verdict, red or grey. Those strokes land where the pen came down; a
+/// tap that stays put still opens the line's feedback.
+#[test]
+fn a_stroke_begins_inside_a_checked_line_and_a_tap_still_opens_it() {
+    use smartnotes::reader::Read;
+    let tapped = {
+        let mut d = wrong_step_desk();
+        assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+        // Close the auto-opened tip first, then verify tapping reopens it.
+        dismiss_step_tip(&mut d, 2);
+        tap_live_line(&mut d, 0, 2);
+        d.app.shown_live_tip().map(str::to_owned)
+    };
+    assert!(tapped.is_some_and(|t| t.contains("x = 5")), "a tap on a checked line opens its tip");
+
+    for (reads, l, what) in [
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")], 2, "a wrong line"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), Read::unsure()], 2, "an unsure grey line"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")], 0, "a premise"),
+    ] {
+        let line = {
+            let d = checked_step_desk(reads.clone());
+            assert!(d.app.note().unwrap().line_states()[&0].get(l).is_some(), "{what} has a verdict");
+            d.app.note().unwrap().lines(0)[l]
+        };
+        let mid = (line.top + line.bottom) / 2.0;
+        // On the line's own ink, and just past its last stroke, where the
+        // next symbol of the line goes.
+        for x in [(line.left + line.right) / 2.0, line.right + 10.0] {
+            let mut d = checked_step_desk(reads.clone());
+            dismiss_step_tip(&mut d, l);
+            assert!(d.app.place(Hit::LiveStep(0, l)).is_some(), "{what} is tappable");
+            let before = d.ink();
+            let (a, b) = (screen(&d, x, mid), screen(&d, x + 30.0, mid + 20.0));
+            d.path(Kind::Pen, &[a, b]);
+            assert_eq!(d.ink(), before + 1, "a stroke starting at {x} on {what} was dropped");
+            assert_eq!(d.app.shown_live_tip(), None, "a stroke on {what} opens no tip");
+            let n = d.app.note().unwrap();
+            let Body::Ink { points, .. } = &n.live_items().last().unwrap().body else { panic!("not ink") };
+            let first = points[0];
+            assert!((first.x - x).hypot(first.y - mid) < 2.0, "the stroke on {what} begins where the pen came down, not at {first:?}");
+        }
+    }
 }
 
 #[test]

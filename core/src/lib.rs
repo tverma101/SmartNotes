@@ -25,6 +25,7 @@ pub mod math;
 mod mathtext;
 mod menus;
 pub mod model;
+pub mod neaten;
 mod numeric;
 mod paper;
 pub mod pdftext;

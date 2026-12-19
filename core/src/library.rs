@@ -56,7 +56,7 @@ impl App {
             }
         }
         self.draw_top(left, shown.len());
-        if self.picked.is_some() {
+        if self.picked.active {
             self.draw_actions(left);
         } else if self.section != Section::Trash {
             let b = rect(self.w - 100.0, self.h - 100.0, 64.0, 64.0);
@@ -204,8 +204,8 @@ impl App {
         let w = self.w;
         let typing = matches!(&self.typing, Some(t) if t.field == Field::Search);
         let searching = typing || !self.search.is_empty();
-        let (title, sub) = match (&self.picked, self.section) {
-            (Some(p), _) => (format!("{} selected", p.len()), None),
+        let (title, sub) = match (self.picked.active, self.section) {
+            (true, _) => (format!("{} selected", self.picked.notes.len()), None),
             _ if searching => ("Search".into(), Some(count)),
             (_, Section::All) => ("All notes".into(), Some(count)),
             (_, Section::Starred) => ("Favorites".into(), Some(count)),
@@ -232,7 +232,7 @@ impl App {
             icon(l, LIST, 36.0, HEAD / 2.0, 1.0, TEXT);
             spots.push((rect(12.0, 8.0, 48.0, 48.0), Hit::Drawer));
         }
-        if self.picked.is_some() {
+        if self.picked.active {
             icon(l, CLOSE, x + 24.0, HEAD / 2.0, 0.85, TEXT);
             spots.push((rect(x, 8.0, 48.0, 48.0), Hit::DoneSelecting));
             x += 56.0;
@@ -290,16 +290,17 @@ impl App {
         let bar = rect(left + (self.w - left - wide) / 2.0, self.h - 92.0, wide, 72.0);
         self.scene.ui.raised(bar, 18.0, CARD);
         self.hit(bar, Hit::Chrome);
-        let delete = if self.section == Section::Trash { "Delete forever" } else { "Delete" };
-        let star = if self.picked.as_ref().is_some_and(|p| p.iter().all(|&i| self.notes[i].starred)) { "Unfavorite" } else { "Favorite" };
-        let all = [(ALL, "Select all", Hit::PickAll), (STAR, star, Hit::StarPicked), (FOLDER, "Move", Hit::MovePicked), (TRASH, delete, Hit::TrashPicked)];
-        let empty = self.picked.as_ref().is_some_and(|p| p.is_empty());
-        for (i, (glyph, name, hit)) in all.into_iter().enumerate() {
-            if empty && i > 0 { continue; }
-            let c = rect(bar.x + i as f32 * wide / 4.0, bar.y, wide / 4.0, 72.0);
+        let picking = !self.picked.notes.is_empty();
+        let star = picking.then(|| if self.star_picked_on() { "Favorite" } else { "Unfavorite" });
+        let delete = picking.then(|| if self.section == Section::Trash { "Delete forever" } else { "Delete" });
+        let all = [(ALL, Some("Select all"), Hit::PickAll), (STAR, star, Hit::StarPicked), (FOLDER, Some("Move"), Hit::MovePicked), (TRASH, delete, Hit::TrashPicked)];
+        let shown = if picking { all.len() } else { 1 };
+        let each = wide / shown as f32;
+        for (i, (glyph, name, hit)) in all.into_iter().take(shown).enumerate() {
+            let c = rect(bar.x + i as f32 * each, bar.y, each, 72.0);
             let l = &mut self.scene.ui;
             icon(l, glyph, c.x + c.w / 2.0, c.y + 28.0, 0.95, TEXT);
-            let name = self.scene.text.fit(Face::Regular, 14.0, name, c.w - 8.0);
+            let name = self.scene.text.fit(Face::Regular, 14.0, name.unwrap_or_default(), c.w - 8.0);
             l.text_mid(&mut self.scene.text, Face::Regular, 14.0, c.x + c.w / 2.0, c.y + 59.0, TEXT, &name);
             self.hit(c.grow(-4.0), hit);
         }
@@ -307,8 +308,10 @@ impl App {
 
     /// The tick a note wears while several are being picked.
     fn draw_tick(&mut self, i: usize, x: f32, y: f32) {
-        let Some(p) = &self.picked else { return };
-        let on = p.contains(&i);
+        if !self.picked.active {
+            return;
+        }
+        let on = self.picked.notes.contains(&i);
         let l = &mut self.scene.mid;
         l.round(rect(x, y, 28.0, 28.0), 8.0, EDGE, if on { PICK } else { CARD }, if on { CARD } else { SOFT });
         if on {
@@ -346,7 +349,7 @@ impl App {
             if c.y > self.h || c.bottom() < 0.0 {
                 continue;
             }
-            let picked = self.picked.as_ref().is_some_and(|p| p.contains(&i));
+            let picked = self.picked.notes.contains(&i);
             let popped = picked || matches!(self.pressed, Some((_, Hit::Card(k), ..)) if k == i);
             let up = if popped { 3.0 } else { 0.0 };
             let r = rect(c.x - up, c.y - up, w, thumb);
@@ -383,7 +386,7 @@ impl App {
             if c.y > self.h || c.bottom() < 0.0 {
                 continue;
             }
-            let picked = self.picked.as_ref().is_some_and(|p| p.contains(&i));
+            let picked = self.picked.notes.contains(&i);
             if picked {
                 self.scene.under.chosen(rect(c.x + 8.0, c.y + 2.0, c.w - 16.0, H - 4.0), 12.0);
             }
@@ -404,7 +407,7 @@ impl App {
                 icon(l, STAR, end + 16.0, c.y + 32.0, 0.6, on_pick(picked));
             }
             l.text(t, Face::Regular, 15.0, c.x + 94.0, c.y + 62.0, if picked { CARD } else { SOFT }, &caption);
-            if self.picked.is_none() {
+            if !self.picked.active {
                 let fw = t.width(Face::Regular, 15.0, folder);
                 l.text(t, Face::Regular, 15.0, c.right() - 28.0 - fw, c.y + 48.0, SOFT, folder);
             }
@@ -484,7 +487,7 @@ impl App {
             self.hit_hex(hex, Hit::Card(n));
         }
         for (n, p) in tags {
-            let picked = self.picked.as_ref().is_some_and(|k| k.contains(&n));
+            let picked = self.picked.notes.contains(&n);
             let t = &mut self.scene.text;
             let (name, name_w) = t.fit_width(Face::SemiBold, 15.0, &self.notes[n].name, u * 2.0);
             let w = name_w + 24.0;
