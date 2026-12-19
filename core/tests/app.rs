@@ -3104,12 +3104,13 @@ fn notes_go_in_folders_and_search_finds_typed_words() {
 }
 
 #[test]
-fn a_search_refreshes_after_a_typed_text_edit() {
+fn a_search_follows_typed_text_and_ignores_handwriting() {
+    use smartnotes::model::{Item, Point};
     let mut d = Desk::new();
     let i = d.app.notes.len() - 1;
     let k = d.app.notes[i].items_mut().len();
     for (row, text) in ["ZEBRA", "ÉCOLE"].into_iter().enumerate() {
-        d.app.notes[i].items_mut().push(smartnotes::model::Item::new(
+        d.app.notes[i].items_mut().push(Item::new(
             Body::Words { text: text.into(), size: 24.0, color: smartnotes::theme::INK, look: Default::default(), ticks: 0 },
             smartnotes::draw::rect(100.0, 100.0 + row as f32 * 70.0, 500.0, 50.0),
         ));
@@ -3126,6 +3127,15 @@ fn a_search_refreshes_after_a_typed_text_edit() {
     assert!(!d.app.shown().contains(&i), "an edit drops the old cached text");
     d.app.search = "QUOKKA".into();
     assert!(d.app.shown().contains(&i), "the new text is found");
+    // A drawn stroke is an ink edit and changes no typed word.
+    d.app.notes[i].add(Item::ink(
+        vec![Point { x: 20.0, y: 20.0, r: 1.0 }, Point { x: 90.0, y: 40.0, r: 1.0 }],
+        Nib::Ball,
+        smartnotes::theme::INK,
+    ));
+    assert!(d.app.shown().contains(&i), "handwriting does not hide typed words");
+    d.app.search = "zebra".into();
+    assert!(!d.app.shown().contains(&i), "handwriting does not bring back old text");
 }
 #[test]
 fn a_tag_section_shows_every_note_that_wears_that_tag() {
