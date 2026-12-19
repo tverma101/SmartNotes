@@ -1452,6 +1452,11 @@ impl App {
         for p in &mut app.shelf.prefs.pens {
             p.size = p.size.min(SIZES.len() as u8 - 1);
         }
+        // A library that would not open took its PIN with it. Locked notes
+        // still open (the writing is not lost), but not silently.
+        if store::shelf_lost(dir) && app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
+            app.say("The PIN was lost with the library file; locked notes open.");
+        }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -3915,7 +3920,8 @@ impl App {
                     n => format!("Brought back {n} notes"),
                 });
             }
-            Err(_) => self.say("That isn't a SmartNotes backup"),
+            Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
+            Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
         let _ = std::fs::remove_dir_all(from);
         self.measure();

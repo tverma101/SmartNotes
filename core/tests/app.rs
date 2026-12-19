@@ -4378,6 +4378,27 @@ fn a_forgotten_pin_can_go_with_the_tablets_own_lock() {
     assert!(!d.app.notes[1].locked);
 }
 
+/// A library that will not open loses its PIN. The locked note still opens,
+/// but the writer is told rather than left to wonder.
+#[test]
+fn a_lost_library_says_the_pin_is_gone() {
+    let dir = folder("lost-pin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.go_home();
+    d.wait(0.5);
+    let i = d.app.notes.len() - 1;
+    d.app.tap(Hit::LockNote(i));
+    d.write("12341234");
+    assert!(d.app.shelf.prefs.pin.is_some() && d.app.notes[i].locked);
+    d.app.save();
+    std::fs::write(dir.join("library.json"), b"not json").unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.notes.iter().any(|n| n.locked), "the locked note is still here");
+    assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_backup_brings_back_only_what_is_missing() {
     let (from, to) = (folder("backup-from"), folder("backup-to"));
