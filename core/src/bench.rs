@@ -442,7 +442,7 @@ pub fn calc_i() -> Vec<CalcCase> {
     cases.push(case(
         "alg-frac-slash", "algebra", Render::Linear,
         Some(lin("alg-frac-slash", "x/2=3", next_seed())),
-        (r"\frac{x}{2}=3", "(x)/(2)=3"), (Oracle::Equation, "x = 6"), false,
+        ("x/2=3", "x/2=3"), (Oracle::Equation, "x = 6"), false,
     ));
     cases.push(case(
         "alg-square", "algebra", Render::Linear,
@@ -806,6 +806,20 @@ pub fn nanos_percentile(sorted: &[u64], pct: f64) -> u64 {
     sorted[rank.max(1).min(sorted.len()) - 1]
 }
 
+/// Whether a read's canonical text is the expected line. Readers have no
+/// space token, so a read that differs only in spaces (`xdx` for `x dx`)
+/// is the same line when the checker gives both spellings the same state.
+/// A space the checker reads as meaning, such as the one around a joining
+/// `or`, keeps the spellings apart.
+fn same_line(expected: &str, read: &str) -> bool {
+    if read == expected {
+        return true;
+    }
+    let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    bare(expected) == bare(read)
+        && crate::check::check(&[expected]).lines == crate::check::check(&[read]).lines
+}
+
 /// Scores collected observations against their cases. Pure: a runner
 /// supplies timing and checker labels, this function only counts.
 pub fn score_calc(reader: &str, cases: &[CalcCase], obs: &[CalcObs]) -> CalcReport {
@@ -853,11 +867,13 @@ pub fn score_calc(reader: &str, cases: &[CalcCase], obs: &[CalcObs]) -> CalcRepo
         let raw = o.and_then(|o| o.raw.clone());
         let canonical = o.and_then(|o| o.canonical.clone());
         let exact_raw = raw.as_deref() == Some(case.expected_latex);
-        let exact_canonical = canonical.as_deref() == Some(case.expected_canonical);
+        let exact_canonical = canonical.as_deref().is_some_and(|t| same_line(case.expected_canonical, t));
         let accepted = canonical.is_some();
         let confident_wrong = accepted && !exact_canonical;
         let abstained = !accepted;
-        let errors = canonical.as_deref().map(|t| edits(case.expected_canonical, t));
+        let errors = canonical
+            .as_deref()
+            .map(|t| if exact_canonical { 0 } else { edits(case.expected_canonical, t) });
         scores.raw_exact += usize::from(exact_raw);
         scores.canonical_exact += usize::from(exact_canonical);
         scores.accepted += usize::from(accepted);
@@ -1303,6 +1319,45 @@ mod tests {
         assert_eq!(nanos_percentile(&[], 0.95), 0);
         assert_eq!(nanos_percentile(&[10, 20, 30, 40], 0.95), 40);
         assert_eq!(nanos_percentile(&[10, 20, 30, 40], 0.50), 20);
+    }
+
+    #[test]
+    fn calc_scoring_never_calls_a_reader_spelling_a_misread() {
+        use crate::reader::TextFormat;
+        use crate::transcript::canonical;
+        let cases = calc_i();
+        let read = |name: &str, raw: &str| {
+            let text = canonical(TextFormat::Latex, raw).unwrap();
+            let state = state_label(&crate::check::check(&[text.as_str()]).lines[0]);
+            CalcObs { name: name.into(), raw: Some(raw.into()), canonical: Some(text), checker_state: Some(state.into()), ..Default::default() }
+        };
+        // Readers write the differential tight and raise the prime, and the
+        // slash is what this ink draws. Every read is right, and the checker
+        // still tells the true integral from the false one.
+        let obs = [
+            read("int-definite", r"\int_{0}^{1}xdx=\frac{1}{2}"),
+            read("int-definite-wrong", r"\int_{0}^{1}xdx=1"),
+            read("int-antideriv", r"\int\cos(x)dx=\sin(x)"),
+            read("alg-frac-slash", "x/2=3"),
+            read("der-prime", r"f^{\prime}(x)=2x"),
+        ];
+        let s = score_calc("synthetic", &cases, &obs).scores;
+        assert_eq!((s.canonical_exact, s.confident_wrong, s.symbol_errors), (5, 0, 0));
+        assert_eq!((s.checker_agree, s.checker_disagree, s.hard_negative_confident_wrong), (5, 0, 0));
+
+        // A real misread of the same ink is still caught.
+        let obs = [read("int-definite-wrong", r"\int_{0}^{1}xdx=7")];
+        let s = score_calc("synthetic", &cases, &obs).scores;
+        assert_eq!((s.canonical_exact, s.hard_negative_confident_wrong), (0, 1));
+    }
+
+    #[test]
+    fn a_space_the_checker_reads_keeps_two_spellings_apart() {
+        // Same letters, different lines: the joining word needs its spaces.
+        assert!(super::same_line("x=2 or x=-2", "x=2 or x=-2"));
+        assert!(!super::same_line("x=2 or x=-2", "x=2orx=-2"));
+        assert!(super::same_line("int_0^1 x dx=1", "int_0^1 xdx=1"));
+        assert!(!super::same_line("int_0^1 x dx=1", "int_0^1 x dx=2"));
     }
 
     #[test]
