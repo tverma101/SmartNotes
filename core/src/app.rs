@@ -104,6 +104,16 @@ pub struct Kit {
     pub finger: bool,
 }
 
+impl Kit {
+    /// Keeps values read from disk inside the trays they index.
+    fn tidy(&mut self) {
+        self.sizes.iter_mut().for_each(|s| *s = (*s).min(SIZES.len() as u8 - 1));
+        self.marker_size = self.marker_size.min(MARKER_SIZES.len() as u8 - 1);
+        self.rub_size = self.rub_size.min(RUB_SIZES.len() as u8 - 1);
+        self.words = self.words.min(WORD_SIZES.len() as u8 - 1);
+    }
+}
+
 impl Default for Kit {
     fn default() -> Self {
         Kit {
@@ -987,6 +997,10 @@ pub struct App {
     /// Each export gets its own file so overlapping saves cannot mix notes.
     exports: u64,
     pub(crate) hits: Vec<(Area, Hit)>,
+    /// The button (an index in `hits`) a tap last acted on. The same button
+    /// tapped again before the next layout is spent, so it cannot act twice
+    /// from one frame; another button with the same `Hit` still acts.
+    spent: Option<usize>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
     pub(crate) scroll_y: f32,
@@ -1049,7 +1063,9 @@ pub struct App {
     /// it, and a library of 2000 notes must not lower every name again on
     /// every frame.
     names: std::cell::RefCell<std::collections::HashMap<Id, (String, std::sync::Arc<str>)>>,
-    pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
+    /// The pointer, the button under it, where it went down, and that
+    /// button's index in `hits`.
+    pub(crate) pressed: Option<(i32, Hit, f32, f32, usize)>,
     /// Path of a press inside an unjudged line, kept until it is clear
     /// whether the press is a tap or the start of a stroke.
     pressed_path: Vec<[f32; 2]>,
@@ -1336,6 +1352,7 @@ impl App {
             imports: Vec::new(),
             exports: 0,
             hits: Vec::new(),
+            spent: None,
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
             scroll_y: 0.0,
@@ -1432,6 +1449,16 @@ impl App {
                 app.say("Notes can't be saved on this device");
                 return app;
             }
+        }
+        app.shelf.kit.tidy();
+        // Saved pens feed the same size trays when they are picked.
+        for p in &mut app.shelf.prefs.pens {
+            p.size = p.size.min(SIZES.len() as u8 - 1);
+        }
+        // Locked notes with no PIN (a lost or unreadable library) still open,
+        // since the writing must not be lost, but never silently.
+        if app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
+            app.say("Locked notes have no PIN, so they open without asking.");
         }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
@@ -1552,6 +1579,7 @@ impl App {
         self.touches = Touches::default();
         self.pinch = None;
         self.hits.clear();
+        self.spent = None;
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
         self.ink_view = None;
@@ -1676,7 +1704,7 @@ impl App {
         if let Some((v, last)) = self.fling {
             let dt = (now - last).clamp(0.0, 0.05) as f32;
             let v = v.map(|v| v * (-4.0 * dt).exp());
-            self.slide(v[0] * dt, v[1] * dt);
+            self.glide_camera(v[0] * dt, v[1] * dt);
             self.fling = (v[0].hypot(v[1]) > 12.0).then_some((v, now));
         }
         self.dirty = false;
@@ -1755,6 +1783,17 @@ impl App {
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
         self.notes[i].set_line_states(job.question, states);
+        // A verdict can settle a question just as ink does, so the closing
+        // animation follows it too.
+        let settled = {
+            let n = &self.notes[i];
+            n.questions[job.question].alive && n.solved(job.question)
+        };
+        if settled {
+            self.solved.entry(job.question).or_insert(self.now);
+        } else {
+            self.solved.remove(&job.question);
+        }
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
@@ -2295,6 +2334,7 @@ impl App {
 
     fn lay_out(&mut self) {
         self.hits.clear();
+        self.spent = None;
         let d = self.scene.density;
         self.scene.ui.clear(d, true);
         self.scene.pictures.clear();
@@ -2341,7 +2381,7 @@ impl App {
 
     /// Shades whatever is under the finger.
     fn draw_press(&mut self) {
-        let Some((_, h, x, y)) = self.pressed else { return };
+        let Some((_, h, x, y, _)) = self.pressed else { return };
         // Notes in the grid pop out instead.
         if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
             return;
@@ -2433,9 +2473,9 @@ impl App {
                     (Kind::Button, Button::Select | Button::Highlight) => false,
                     _ => self.tool == Tool::Eraser,
                 };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)));
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), ..)) if id == p.id && (erasing || !self.line_judged(q, l)));
                 let on_print =
-                    matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
+                    matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
                 let write = ink
                     && !self.reading
                     && (p.kind != Kind::Finger || self.shelf.kit.finger)
@@ -2443,8 +2483,8 @@ impl App {
                 if write {
                     self.pressed_path.push([p.x, p.y]);
                 }
-                if self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, 18.0)) {
-                    let at = self.pressed.map(|(_, _, x, y)| (x, y));
+                if self.pressed.is_some_and(|(id, _, x, y, _)| id == p.id && far(x, y, 18.0)) {
+                    let at = self.pressed.map(|(_, _, x, y, _)| (x, y));
                     self.pressed = None;
                     self.dirty = true;
                     if write {
@@ -2478,7 +2518,7 @@ impl App {
                 if finger && self.pinch.is_some() {
                     self.pressed = None;
                     self.touch_up(p);
-                } else if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                } else if let Some((_, h, _, _, k)) = self.pressed.filter(|h| h.0 == p.id) {
                     self.pressed = None;
                     if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
                         // Consent controls require a single-finger tap.
@@ -2493,7 +2533,12 @@ impl App {
                         Hit::Weight => return self.shelf_changed(),
                         _ => {}
                     }
-                    self.tap(h);
+                    // This button already acted before the layout changed:
+                    // deliver its tap once, not again.
+                    if self.spent != Some(k) {
+                        self.spent = Some(k);
+                        self.tap(h);
+                    }
                 } else if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
                     self.extend(p);
                     // Don't come back over what's being written.
@@ -2530,10 +2575,13 @@ impl App {
         self.fling = None;
         self.pressed_path.clear();
         self.dirty = true;
-        let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
-        if let Some(h) = hit {
+        let hit = self.hits.iter().enumerate().rev().find(|(_, (a, _))| a.has(p.x, p.y)).map(|(k, (_, h))| (k, *h));
+        if let Some((k, h)) = hit {
             self.menu_at = [p.x, p.y];
-            self.pressed = Some((p.id, h, p.x, p.y));
+            // Two taps on one button can be queued before the next frame.
+            // The layout has not changed, but the button has already acted;
+            // the press still starts so a hold on it can open its menu.
+            self.pressed = Some((p.id, h, p.x, p.y, k));
             if matches!(h, Hit::Hue | Hit::Shade | Hit::Weight) {
                 return self.slide_on(h, p.x, p.y);
             }
@@ -2633,9 +2681,18 @@ impl App {
         if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_)) {
             self.stop_typing(true);
         }
-        self.tap_library(h);
-        self.tap_settings(h);
-        self.tap_note(h, menu);
+        if h == Hit::Scan {
+            // One tap, one camera request. From the library the photo starts
+            // a note; inside one it joins that note.
+            if !matches!(self.screen, Screen::Note(_)) {
+                self.new_note();
+            }
+            self.scan();
+        } else {
+            self.tap_library(h);
+            self.tap_settings(h);
+            self.tap_note(h, menu);
+        }
         // "Select notes" and "Select all" set the selection on purpose.
         if h != Hit::SelectNone && h != Hit::PickAll {
             self.keep_picked_visible();
@@ -2671,6 +2728,9 @@ impl App {
             }
             Hit::RenameFolder(i) => self.type_into(Field::FolderName(i), self.shelf.folders[i].name.clone()),
             Hit::DropFolder(i) => {
+                if i >= self.shelf.folders.len() {
+                    return;
+                }
                 let f = self.shelf.folders.remove(i);
                 self.shelf.folders.iter_mut().filter(|o| o.parent == Some(f.id)).for_each(|o| o.parent = f.parent);
                 for k in 0..self.notes.len() {
@@ -2713,10 +2773,6 @@ impl App {
             Hit::Sure(s) => self.sure = Some(s),
             Hit::New if self.can.pdfs || self.can.camera => self.menu = Some(Menu::New),
             Hit::New | Hit::BlankNote => self.new_note(),
-            Hit::Scan => {
-                self.new_note();
-                self.scan();
-            }
             Hit::Select(i) => self.picked = Some(vec![i]),
             Hit::DoneSelecting => self.picked = None,
             Hit::StarPicked => {
@@ -2946,6 +3002,8 @@ impl App {
                 if self.typing.is_some() {
                     self.stop_typing(true);
                 }
+                let Some(item) = self.notes[i].items().get(k) else { return };
+                let (bounds, body) = (item.bounds, item.body.clone());
                 let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
                 if open {
                     // The card is in the way: put it out and edit at the end
@@ -2954,8 +3012,8 @@ impl App {
                     self.word_hint = None;
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.tool = Tool::Words;
-                    let b = self.notes[i].items()[k].bounds;
-                    let Body::Words { text, .. } = &self.notes[i].items()[k].body else { return };
+                    let b = bounds;
+                    let Body::Words { text, .. } = body else { return };
                     let start: usize = text.split('\n').take(para).map(|p| p.chars().count() + 1).sum();
                     let end = text.split('\n').nth(para).map_or(0, |p| p.chars().count());
                     let caret = (start + end).min(text.chars().count());
@@ -3014,8 +3072,10 @@ impl App {
                 }
             }),
             Hit::StarPage(p) => {
-                self.notes[i].pages[p].starred ^= true;
-                self.touch(i);
+                if let Some(page) = self.notes[i].pages.get_mut(p) {
+                    page.starred ^= true;
+                    self.touch(i);
+                }
             }
             Hit::Dropper => {
                 self.dropper = true;
@@ -3039,7 +3099,6 @@ impl App {
                 self.asks.push(Ask::Camera(id));
             }
             Hit::Pdf => self.import_pdf(),
-            Hit::Scan => self.scan(),
             Hit::Export | Hit::Share | Hit::Print | Hit::SavePicture => self.export(i, h),
             Hit::Record => {
                 self.stop_playing();
@@ -3049,11 +3108,12 @@ impl App {
             }
             Hit::StopRecording => self.stop_recording(),
             Hit::Clip(k) => {
+                let Some(clip) = self.notes[i].clips.get(k).map(|c| c.id) else { return };
                 let same = self.playing.is_some_and(|p| p.0 == k);
                 self.stop_playing();
                 if !same {
                     self.playing = Some((k, self.now));
-                    self.asks.push(Ask::Play(self.notes[i].clips[k].id));
+                    self.asks.push(Ask::Play(clip));
                 }
             }
             Hit::DropClip(k) => self.sure = Some(Sure::DropClip(i, k)),
@@ -3146,6 +3206,9 @@ impl App {
     }
 
     fn destroy(&mut self, i: usize) {
+        if i >= self.notes.len() {
+            return;
+        }
         let n = self.notes.remove(i);
         if let Some(dir) = &self.store {
             if !store::remove(dir, &n, &self.notes) {
@@ -3525,6 +3588,8 @@ impl App {
         self.selection = None;
         self.premise_pick = None;
         self.ink_changed();
+        // Pages that went away take their room with them.
+        self.clamp();
     }
 
     /// A picture the person chose is now in the notes folder.
@@ -3861,7 +3926,8 @@ impl App {
                     n => format!("Brought back {n} notes"),
                 });
             }
-            Err(_) => self.say("That isn't a SmartNotes backup"),
+            Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
+            Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
         let _ = std::fs::remove_dir_all(from);
         self.measure();
@@ -3957,6 +4023,18 @@ impl App {
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
+        }
+        // An undo can take away the item a text box is editing, so the box
+        // is closed rather than left pointing at an index that is gone.
+        if let Some(Typing { field: Field::Words(k, _), .. }) = &self.typing {
+            let k = *k;
+            let kept = self.note().is_some_and(|n| matches!(n.items().get(k), Some(i) if i.alive && matches!(i.body, Body::Words { .. })));
+            if !kept {
+                self.typing = None;
+                self.aid.equation = false;
+                self.asks.push(Ask::Keyboard(Keys::Off));
+                self.dirty = true;
+            }
         }
         if mark {
             self.ink_stale = true;
@@ -5890,7 +5968,7 @@ impl App {
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
         let card = {
-            let item = &self.notes[i].items()[k];
+            let Some(item) = self.notes[i].items().get(k) else { return };
             let Body::Words { text, .. } = &item.body else { return };
             let Some(card) = self.word_hint_content(text, para) else { return };
             card
@@ -6244,33 +6322,40 @@ impl App {
 
     // ---- moving around ----
 
-    /// Scroll wheel and trackpad.
-    pub fn scroll(&mut self, dx: f32, dy: f32) {
+    /// Scroll wheel and trackpad at a pointer position. Whatever the pointer
+    /// is over scrolls: a panel, the library sidebar, or the page.
+    pub fn scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.stop_moving();
-        self.slide(dx, dy);
+        self.slide(x, y, dx, dy);
     }
 
-    fn slide(&mut self, dx: f32, dy: f32) {
+    fn slide(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.live_ribbon = None;
         self.dirty = true;
+        let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
-        } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
+        } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, (self.tall - self.h).max(0.0));
-        } else if self.panel && self.touches.down.first().is_some_and(|t| t.2 > self.w - PANEL) {
+        } else if self.panel && panel.has(x, y) {
             self.panel_y = (self.panel_y - dy).clamp(0.0, (self.panel_tall - self.h).max(0.0));
         } else {
-            self.camera.x += dx;
-            self.camera.y += dy;
-            self.dock.tuck.go(0.0, self.now, 0.22);
-            self.clamp();
+            self.glide_camera(dx, dy);
         }
     }
 
+    /// Moves the page itself, for a fling after the fingers have lifted.
+    fn glide_camera(&mut self, dx: f32, dy: f32) {
+        self.camera.x += dx;
+        self.camera.y += dy;
+        self.dock.tuck.go(0.0, self.now, 0.22);
+        self.clamp();
+    }
+
     pub fn zoom(&mut self, x: f32, y: f32, by: f32) {
-        if self.note().is_none() || self.shelf.prefs.still {
+        if !by.is_finite() || self.note().is_none() || self.shelf.prefs.still {
             return;
         }
         if self.zoom_plot_at(x, y, by) {
@@ -6482,7 +6567,7 @@ impl App {
         // press — a button, a card, consent's Send — guards the gesture.
         let pressed_live = match self.pressed {
             None => None,
-            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+            Some((_, Hit::LiveStep(q, l), ..)) => Some((q, l)),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -6588,7 +6673,7 @@ impl App {
         let dist = (pts[0][0] - pts[1][0]).hypot(pts[0][1] - pts[1][1]).max(20.0);
         let by = dist / pr.start_dist.max(20.0);
         self.zoom(mid[0], mid[1], by);
-        self.scroll(mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
+        self.scroll(mid[0], mid[1], mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
     }
 
     fn touch_move(&mut self, p: &Pointer) {
@@ -6608,7 +6693,7 @@ impl App {
                 let dt = (now - t.last).max(0.004) as f32;
                 t.speed = [t.speed[0] * 0.6 + dx / dt * 0.4, t.speed[1] * 0.6 + dy / dt * 0.4];
                 t.last = now;
-                self.scroll(dx, dy);
+                self.scroll(p.x, p.y, dx, dy);
             }
             2 => {
                 let o = t.down[1 - i];
@@ -6677,7 +6762,7 @@ impl App {
                         let by = d((p.id, p.kind, p.x, p.y)) / d(was);
                         let mid = [(p.x + o.2) / 2.0, (p.y + o.3) / 2.0];
                         self.zoom(mid[0], mid[1], by);
-                        self.scroll(dx / 2.0, dy / 2.0);
+                        self.scroll(mid[0], mid[1], dx / 2.0, dy / 2.0);
                     }
                 }
             }
@@ -6920,6 +7005,59 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_verdict_starts_the_solved_animation() {
+        use crate::check::LineState;
+        use crate::read::Job;
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        let mut item = crate::model::Item::ink(
+            vec![
+                crate::model::Point { x: 300.0, y: 300.0, r: 2.0 },
+                crate::model::Point { x: 420.0, y: 300.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            INK,
+        );
+        item.question = Some(0);
+        app.notes[i].questions.push(crate::model::Question {
+            frame: crate::draw::rect(0.0, 0.0, PAGE_W, crate::model::PAGE_H),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        app.notes[i].items_mut().push(item);
+        assert_eq!(app.notes[i].lines(0).len(), 1);
+        let job = Job {
+            note: app.notes[i].id,
+            question: 0,
+            top: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            right: 0.0,
+            fingerprint: 0,
+            stamp: crate::read::stamp(&app.notes[i], 0),
+        };
+        assert!(!app.solved.contains_key(&0));
+        assert!(app.apply_read(&job, vec![LineState::Proven]));
+        assert!(app.solved.contains_key(&0), "a solved question starts its closing animation");
+    }
+
+    #[test]
+    fn a_non_finite_zoom_factor_is_ignored() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+        let before = app.camera;
+        app.zoom(600.0, 400.0, f32::NAN);
+        app.zoom(600.0, 400.0, f32::INFINITY);
+        assert_eq!(app.camera, before);
+    }
+
+    #[test]
     fn a_live_stroke_reuses_its_prefix_and_forgets_it_on_reset() {
         let mut app = App::new(1200.0, 750.0, 2.0);
         app.new_note();
@@ -7050,5 +7188,45 @@ mod tests {
         assert_eq!(app.exports_pending, 0, "a vanished worker must not strand the count");
         assert!(app.export_rx.is_none(), "the dead channel is dropped");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two buttons can share one `Hit` (Add page in the panel and at the
+    /// page end). Tapping both before the next layout must run both.
+    #[test]
+    fn two_buttons_with_one_hit_both_act() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.hits.clear();
+        app.hit(crate::draw::rect(10.0, 10.0, 100.0, 40.0), Hit::AddPage);
+        app.hit(crate::draw::rect(200.0, 10.0, 100.0, 40.0), Hit::AddPage);
+        let pages = app.note().unwrap().pages.len();
+        let mut t = app.now + 0.1;
+        for (x, y) in [(60.0, 30.0), (250.0, 30.0)] {
+            for phase in [Phase::Down, Phase::Up] {
+                t += 0.008;
+                app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x, y, pressure: 0.5, time: t });
+            }
+        }
+        assert_eq!(app.note().unwrap().pages.len(), pages + 2, "each Add page button acts once");
+    }
+
+    /// A tap, then a hold on the same button before the next layout: the
+    /// tap is spent, but the hold is a new gesture and still opens its menu.
+    #[test]
+    fn a_hold_right_after_a_tap_still_opens_its_menu() {
+        fn press(app: &mut App, t: &mut f64, phase: Phase) {
+            *t += 0.008;
+            app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: 150.0, y: 120.0, pressure: 0.5, time: *t });
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.hits.clear();
+        app.hit(crate::draw::rect(100.0, 100.0, 120.0, 40.0), Hit::GoPage(1));
+        let mut t = app.now + 0.1;
+        press(&mut app, &mut t, Phase::Down);
+        press(&mut app, &mut t, Phase::Up);
+        press(&mut app, &mut t, Phase::Down);
+        app.frame(t + 0.6);
+        assert_eq!(app.menu, Some(Menu::Page(1)), "the hold opens the page menu");
     }
 }

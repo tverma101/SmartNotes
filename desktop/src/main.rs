@@ -219,7 +219,7 @@ impl ApplicationHandler<Event> for Shell {
                 if self.keys.super_key() || self.keys.control_key() {
                     self.app.zoom(self.at.0, self.at.1, (dy * 0.01).exp());
                 } else {
-                    self.app.scroll(dx, dy);
+                    self.app.scroll(self.at.0, self.at.1, dx, dy);
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => self.app.zoom(self.at.0, self.at.1, 1.0 + delta as f32),

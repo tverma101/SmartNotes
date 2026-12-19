@@ -128,9 +128,9 @@ negative and compound inequalities. **Next step:** none.
 ## Proportions and percent
 
 **Summary:** covered for one unknown in a colon proportion, in any slot,
-and for exact `a% of b` and percent-change claims. Two names or an unknown
-on both sides stay grey. **Next step:** "increase"/"decrease" percent
-wording is not parsed yet, and a bare `a% of b` has nothing to judge.
+and for exact `a% of b`, percent-change, and increase/decrease claims. Two
+names or an unknown on both sides stay grey. **Next step:** none; a bare
+`a% of b` has nothing to judge.
 
 | Step | Verdict today |
 | --- | --- |
@@ -151,7 +151,9 @@ wording is not parsed yet, and a bare `a% of b` has nothing to judge.
 | percent change from 80 to 100 = 25% | green |
 | percent change from 100 to 80 = -20% | green |
 | percent change from 80 to 100 = 20% | red |
-| increase 80 by 25% = 100 | grey |
+| increase 80 by 25% = 100 | green |
+| increase 80 by 25% = 110 | red |
+| decrease 80 by 25% = 60 | green |
 
 ## Polynomials and rational expressions
 

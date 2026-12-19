@@ -56,6 +56,17 @@ fn two(topic: &'static str, premise: &'static str, step: &'static str, expect: V
     }
 }
 
+/// A two-line derivation whose label reads `premise, then step`.
+fn then(topic: &'static str, premise: &str, step: &str, expect: Verdict) -> Case {
+    Case {
+        topic,
+        step: Box::leak(format!("{premise}, then {step}").into_boxed_str()),
+        text: format!("{premise}\n{step}"),
+        line: 1,
+        expect,
+    }
+}
+
 /// A self-contained claim judged on its own line.
 fn one(topic: &'static str, step: &'static str, expect: Verdict) -> Case {
     Case {
@@ -245,6 +256,29 @@ fn cases() -> Vec<Case> {
         two("Inequalities", "1 < x + 2 < 4", "-1 < x < 2", Green),
         two("Inequalities", "1 < x + 2 < 4", "-1 < x < 6", Red),
         two("Inequalities", "|x| < 3", "-3 < x < 3", Green),
+        // Proportions and percent: one unknown in a colon proportion, in
+        // any slot, and exact percent values. Two names, or an unknown on
+        // both sides, stay grey.
+        then("Proportions and percent", "2:3 = x:6", "x = 4", Green),
+        then("Proportions and percent", "2:3 = x:6", "x = 5", Red),
+        then("Proportions and percent", "3:x = 4:8", "x = 6", Green),
+        then("Proportions and percent", "x:3 = 4:6", "x = 2", Green),
+        then("Proportions and percent", "2:3 = x/6", "x = 4", Green),
+        then("Proportions and percent", "x/6 = 2:3", "x = 4", Green),
+        then("Proportions and percent", "2/3 = 4:x", "x = 6", Green),
+        then("Proportions and percent", "a:3 = 4:6", "a = 2", Green),
+        then("Proportions and percent", "theta:3 = 4:6", "theta = 2", Green),
+        then("Proportions and percent", "2:x = x:8", "x = 4", Grey),
+        then("Proportions and percent", "a:3 = b:6", "a = 2", Grey),
+        then("Proportions and percent", "y:3 = 4:6", "y = 2", Grey),
+        one("Proportions and percent", "25% of 80 = 20", Green),
+        one("Proportions and percent", "25% of 80 = 25", Red),
+        one("Proportions and percent", "percent change from 80 to 100 = 25%", Green),
+        one("Proportions and percent", "percent change from 100 to 80 = -20%", Green),
+        one("Proportions and percent", "percent change from 80 to 100 = 20%", Red),
+        one("Proportions and percent", "increase 80 by 25% = 100", Green),
+        one("Proportions and percent", "increase 80 by 25% = 110", Red),
+        one("Proportions and percent", "decrease 80 by 25% = 60", Green),
         // Polynomials and rational expressions.
         two(
             "Polynomials and rational expressions",
@@ -837,6 +871,16 @@ fn cases() -> Vec<Case> {
             Grey,
         ),
         twice("Area, perimeter and volume", "2*3 + 2*4 = 14", Green),
+        // Customary units and temperature: exact conversions, a wrong one,
+        // and a cross-dimension claim with no density to go on.
+        one("Customary units and temperature", "5 ft = 60 in", Green),
+        one("Customary units and temperature", "1 lb = 16 oz", Green),
+        one("Customary units and temperature", "1 gal = 128 fl oz", Green),
+        one("Customary units and temperature", "1 fl oz = 29.5735295625 mL", Green),
+        one("Customary units and temperature", "100 °C = 212 °F", Green),
+        one("Customary units and temperature", "32 °F = 0 °C", Green),
+        one("Customary units and temperature", "5 ft = 2 m", Red),
+        one("Customary units and temperature", "1 kg = 1 L", Grey),
         // Complex numbers: exact rational arithmetic in Q(i), with the
         // imaginary unit only in a coefficient, power, product or division
         // position. Modulus, argument and a bare variable `i` stay grey.
@@ -1075,4 +1119,25 @@ fn coverage_doc_matches_the_table() {
             "doc row missing or verdict differs: {row}"
         );
     }
+    // And the other way: every recorded row is measured by a case, so the
+    // doc can never claim a verdict the checker test does not run.
+    let all = cases();
+    let mut unmeasured = Vec::new();
+    for line in doc.lines() {
+        let Some(rest) = line.trim().strip_prefix("| ") else { continue };
+        let Some((step, verdict)) = rest.rsplit_once(" | ") else { continue };
+        let Some(verdict) = verdict.strip_suffix(" |") else { continue };
+        if !matches!(verdict, "green" | "red" | "yellow" | "grey") {
+            continue;
+        }
+        let step = step.replace("\\|", "|");
+        if !all.iter().any(|c| c.step == step && c.expect.word() == verdict) {
+            unmeasured.push(format!("| {step} | {verdict} |"));
+        }
+    }
+    assert!(
+        unmeasured.is_empty(),
+        "doc rows with no test:\n{}",
+        unmeasured.join("\n")
+    );
 }

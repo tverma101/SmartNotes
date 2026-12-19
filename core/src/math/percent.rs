@@ -1,7 +1,7 @@
-//! Exact percent claims: `a% of b = c` and percent change.
+//! Exact percent claims: `a% of b = c`, percent change, and an increase or
+//! decrease by a percent.
 //!
 //! A percent claim names no variable, so it is a self-contained claim.
-//! "Increase" and "decrease" word forms stay outside this lane.
 
 use super::*;
 
@@ -11,7 +11,9 @@ pub fn is_percent_claim(input: &str) -> bool {
     s.contains('%')
         && (find_ci(s, " of ").is_some()
             || starts_ci(s, "percent change from ")
-            || starts_ci(s, "percentage change from "))
+            || starts_ci(s, "percentage change from ")
+            || starts_ci(s, "increase ")
+            || starts_ci(s, "decrease "))
 }
 
 /// Check one percent claim exactly. A bare `a% of b` has no claimed value,
@@ -30,6 +32,19 @@ pub fn percent_claim(input: &str) -> Result<Step, StepError> {
             .ok_or(StepError::Undefined)?
             .times(base)
             .ok_or(StepError::Overflow)?;
+        return compare(actual, number(right)?);
+    }
+    if let Some((base, rate, up)) = change(left) {
+        let part = base
+            .times(rate)
+            .ok_or(StepError::Overflow)?
+            .over(Rational::from_int(100))
+            .ok_or(StepError::Undefined)?;
+        let actual = if up {
+            base.plus(part).ok_or(StepError::Overflow)?
+        } else {
+            base.minus(part).ok_or(StepError::Overflow)?
+        };
         return compare(actual, number(right)?);
     }
     let rest = strip_prefix_ci(left, "percent change from ")
@@ -53,6 +68,22 @@ pub fn percent_claim(input: &str) -> Result<Step, StepError> {
         .times(Rational::from_int(100))
         .ok_or(StepError::Overflow)?;
     compare(actual, number(claimed)?)
+}
+
+/// `increase 80 by 25%` or `decrease 80 by 25%`: the base, the rate and
+/// whether it goes up.
+fn change(left: &str) -> Option<(Rational, Rational, bool)> {
+    let (up, rest) = match (
+        strip_prefix_ci(left, "increase "),
+        strip_prefix_ci(left, "decrease "),
+    ) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ => return None,
+    };
+    let (base, rate) = split_ci(rest, " by ")?;
+    let rate = rate.trim().strip_suffix('%')?;
+    Some((number(base).ok()?, number(rate).ok()?, up))
 }
 
 fn starts_ci(s: &str, prefix: &str) -> bool {

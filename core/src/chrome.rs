@@ -232,6 +232,9 @@ impl App {
         let here = page_at(self.camera.to_world(0.0, top + (self.h - top) * 0.4)[1]);
         let count = self.notes[id].pages.len();
         self.panel_tall = top + 24.0 + count as f32 * step + 80.0;
+        // Pages can go while the panel is scrolled down, so the scroll never
+        // stays past what is left to show.
+        self.panel_y = self.panel_y.min((self.panel_tall - self.h).max(0.0));
         let all = rect(x, top, PANEL, self.h - top);
         let l = &mut self.scene.ui;
         l.fill(all, BASE);

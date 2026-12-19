@@ -697,7 +697,7 @@ impl App {
 
     pub(crate) fn set_words(&mut self, k: usize, new: String) {
         let Screen::Note(i) = self.screen else { return };
-        let item = &mut self.notes[i].items_mut()[k];
+        let Some(item) = self.notes[i].items_mut().get_mut(k) else { return };
         if let Body::Words { text, size, look, ticks, .. } = &mut item.body {
             *text = new;
             let lines = text.split('\n').count() as u32;
@@ -752,7 +752,7 @@ impl App {
         let kit = self.shelf.kit;
         let Some(Typing { field: Field::Words(k, _), text, .. }) = &self.typing else { return };
         let (k, text) = (*k, text.clone());
-        if let Some(Body::Words { size, color, look, .. }) = self.note_mut().map(|n| &mut n.items_mut()[k].body) {
+        if let Some(Body::Words { size, color, look, .. }) = self.note_mut().and_then(|n| n.items_mut().get_mut(k)).map(|i| &mut i.body) {
             (*size, *color, *look) = (WORD_SIZES[kit.words as usize], kit.color, kit.look);
         }
         self.set_words(k, text);

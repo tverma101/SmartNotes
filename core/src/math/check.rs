@@ -45,6 +45,34 @@ pub fn is_relation(input: &str) -> bool {
     })
 }
 
+/// Whether a line is a complete claim, judged on its own rather than as one
+/// step of a derivation. Its question part is fixed: a repair may only change
+/// the answer.
+pub fn is_self_contained(input: &str) -> bool {
+    is_limit(input)
+        || is_derivative(input)
+        || is_application_claim(input)
+        || is_integral_claim(input)
+        || is_improper_claim(input)
+        || is_multivar_claim(input)
+        || is_series_claim(input)
+        || is_sequence_claim(input)
+        || is_taylor_claim(input)
+        || is_stats_claim(input)
+        || is_trig_claim(input)
+        || is_unit_claim(input)
+        || is_percent_claim(input)
+        || is_proportion_claim(input)
+        || is_discrete_claim(input)
+        || is_coord_claim(input)
+        || is_complex_claim(input)
+        || is_method_claim(input)
+        || is_division_claim(input)
+        || is_matrix_claim(input)
+        || is_vector_claim(input)
+        || is_bounded_trig_equation(input)
+}
+
 /// Whether a typed paragraph is one expression, with no relation, that can be
 /// compared as an identity rewrite. It must name `x`, so prose and bare
 /// numbers do not become math steps.

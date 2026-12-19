@@ -4,7 +4,9 @@
 //! become a specific hint. No repair is invented, and an unsolved case falls
 //! back to a generic "check this step".
 
-use crate::math::{check_step, is_discrete_claim, one_unknown, rewrite, rewrite_with_map, Step};
+use crate::math::{
+    check_step, is_discrete_claim, is_self_contained, one_unknown, rewrite, rewrite_with_map, Step,
+};
 
 const MAX_EDITS: usize = 512;
 
@@ -71,6 +73,9 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     // A box that writes one name, a letter or theta, is proved as `x`.
     // Normalize the pair here too, or a wrong written step gets no repair.
     // The map puts a repair back into the student's original spelling.
+    // A claim such as an integral or limit is judged on its own. Its
+    // question is fixed, so a repair may only change the answer side.
+    let answer_only = is_self_contained(previous) || is_self_contained(current);
     let original_current = current;
     let normalized = normalized_pair(previous, current);
     let (previous, current, map) = match &normalized {
@@ -85,9 +90,13 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
         return None;
     }
     let chars: Vec<char> = current.chars().collect();
+    let answer_at = chars.iter().rposition(|c| *c == '=').map_or(0, |i| i + 1);
     let previous_numbers = numbers(previous);
     let mut best: Option<(u8, Repair)> = None;
     for edit in edits(&chars, &previous_numbers) {
+        if answer_only && edit.start < answer_at {
+            continue;
+        }
         let line = apply(&chars, &edit);
         if line == current || check_step(previous, &line) != Step::Right {
             continue;
@@ -150,6 +159,12 @@ fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
             let kind = if "+-−–".contains(*c) { Kind::Sign } else { Kind::Operator };
             out.push(Edit::new(i, i + 1, r, kind, if kind == Kind::Sign { 0 } else { 1 }));
         }
+        // A unary sign may just be in the way: prefer `cos(x)` over `+cos(x)`
+        // when dropping it is proved. A binary sign keeps its replacement,
+        // because the line without it is not a relation.
+        if "+-−–".contains(*c) {
+            out.push(Edit::new(i, i + 1, "", Kind::Sign, 0));
+        }
     }
     for (start, end) in numbers_in(chars) {
         let text: String = chars[start..end].iter().collect();
@@ -176,6 +191,19 @@ fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
             }
         }
         for v in previous_numbers.iter().filter(|v| **v != n).take(32) {
+            out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
+        }
+        // A slip often lands on a value made from two numbers above, as in
+        // `2x+6=14` to `2x=20`: 14 - 6 = 8 is the right side.
+        let mut pairs = Vec::new();
+        for (i, a) in previous_numbers.iter().enumerate() {
+            for b in previous_numbers.iter().skip(i + 1) {
+                pairs.extend([a.checked_sub(*b), a.checked_add(*b)]);
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        for v in pairs.into_iter().flatten().filter(|v| *v != n).take(32) {
             out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
         }
         let mut seen = std::collections::HashSet::new();
@@ -316,6 +344,26 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_repair_keeps_its_question() {
+        for (previous, current, question) in [
+            ("int_0^1 x^2 dx = 1/3", "int_0^1 x^3 dx = 1/3", "int_0^1 x^3 dx"),
+            ("lim_{x->2} x^2 = 4", "lim_{x->0} x^2 = 4", "lim_{x->0} x^2"),
+            ("sin(pi/6) = 1/2", "sin(pi/6) = sqrt(3)/2", "sin(pi/6)"),
+            ("sum_{n=1}^10 n = 55", "sum_{n=1}^10 n = 45", "sum_{n=1}^10 n"),
+        ] {
+            assert!(is_self_contained(current), "{current} is a claim");
+            match hint(previous, current) {
+                Some(Hint::Repair(r)) => {
+                    let fixed = r.apply(current).expect("the repair splices");
+                    assert!(fixed.starts_with(question), "{current} -> {fixed} kept {question}");
+                    assert_eq!(check_step(previous, &fixed), Step::Right, "{fixed} is proved");
+                }
+                other => panic!("{current} got {other:?}, not a proved answer repair"),
+            }
+        }
+    }
+
+    #[test]
     fn discrete_claims_take_no_repair_hint() {
         assert_eq!(hint("2x+6=14", "C(5,2) = 12"), None);
         assert_eq!(hint("C(5,2) = 12", "C(5,2) = 10"), None);
@@ -334,6 +382,19 @@ mod tests {
         let _ = hint("2x+6=14", "2x-6=14");
         assert_eq!(before, check_step("2x+6=14", "2x-6=14"));
         assert_eq!(hint("2x+6=14", "2x-6=14"), hint("2x+6=14", "2x-6=14"));
+    }
+
+    #[test]
+    fn a_value_made_from_two_numbers_above_is_a_repair() {
+        let r = repair("2x+6=14", "2x=20");
+        assert_eq!(r.apply("2x=20").as_deref(), Some("2x=8"));
+    }
+
+    #[test]
+    fn a_unary_sign_is_dropped_rather_than_shown_as_a_plus() {
+        let wrong = "d/dx (sin(x)) = -cos(x)";
+        let r = repair("d/dx (sin(x)) = cos(x)", wrong);
+        assert_eq!(r.apply(wrong).as_deref(), Some("d/dx (sin(x)) = cos(x)"));
     }
 
     #[test]

@@ -1218,7 +1218,7 @@ fn main() {
             });
             a.tap(Hit::Settings(Topic::Ai));
             a.frame(0.5);
-            a.scroll(0.0, -1610.0);
+            a.scroll(600.0, 375.0, 0.0, -1610.0);
         }),
         ("wrong-explain", 2.0, |a| {
             wrong_line(a);

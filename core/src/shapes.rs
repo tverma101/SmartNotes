@@ -126,7 +126,8 @@ pub fn tidy(points: &[Point]) -> Option<Vec<Point>> {
 
 /// What's left of a stroke after rubbing a spot out. None if it was missed.
 pub fn rub(points: &[Point], x: f32, y: f32, reach: f32) -> Option<Vec<Vec<Point>>> {
-    let mut fine: Vec<Point> = vec![points[0]];
+    // A damaged note can hold a stroke with no points.
+    let mut fine: Vec<Point> = vec![*points.first()?];
     for s in points.windows(2) {
         let n = ((s[0].x - s[1].x).hypot(s[0].y - s[1].y) / 3.0).ceil().max(1.0) as usize;
         for k in 1..=n {

@@ -1385,7 +1385,8 @@ impl App {
                             Nib::Marker => mix(*color, paper, if dark(paper) { 0.6 } else { 0.0 }),
                             _ => seen(*color, paper),
                         };
-                        let mut last = pt(points[0].x, points[0].y);
+                        let Some(first) = points.first() else { continue };
+                        let mut last = pt(first.x, first.y);
                         for (j, p) in points.iter().enumerate() {
                             let q = pt(p.x, p.y);
                             if j + 1 == points.len() || (q[0] - last[0]).hypot(q[1] - last[1]) > 1.2 {
