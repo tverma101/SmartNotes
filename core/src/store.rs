@@ -1332,17 +1332,82 @@ mod tests {
     }
 
     #[test]
+    fn a_readable_note_beats_its_uncommitted_save() {
+        let dir = temp_folder("store-prefer-live");
+        save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        // Both open: the committed note is still the one that counts.
+        let other = Note::blank(5, "two", crate::theme::INK);
+        let bytes = postcard::to_extend(&Save(&other), vec![VERSION]).unwrap();
+        fs::write(dir.join("note-5.bin.new"), bytes).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].name, "one");
+        assert!(!dir.join("note-5.bin.new").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_half_note_with_no_other_copy_is_set_aside_not_lost() {
+        let dir = temp_folder("store-half-note");
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        let bytes = postcard::to_extend(&Save(&Note::blank(5, "one", crate::theme::INK)), vec![VERSION]).unwrap();
+        fs::write(dir.join("note-5.bin.new"), &bytes[..bytes.len() / 2]).unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert!(notes.is_empty());
+        assert!(dir.join("note-5.unreadable").exists(), "the bytes are kept for a person");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_that_cannot_be_removed_keeps_the_note() {
+        let dir = temp_folder("store-stuck-new");
+        let n = Note::blank(5, "one", crate::theme::INK);
+        save_note(&dir, &n).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        // A directory in the .new's place cannot be unlinked as a file.
+        fs::create_dir(dir.join("note-5.bin.new")).unwrap();
+        assert!(!remove(&dir, &n, &[]), "the delete is refused");
+        assert!(dir.join("note-5.bin").exists(), "the note stays");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discarding_a_picture_takes_its_uncommitted_save() {
+        let dir = temp_folder("store-discard");
+        let pending = dir.join("asset-7.png.new");
+        fs::write(asset(&dir, 7), b"png").unwrap();
+        fs::write(&pending, b"png").unwrap();
+        discard_picture(&dir, 7);
+        assert!(!asset(&dir, 7).exists());
+        assert!(!pending.exists(), "no leftover to be promoted next start");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_shelf_drops_its_uncommitted_save() {
+        let dir = temp_folder("store-shelf-live");
+        save_shelf(&dir, &Shelf::default()).unwrap();
+        fs::write(dir.join(format!("{SHELF}.new")), b"not json").unwrap();
+        let (loaded, complete) = read_shelf(&dir);
+        assert!(complete);
+        assert!(loaded.is_some(), "the committed shelf is the one that counts");
+        assert!(!dir.join(format!("{SHELF}.new")).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_corrupt_shelf_is_recovered_from_its_uncommitted_save() {
         let dir = temp_folder("store-shelf-new");
         let shelf = Shelf { sort: Sort::Name, ..Shelf::default() };
         save_shelf(&dir, &shelf).unwrap();
         let good = fs::read(dir.join(SHELF)).unwrap();
-        fs::write(fresh(&dir.join(SHELF)), &good).unwrap();
+        fs::write(dir.join(format!("{SHELF}.new")), &good).unwrap();
         fs::write(dir.join(SHELF), b"not json").unwrap();
         let (loaded, complete) = read_shelf(&dir);
         assert!(complete);
         assert_eq!(loaded.map(|s| s.sort), Some(Sort::Name), "the uncommitted shelf is the one that opens");
-        assert!(!fresh(&dir.join(SHELF)).exists(), "it was promoted, not left behind");
+        assert!(!dir.join(format!("{SHELF}.new")).exists(), "it was promoted, not left behind");
         fs::remove_dir_all(dir).unwrap();
     }
 
