@@ -333,6 +333,37 @@ mod tests {
         assert_eq!(steps_left(&["x = 2 or x = 3"]), None);
     }
 
+    /// A plan is exact lines, not just a count.
+    #[test]
+    fn a_calculus_plan_names_its_lines() {
+        assert_eq!(
+            calculus_plan("d/dx (sin(2x)) = cos(2x)*2"),
+            Some(vec!["d/dx (sin(2x)) = 2cos(2x)".to_string()])
+        );
+        assert_eq!(
+            calculus_plan("int (x) dx = x^2/2"),
+            Some(vec!["int (x) dx = x^2/2 + C".to_string()])
+        );
+    }
+
+    /// The reader writes no spaces, and a broken right side is no claim.
+    #[test]
+    fn reader_spelling_and_malformed_sides_are_handled() {
+        assert_eq!(steps_left(&["d/dx(sin(2x))=cos(2x)*2"]), Some(1));
+        assert_eq!(steps_left(&["d/dx(sin(2x))=2cos(2x)"]), None);
+        assert_eq!(steps_left(&["d/dx (sin(2x)) = 2cos(2x"]), None, "not a claim");
+    }
+
+    /// A written constant, positive or negative, is already an answer, and
+    /// the student's own family letter is kept.
+    #[test]
+    fn a_written_constant_is_already_an_answer() {
+        assert_eq!(steps_left(&["int x dx = x^2/2 + 5"]), None);
+        assert_eq!(steps_left(&["int x dx = x^2/2 - 5"]), None);
+        assert_eq!(steps_left(&["int x dx = x^2/2 + c"]), None);
+        assert_eq!(steps_left(&["int x dx = x^2/2 + C"]), None);
+    }
+
     /// A calculus line plans the equal rewrites the checker still proves.
     #[test]
     fn a_calculus_line_plans_its_simplification() {

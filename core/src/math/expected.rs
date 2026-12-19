@@ -74,14 +74,20 @@ fn candidates(left: &str, right: &str, complete_family: bool) -> Option<Vec<Stri
 fn constant_tail(right: &str) -> Option<String> {
     let (base, family) = super::integrals::strip_family(right);
     if family {
-        return Some("C".to_string());
+        // Keep the student's own letter for the family (`C` or `c`).
+        return Some(match right.trim_end().chars().last() {
+            Some(c @ ('C' | 'c')) => c.to_string(),
+            _ => "C".to_string(),
+        });
     }
-    let Expr::Add(a, b) = parse(base.trim()).ok()? else {
-        return None;
+    let (head, tail) = match parse(base.trim()).ok()? {
+        Expr::Add(a, b) => (*a, *b),
+        Expr::Sub(a, b) => (*a, Expr::Neg(b)),
+        _ => return None,
     };
-    let tail = match (a.names_x(), b.names_x()) {
-        (true, false) => *b,
-        (false, true) => *a,
+    let tail = match (head.names_x(), tail.names_x()) {
+        (true, false) => tail,
+        (false, true) => head,
         _ => return None,
     };
     Some(print(&simplify(tail), true))
