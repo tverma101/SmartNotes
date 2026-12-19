@@ -5869,6 +5869,9 @@ impl App {
                     format!("Not the same solutions: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
+                // A claim is judged on its own, so the checker's exact answer
+                // can be written back even when no single-edit repair exists.
+                let corrected = current_text.and_then(|c| self.correction(c, counterexample));
                 let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
@@ -5877,13 +5880,52 @@ impl App {
                         (format!("{base} {message}"), answer)
                     }
                     Some(crate::hint::Hint::Generic) => (format!("{base} Check this step."), None),
-                    None => (base, None),
+                    None => (base, corrected),
                 }
             }
             LineState::Carried { root, counterexample } => {
                 (format!("Follows the error on step {}: {}.", root + 1, witness(counterexample)), None)
             }
         }
+    }
+
+    /// The corrected line the checker's own evidence names, when it names
+    /// one and the corrected claim is itself proved. The left side stays
+    /// exactly as written, and a correction that opens with `+` loses it.
+    fn correction(&self, current: &str, c: &Counterexample) -> Option<String> {
+        let number = |v: crate::math::Rational| {
+            if v.denom() == 1 {
+                v.numer().to_string()
+            } else {
+                format!("{}/{}", v.numer(), v.denom())
+            }
+        };
+        // Only evidence that names the whole written side can correct it. A
+        // value at one point (`at x = 0, the derivative is 2`) says nothing
+        // about the rest of the side, so it is never written as an answer.
+        let whole_derivative = |evidence: &DerivativeEvidence| match evidence {
+            DerivativeEvidence::Symbolic { expected, .. } => Some(expected.clone()),
+            _ => None,
+        };
+        let expected = if let Some(evidence) = c.derivative_evidence() {
+            whole_derivative(&evidence)?
+        } else {
+            match c.integral_evidence()? {
+                crate::math::IntegralEvidence::Antiderivative(evidence) => whole_derivative(evidence)?,
+                // A definite integral or an area is one whole value.
+                crate::math::IntegralEvidence::Value { actual, .. }
+                | crate::math::IntegralEvidence::Area { actual, .. } => number(*actual),
+                crate::math::IntegralEvidence::MethodSymbolic { expected, .. } => expected.clone(),
+                _ => return None,
+            }
+        };
+        // The evidence is written for people: `·` is a display product the
+        // parser does not read, so it goes back to the input spelling.
+        let expected = expected.replace(['·', '⋅'], "*");
+        let at = current.rfind('=')? + 1;
+        let fixed = format!("{} {}", current[..at].trim_end(), expected.trim_start_matches('+'));
+        // Show it only if the checker proves the corrected claim itself.
+        matches!(crate::math::check_step(&fixed, &fixed), crate::math::Step::Right).then_some(fixed)
     }
 
     /// Closes a typed hint once its line is fixed, gone, or no longer proven wrong.
@@ -7222,6 +7264,31 @@ mod tests {
         assert_eq!(app.notes[i].rev(), rev, "a note change is not an ink edit");
         assert!(std::sync::Arc::ptr_eq(&warm, &app.notes[i].rows(0)), "the grouped rows stay warm");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A wrong derivative or antiderivative shows the checker's own
+    /// correction, leaving the left side as written.
+    #[test]
+    fn a_wrong_claim_shows_its_proved_correction() {
+        let app = App::new(1200.0, 750.0, 2.0);
+        let wrong = |text: &str| match crate::math::check_step(text, text) {
+            crate::math::Step::Wrong { counterexample } => LineState::Wrong { counterexample },
+            _ => panic!("{text} is proved wrong"),
+        };
+        for (line, fixed) in [
+            ("d/dx (2^x) = 2^x", "d/dx (2^x) = 2^x*ln(2)"),
+            ("int_0^1 x^2 dx = 1/2", "int_0^1 x^2 dx = 1/3"),
+        ] {
+            let (_, answer) = app.state_message(&wrong(line), None, Some(line));
+            assert_eq!(answer.as_deref(), Some(fixed), "{line}");
+            assert!(!answer.unwrap().contains("= +"), "no correction starts with a leading plus");
+        }
+        // Only a point value is known: `at x = 0 the derivative is 2` says
+        // nothing about the rest of the side, so nothing is written back.
+        for line in ["d/dx (e^(2x)) = e^(2x)", "d/dx (sin(2x)) = cos(2x)"] {
+            let (_, answer) = app.state_message(&wrong(line), None, Some(line));
+            assert_eq!(answer, None, "{line}");
+        }
     }
 
     #[test]
