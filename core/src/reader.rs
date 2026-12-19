@@ -319,13 +319,16 @@ pub struct Cache {
 
 /// A full proof-cache key: the reader and format that produced the texts,
 /// the checker version, the exact transcript texts themselves, the raw
-/// alternative transcripts aligned with them, and each line's declared
-/// minimum token probability (as bits, `None` apart). The alternatives
+/// alternative transcripts aligned with them, each line's declared
+/// minimum token probability (as bits, `None` apart), and the grouped
+/// line count the states are made for. The alternatives
 /// are part of the proof because a verdict depends on whether they
 /// agree, and the probabilities are part of it because a red verdict
 /// depends on whether every supporting read clears [`RED_MIN_PROB`], so the same
 /// main texts with different alternatives or strengths are different
-/// proofs. A hit compares every text, so a hash collision can never
+/// proofs. The count is part of it because a read that stops short pads
+/// the states to it: the same texts under another count are another
+/// proof. A hit compares every text, so a hash collision can never
 /// serve one line's proof for another. Entries already separate
 /// questions, so the question id needs no place in the key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -337,6 +340,10 @@ struct ProofKey {
     texts: Vec<String>,
     alternatives: Vec<Vec<String>>,
     min_probs: Vec<Option<u64>>,
+    /// The grouped line count the states were made for: a proof of the
+    /// wrong length would be served and then refused, leaving the
+    /// question unmarked.
+    count: usize,
 }
 
 struct Entry {
@@ -480,7 +487,7 @@ impl Cache {
                 }
                 _ => raw_alternatives.clone(),
             };
-            let key = proof_key(version, format, &full_texts, &full_raw, &full_probs);
+            let key = proof_key(version, format, &full_texts, &full_raw, &full_probs, count);
             let states = if let Some(states) = entry.proofs.get(&key) {
                 states.clone()
             } else {
@@ -637,18 +644,31 @@ fn states_for_texts(
     }
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
     let mut greyed = vec![false; texts.len()];
+    // A hostile read can offer thousands of alternatives per line, and every
+    // pair is a full checker derivation. This bounds the work: a normal read
+    // spends a handful, and a very messy one greys rather than stalls. Once
+    // it is spent every line is grey, because an unchecked alternative could
+    // change any verdict.
+    const VARIANT_CHECKS: usize = 8192;
+    let mut left = VARIANT_CHECKS;
+    let mut exhausted = false;
     let mut at = 0usize;
-    while at < texts.len() && !greyed.iter().all(|g| *g) {
+    'singles: while at < texts.len() && !greyed.iter().all(|g| *g) {
         for alt in alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]) {
             if greyed.iter().all(|g| *g) {
                 break;
             }
+            if left == 0 {
+                exhausted = true;
+                break 'singles;
+            }
+            left -= 1;
             check_variant(texts, &[(at, alt.as_deref().unwrap_or(""))], &main, &mut states, &mut greyed, cache);
         }
         at += 1;
     }
     let mut at = 0usize;
-    while at + 1 < texts.len() && !greyed.iter().all(|g| *g) {
+    'pairs: while at + 1 < texts.len() && !greyed.iter().all(|g| *g) && !exhausted {
         let here = alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]);
         let next = alternatives.get(at + 1).map(Vec::as_slice).unwrap_or(&[]);
         for first in here {
@@ -659,6 +679,11 @@ fn states_for_texts(
                 if greyed.iter().all(|g| *g) {
                     break;
                 }
+                if left == 0 {
+                    exhausted = true;
+                    break 'pairs;
+                }
+                left -= 1;
                 let changes = [
                     (at, first.as_deref().unwrap_or("")),
                     (at + 1, second.as_deref().unwrap_or("")),
@@ -667,6 +692,9 @@ fn states_for_texts(
             }
         }
         at += 1;
+    }
+    if exhausted {
+        greyed.iter_mut().for_each(|g| *g = true);
     }
     for (line, state) in states[..texts.len()].iter_mut().enumerate() {
         if greyed[line] && verdict_of(state) != Verdict::Grey {
@@ -1011,15 +1039,17 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
     // so any cell whose alternatives move any verdict stays grey.
     let mut ambiguous = vec![false; reads.len()];
     for (i, read) in reads.iter().enumerate() {
-        if read.alternatives.is_empty() {
-            continue;
-        }
         for alt in &read.alternatives {
             let mut variant = parsed.clone();
             variant[i] = canonical(format, alt).and_then(|t| parse_cell(&t));
-            if judge(&variant, batch.kind) != verdicts {
-                ambiguous[i] = true;
-                break;
+            let moved = judge(&variant, batch.kind);
+            // One cell read another way can move other cells' verdicts
+            // (a divisor of 7 read as 1 changes every expectation), so
+            // every cell it moves stays grey, not just this one.
+            for (j, (a, b)) in moved.iter().zip(&verdicts).enumerate() {
+                if a != b {
+                    ambiguous[j] = true;
+                }
             }
         }
     }
@@ -1111,6 +1141,7 @@ fn proof_key(
     texts: &[String],
     alternatives: &[Vec<String>],
     min_probs: &[Option<f64>],
+    count: usize,
 ) -> ProofKey {
     ProofKey {
         reader,
@@ -1123,6 +1154,7 @@ fn proof_key(
         texts: texts.to_vec(),
         alternatives: alternatives.to_vec(),
         min_probs: min_probs.iter().map(|p| p.map(f64::to_bits)).collect(),
+        count,
     }
 }
 
@@ -1579,22 +1611,90 @@ mod tests {
         let texts = vec!["2x+6=14".to_string(), "2x=8".to_string()];
         let none: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
         let probs: Vec<Option<f64>> = vec![None, None];
-        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs);
-        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs));
+        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2);
+        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2));
         // Any change to the texts, the alternatives, the reader, the
-        // format or a declared strength is another key, compared in full
-        // rather than by a bare hash.
+        // format, a declared strength or the line count is another key,
+        // compared in full rather than by a bare hash.
         assert_ne!(
             key,
-            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs)
+            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs, 2)
         );
         let with_alt = vec![Vec::new(), vec!["x=4".to_string()]];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs));
-        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs));
-        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs, 2));
+        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs, 2));
+        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs, 2));
         let strong: Vec<Option<f64>> = vec![Some(0.99), Some(0.99)];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong, 2));
+        // A proof of the wrong length would be served and then refused.
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 3));
         assert_eq!(key.checker, CHECKER_VERSION);
+    }
+
+    fn partial_batch() -> ScaffoldBatch {
+        // 7 ÷ 3 = 2 remainder 1, written as one chunk row: divisor, dividend,
+        // quotient, remainder, then (chunk, running remainder).
+        ScaffoldBatch {
+            kind: DivKind::Partial,
+            lines: 2,
+            cell_lines: vec![vec![0], vec![0], vec![1], vec![1], vec![1], vec![1]],
+            cell_ink: vec![true; 6],
+        }
+    }
+
+    #[test]
+    fn an_alternative_that_moves_another_cell_greys_that_cell() {
+        let reads = vec![
+            Read::sure("3"),
+            Read::sure("7"),
+            Read::sure("2"),
+            Read::sure("1"),
+            Read::sure("6"),
+            Read::sure("1"),
+        ];
+        let plain = scaffold_outcome(&reads, TextFormat::Exact, &partial_batch());
+        assert_eq!(plain.states, [LineState::LongDivision, LineState::LongDivision], "{plain:?}");
+        // The divisor read as 2 makes the claimed quotient 2 wrong (6 ÷ 2 is
+        // 3). The divisor cell's own verdict does not change, so greying only
+        // the cell that carries the alternative would leave the quotient
+        // line green: every cell the alternative moves must grey.
+        let mut reads = reads;
+        reads[0].alternatives.push("2".into());
+        let moved = scaffold_outcome(&reads, TextFormat::Exact, &partial_batch());
+        assert_eq!(moved.states[0], LineState::LongDivision, "the divisor's own line did not move");
+        assert_eq!(moved.states[1], LineState::Unsupported(StepError::AmbiguousReading), "{moved:?}");
+    }
+
+    #[test]
+    fn a_regroup_does_not_reuse_a_proof_of_the_old_length() {
+        let mut n = note();
+        let mut reader = fixture(&n, &[Read::sure("x=1"), Read::sure("x=2"), Read::unsure()]);
+        let mut cache = Cache::new();
+        let first = cache.read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(first.states.len(), 3, "three grouped lines, the third unreadable");
+        // Erasing the unreadable line leaves two grouped lines, but the
+        // reads of the first two are cached: only the line count differs.
+        n.items_mut()[2].alive = false;
+        let second = cache.read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(second.states.len(), 2, "the proof is rebuilt for the new line count");
+    }
+
+
+    #[test]
+    fn a_flood_of_alternatives_is_bounded_and_greying() {
+        // Two adjacent lines with far more alternatives than the budget can
+        // check. Every alternative reads the same way as the main line, so
+        // nothing would grey if all of them were checked: the budget itself
+        // must stop the work and grey what it did not check.
+        let alts: Vec<Option<String>> = (0..200).map(|_| Some("x=4".to_string())).collect();
+        let texts = vec!["x=4".to_string(), "x=4".to_string()];
+        let alternatives = vec![alts.clone(), alts];
+        let mut cache = CheckCache::new();
+        let states = states_for_texts(&texts, &alternatives, &[None, None], 2, &mut cache);
+        assert!(
+            states.iter().all(|s| matches!(s, LineState::Unsupported(StepError::AmbiguousReading))),
+            "{states:?}"
+        );
     }
 
     #[test]
@@ -1619,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn many_true_alternatives_are_checked_without_a_fixed_count() {
+    fn thousands_of_true_alternatives_are_still_checked() {
         let main = "(1+i)+(1-i)=2+0i";
         let alternatives = (0..4101)
             .map(|n| format!("({n}+i)+(0-i)={n}+0i"))
