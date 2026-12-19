@@ -159,6 +159,12 @@ fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
             let kind = if "+-−–".contains(*c) { Kind::Sign } else { Kind::Operator };
             out.push(Edit::new(i, i + 1, r, kind, if kind == Kind::Sign { 0 } else { 1 }));
         }
+        // A unary sign may just be in the way: prefer `cos(x)` over `+cos(x)`
+        // when dropping it is proved. A binary sign keeps its replacement,
+        // because the line without it is not a relation.
+        if "+-−–".contains(*c) {
+            out.push(Edit::new(i, i + 1, "", Kind::Sign, 0));
+        }
     }
     for (start, end) in numbers_in(chars) {
         let text: String = chars[start..end].iter().collect();
@@ -363,6 +369,13 @@ mod tests {
         let _ = hint("2x+6=14", "2x-6=14");
         assert_eq!(before, check_step("2x+6=14", "2x-6=14"));
         assert_eq!(hint("2x+6=14", "2x-6=14"), hint("2x+6=14", "2x-6=14"));
+    }
+
+    #[test]
+    fn a_unary_sign_is_dropped_rather_than_shown_as_a_plus() {
+        let wrong = "d/dx (sin(x)) = -cos(x)";
+        let r = repair("d/dx (sin(x)) = cos(x)", wrong);
+        assert_eq!(r.apply(wrong).as_deref(), Some("d/dx (sin(x)) = cos(x)"));
     }
 
     #[test]
