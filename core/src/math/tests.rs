@@ -1223,6 +1223,7 @@ fn integration_method_steps_are_proven_exactly() {
         "partial fractions x/(x^2-1) = 1/(2x-2) + 1/(2x+2)",
         "substitution u = 2x+1 in int 2*(2x+1)^3 dx = int u^3 du",
         "substitution u = 2x+1 in int_0^1 2*(2x+1)^3 dx = int_1^3 u^3 du",
+        "substitution u = 2x in int 2x dx = int u/2 du",
         "substitution u = 1-x in int_0^1 -1 dx = int_1^0 1 du",
         "substitution u = -2x+1 in int_1^-1 -2 dx = int_-1^3 1 du",
         "partial fractions 2/(x^2-2x+1) = 2/(x-1)^2",
@@ -1266,6 +1267,16 @@ fn a_wrong_method_step_is_red_with_exact_evidence() {
     assert_eq!(
         wrong("partial fractions (x+1)/(x^2-1) = 1/(x-1)"),
         Some(IntegralEvidence::MethodDomain(Rational::from_int(-1)))
+    );
+    // A constant denominator on each integrand is part of the claim: the
+    // scaled substitution must account for it, not just the numerators.
+    assert_eq!(
+        wrong("substitution u = x in int x/2 dx = int u du"),
+        Some(IntegralEvidence::Method {
+            at: Rational::from_int(1),
+            actual: Rational::from_int(1),
+            claimed: Rational::new(1, 2).unwrap()
+        })
     );
     // A missing differential factor, and a wrong transformed bound.
     assert_eq!(

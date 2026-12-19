@@ -366,6 +366,30 @@ fn area_eraser_cuts_a_stroke_in_two() {
     assert_eq!(d.ink(), 2);
 }
 
+/// A damaged note can hold an ink item with no points; its library
+/// thumbnail and the area eraser must both leave it alone, not panic.
+#[test]
+fn an_empty_ink_item_is_harmless_to_draw_and_erase() {
+    let mut d = Desk::new();
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a note is open"),
+    };
+    let mut empty = smartnotes::model::Item::ink(Vec::new(), Nib::Ball, smartnotes::theme::INK);
+    empty.bounds = smartnotes::draw::rect(100.0, 100.0, 60.0, 20.0);
+    d.app.notes[i].items_mut().push(empty);
+    let id = d.app.notes[i].id;
+    d.app.go_home();
+    d.wait(1.0);
+    let at = d.app.notes.iter().position(|n| n.id == id).unwrap();
+    d.app.open(at);
+    d.app.tap(Hit::Rub(true));
+    let c = d.app.scene.camera;
+    let on = |x: f32, y: f32| [c.x + c.zoom * x, c.y + c.zoom * y];
+    d.drag(Kind::Eraser, on(110.0, 110.0), on(150.0, 110.0));
+    d.wait(0.5);
+}
+
 #[test]
 fn holding_the_pen_still_straightens_the_line() {
     let mut d = Desk::new();
@@ -2512,6 +2536,47 @@ fn the_wheel_scrolls_the_pages_panel_under_the_pointer() {
     assert!(moved[1] < page[1], "the panel scrolled up: {page:?} -> {moved:?}");
 }
 
+/// Pages can go while the panel is scrolled to the bottom; what is left
+/// must still be reachable, including the first page and Add page.
+#[test]
+fn the_pages_panel_keeps_its_foot_in_view_after_pages_go() {
+    use smartnotes::model::{Note, Page};
+    let mut n = Note::blank(986, "many pages", smartnotes::theme::INK);
+    for _ in 0..12 {
+        n.pages.push(Page::default());
+    }
+    let mut d = desk_with_note(n);
+    d.app.tap(Hit::Panel);
+    d.wait(1.0);
+    d.app.scroll(d.app.w - 40.0, 300.0, 0.0, -100000.0);
+    d.wait(0.5);
+    let count = d.app.note().unwrap().pages.len();
+    for p in (0..count).rev() {
+        d.app.tap(Hit::PageGone(p));
+    }
+    d.wait(0.5);
+    assert!(d.app.place(Hit::GoPage(0)).is_some(), "the first page row is reachable again");
+    assert!(d.app.place(Hit::AddPage).is_some(), "and so is Add page");
+}
+
+/// Deleting the last page pulls the view back inside the note at once.
+#[test]
+fn deleting_a_page_pulls_the_view_back_to_the_note() {
+    let mut d = Desk::new();
+    for _ in 0..6 {
+        d.app.tap(Hit::AddPage);
+    }
+    d.wait(2.0);
+    d.app.scroll(600.0, 375.0, 0.0, -100000.0);
+    d.wait(0.5);
+    let last = d.app.note().unwrap().pages.len() - 1;
+    d.app.tap(Hit::PageGone(last));
+    d.wait(0.3);
+    let after = d.app.scene.camera.y;
+    d.app.scroll(600.0, 375.0, 0.0, 0.0);
+    assert_eq!(d.app.scene.camera.y, after, "the view is already inside the note's new end");
+}
+
 #[test]
 fn the_wheel_over_the_page_still_moves_it() {
     let mut d = Desk::new();
@@ -2519,6 +2584,31 @@ fn the_wheel_over_the_page_still_moves_it() {
     d.app.scroll(600.0, 375.0, 0.0, -120.0);
     d.wait(0.5);
     assert!(d.app.scene.camera.y < before.y, "the page moved up");
+}
+
+/// A hit belongs to one frame's layout: once a tap has used it, another
+/// queued touch must not find it until the app has laid out again.
+#[test]
+fn a_tap_consumes_the_frame_its_hit_came_from() {
+    let mut d = Desk::new();
+    d.wait(1.0);
+    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_some(), "the pen button is on screen");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_none(), "the layout is spent");
+    d.wait(0.05);
+    assert!(d.app.place(Hit::Tool(Tool::Pen)).is_some(), "and comes back with the next frame");
+}
+
+/// A hit whose target has gone is ignored, not an index panic.
+#[test]
+fn a_hit_whose_target_is_gone_is_ignored() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::DropFolder(99));
+    d.app.tap(Hit::StarPage(999));
+    d.app.tap(Hit::Clip(999));
+    d.app.tap(Hit::Word(999, 0));
+    d.app.tap(Hit::Destroy(9999));
+    assert!(!d.app.notes.is_empty(), "no note was destroyed by a hit past the end");
 }
 
 #[test]
@@ -2762,6 +2852,23 @@ fn a_shared_pdf_does_not_land_in_the_note_open_when_it_finishes() {
     assert!(imported.pages.iter().all(|p| p.back.is_some() && p.back != Some(id)), "the shared sheet landed in its own note");
     assert_eq!(imported.alive().count(), 2, "the shared questions are boxed");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_scan_tap_asks_for_one_photo_and_makes_at_most_one_note() {
+    let cameras = |d: &Desk| d.app.asks.iter().filter(|a| matches!(a, Ask::Camera(_))).count();
+    let mut d = Desk::new();
+    let notes = d.app.notes.len();
+    let before = cameras(&d);
+    d.app.tap(Hit::Scan);
+    assert_eq!(cameras(&d) - before, 1, "one tap, one camera request");
+    assert_eq!(d.app.notes.len(), notes, "scanning inside a note keeps it");
+    d.app.go_home();
+    let notes = d.app.notes.len();
+    let before = cameras(&d);
+    d.app.tap(Hit::Scan);
+    assert_eq!(cameras(&d) - before, 1, "one tap, one camera request from the library");
+    assert_eq!(d.app.notes.len(), notes + 1, "a library scan starts one note");
 }
 
 #[test]
@@ -4273,9 +4380,21 @@ fn a_backup_brings_back_only_what_is_missing() {
         // The sample notes are already here, so only the new one comes back, once.
         assert_eq!(app.notes.len(), had + 1, "restored again: {again}");
     }
+    // A backup note whose question box moved is not the note already here.
+    let mut notes = smartnotes::store::load(&from).unwrap().unwrap().1;
+    let moved = notes.iter_mut().find(|n| !n.questions.is_empty()).expect("a backup note with a question");
+    moved.questions[0].frame.y += 100.0;
+    smartnotes::store::save_note(&from, moved).unwrap();
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    for e in std::fs::read_dir(&from).unwrap().flatten() {
+        std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+    }
+    let before = app.notes.len();
+    app.restored();
+    assert_eq!(app.notes.len(), before + 1, "a note whose boxes differ comes back too");
     assert!(!to.join("restore").exists());
     drop(app);
-    assert_eq!(App::load(1200.0, 750.0, 2.0, &to).notes.len(), had + 1);
+    assert_eq!(App::load(1200.0, 750.0, 2.0, &to).notes.len(), had + 2);
     std::fs::remove_dir_all(from).unwrap();
     std::fs::remove_dir_all(to).unwrap();
 }
@@ -4847,6 +4966,39 @@ fn room_defaults_on_for_a_shelf_saved_before_it() {
     std::fs::write(&shelf, text).unwrap();
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     assert!(app.shelf.prefs.room, "a shelf from before the setting defaults to room on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A shelf file can hold pen sizes that are not in the trays; loading keeps
+/// them in range instead of panicking on the first stroke with each tool.
+#[test]
+fn saved_pen_sizes_outside_the_trays_are_tidied_at_load() {
+    let dir = folder("bad-kit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shelf = smartnotes::store::Shelf::default();
+    shelf.kit.sizes = [9, 1, 2, 2];
+    shelf.kit.marker_size = 9;
+    shelf.kit.rub_size = 9;
+    shelf.kit.words = 9;
+    smartnotes::store::save_shelf(&dir, &shelf).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let kit = d.app.shelf.kit;
+    assert!(kit.sizes.iter().all(|&s| (s as usize) < smartnotes::app::SIZES.len()), "{:?}", kit.sizes);
+    assert!((kit.marker_size as usize) < smartnotes::app::MARKER_SIZES.len());
+    assert!((kit.rub_size as usize) < smartnotes::app::RUB_SIZES.len());
+    assert!((kit.words as usize) < smartnotes::app::WORD_SIZES.len());
+    // Every tool that reads a saved size can draw.
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.app.tap(Hit::Tool(Tool::Marker));
+    d.drag(Kind::Pen, [400.0, 350.0], [500.0, 350.0]);
+    d.app.tap(Hit::Tool(Tool::Eraser));
+    d.drag(Kind::Pen, [400.0, 320.0], [500.0, 320.0]);
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 300.0);
+    d.write("ok");
+    d.app.key('\u{1b}');
+    d.wait(0.5);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -9529,6 +9681,21 @@ fn undo_of_a_missing_question_is_a_noop() {
     assert!(n.redo());
 }
 
+/// Undo can take the item a text box is editing away; the box must not keep
+/// a dangling index and panic on the next key or when it closes.
+#[test]
+fn undo_while_typing_leaves_no_dangling_text_box() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::AddPage);
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 300.0);
+    assert!(d.app.is_typing(), "the tap opened a text box");
+    d.app.undo();
+    d.write("x");
+    d.app.key('\u{1b}');
+    d.wait(1.0);
+}
+
 // ---- online explanations of a proven-wrong step ----
 
 use smartnotes::explainer::{
@@ -11139,6 +11306,9 @@ fn a_late_reply_does_not_wipe_a_newer_consent_card() {
     // Re-saving the same destination bumps the generation without
     // revoking anything, so the flight survives. The user closes the
     // tip, reopens it and asks again: a fresh consent card is up.
+    // A tap spends the layout it came from, so the line is tapped again
+    // only after a frame has laid it out.
+    d.wait(0.05);
     tap_live_line(&mut d, 0, 2);
     tap_live_line(&mut d, 0, 2);
     d.app.tap(Hit::ExplainOnline);
@@ -11428,7 +11598,7 @@ fn bracket_cells() -> Vec<(smartnotes::scaffold::DivCell, &'static str)> {
 #[test]
 fn a_bracket_scaffold_proves_correct_long_division() {
     use smartnotes::math::DivKind;
-    let d = division_desk(DivKind::Bracket, &bracket_cells());
+    let mut d = division_desk(DivKind::Bracket, &bracket_cells());
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 9, "header, quotient and three work steps: {:?}", n.lines(0));
     assert!(
@@ -11437,6 +11607,8 @@ fn a_bracket_scaffold_proves_correct_long_division() {
         n.line_states()[&0]
     );
     assert!(n.lines(0).iter().all(|l| l.state == State::Right));
+    // The solved box closes with an animation; idle comes after it.
+    d.wait(1.5);
     assert_eq!(d.app.wake(), None, "settled idle");
 }
 

@@ -587,6 +587,10 @@ pub fn page_at(y: f32) -> usize {
     ((y + PAGE_GAP / 2.0) / STRIDE).max(0.0) as usize
 }
 
+/// The most pages a note grows to on its own. A damaged or hand-made
+/// coordinate must not make opening it run forever.
+const MAX_PAGES: usize = 1000;
+
 pub fn page_rect(i: usize) -> Rect {
     rect(0.0, i as f32 * STRIDE, PAGE_W, PAGE_H)
 }
@@ -1159,7 +1163,7 @@ impl Note {
     fn cover(&mut self) {
         let items = self.live_items().map(|i| i.middle()[1]);
         let low = self.alive().map(|q| self.questions[q].frame.bottom() - PAGE_GAP).chain(items).fold(0.0, f32::max);
-        while self.pages.len() <= page_at(low) {
+        while self.pages.len() <= page_at(low).min(MAX_PAGES) {
             self.pages.push(Page::default());
         }
     }
@@ -1721,6 +1725,24 @@ fn contains(s: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_coordinate_does_not_grow_a_note_forever() {
+        let mut n = Note::blank(9, "damaged", crate::theme::INK);
+        n.place(Item::ink(
+            vec![Point { x: 20.0, y: 1e30, r: 1.0 }, Point { x: 120.0, y: 1e30, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.pages.len() <= MAX_PAGES + 1, "{} pages", n.pages.len());
+        let pages = n.pages.len();
+        n.place(Item::ink(
+            vec![Point { x: 30.0, y: f32::INFINITY, r: 1.0 }, Point { x: 130.0, y: f32::INFINITY, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert_eq!(n.pages.len(), pages, "asking again adds nothing more");
+    }
 
     #[test]
     fn changing_verdicts_bumps_the_page_copy_generation() {

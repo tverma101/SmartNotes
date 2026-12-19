@@ -367,17 +367,19 @@ fn picture_order(n: &Note) -> Vec<Id> {
     out
 }
 
-/// What makes two notes the same note: its name, its pages, its live items
-/// and its recordings, with every picture and recording number replaced by
-/// its place in the note's own lists. Two copies of one note compare equal
-/// however their files were numbered, so a backup restored twice is seen as
-/// the same note the second time.
+/// What makes two notes the same note: its name, its pages, its live items,
+/// its question boxes and its recordings, with every picture and recording
+/// number replaced by its place in the note's own lists. Two copies of one
+/// note compare equal however their files were numbered, so a backup
+/// restored twice is seen as the same note the second time.
 #[derive(Serialize)]
 struct Content<'a> {
     name: &'a str,
     pages: Vec<crate::model::Page>,
     items: Vec<crate::model::Item>,
-    clips: Vec<u32>,
+    questions: Vec<crate::model::Question>,
+    /// A hash of each recording's bytes, in the note's own clip order.
+    clips: Vec<u64>,
     /// The bytes of each picture, in `picture_order`, so two notes that
     /// differ only in which picture they show are not called the same note.
     pictures: Vec<u64>,
@@ -398,7 +400,7 @@ fn hash_file(path: &Path) -> u64 {
 fn content_key(n: &Note) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (n.name.len(), n.pages.len(), n.items().len(), n.clips.len()).hash(&mut h);
+    (n.name.len(), n.pages.len(), n.items().len(), n.questions.len(), n.clips.len()).hash(&mut h);
     n.name.hash(&mut h);
     h.finish()
 }
@@ -408,6 +410,7 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
     let mut c = n.tidy();
     let pics = picture_order(&c);
     let clips: Vec<Id> = c.clips.iter().map(|k| k.id).collect();
+    let clip_hashes: Vec<u64> = c.clips.iter().map(|k| hash_file(&clip(dir, k.id))).collect();
     // Built-in pages have no file and keep their number, so two notes that
     // show different built-in sheets stay different notes.
     let pic = |id: Id| {
@@ -430,10 +433,18 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
             h.0 = clip(h.0);
         }
     }
-    let clips = c.clips.iter().map(|k| k.seconds).collect();
+    // A premise binds to a picture and its fingerprint names that number,
+    // so both follow the picture's place in the note.
+    for q in &mut c.questions {
+        if let Some(p) = q.premise.as_mut() {
+            p.back = pic(p.back);
+            p.fingerprint = crate::model::premise_hash(p.page, p.back, p.layer, p.region, &p.text);
+        }
+    }
     let key = content_key(&c);
     let items = std::mem::take(c.items_mut());
-    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items, clips, pictures }).ok()?;
+    let questions = std::mem::take(&mut c.questions);
+    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items, questions, clips: clip_hashes, pictures }).ok()?;
     Some((key, bytes))
 }
 

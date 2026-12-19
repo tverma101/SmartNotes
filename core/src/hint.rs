@@ -193,6 +193,19 @@ fn edits(chars: &[char], previous_numbers: &[i128]) -> Vec<Edit> {
         for v in previous_numbers.iter().filter(|v| **v != n).take(32) {
             out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
         }
+        // A slip often lands on a value made from two numbers above, as in
+        // `2x+6=14` to `2x=20`: 14 - 6 = 8 is the right side.
+        let mut pairs = Vec::new();
+        for (i, a) in previous_numbers.iter().enumerate() {
+            for b in previous_numbers.iter().skip(i + 1) {
+                pairs.extend([a.checked_sub(*b), a.checked_add(*b)]);
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        for v in pairs.into_iter().flatten().filter(|v| *v != n).take(32) {
+            out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
+        }
         let mut seen = std::collections::HashSet::new();
         for value in values {
             if seen.insert(value.clone()) {
@@ -369,6 +382,12 @@ mod tests {
         let _ = hint("2x+6=14", "2x-6=14");
         assert_eq!(before, check_step("2x+6=14", "2x-6=14"));
         assert_eq!(hint("2x+6=14", "2x-6=14"), hint("2x+6=14", "2x-6=14"));
+    }
+
+    #[test]
+    fn a_value_made_from_two_numbers_above_is_a_repair() {
+        let r = repair("2x+6=14", "2x=20");
+        assert_eq!(r.apply("2x=20").as_deref(), Some("2x=8"));
     }
 
     #[test]

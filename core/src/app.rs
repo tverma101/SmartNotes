@@ -104,6 +104,16 @@ pub struct Kit {
     pub finger: bool,
 }
 
+impl Kit {
+    /// Keeps values read from disk inside the trays they index.
+    fn tidy(&mut self) {
+        self.sizes.iter_mut().for_each(|s| *s = (*s).min(SIZES.len() as u8 - 1));
+        self.marker_size = self.marker_size.min(MARKER_SIZES.len() as u8 - 1);
+        self.rub_size = self.rub_size.min(RUB_SIZES.len() as u8 - 1);
+        self.words = self.words.min(WORD_SIZES.len() as u8 - 1);
+    }
+}
+
 impl Default for Kit {
     fn default() -> Self {
         Kit {
@@ -1433,6 +1443,7 @@ impl App {
                 return app;
             }
         }
+        app.shelf.kit.tidy();
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1755,6 +1766,17 @@ impl App {
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
         self.notes[i].set_line_states(job.question, states);
+        // A verdict can settle a question just as ink does, so the closing
+        // animation follows it too.
+        let settled = {
+            let n = &self.notes[i];
+            n.questions[job.question].alive && n.solved(job.question)
+        };
+        if settled {
+            self.solved.entry(job.question).or_insert(self.now);
+        } else {
+            self.solved.remove(&job.question);
+        }
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
@@ -2618,6 +2640,9 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
+        // A hit belongs to the layout it was found in. A tap can change that
+        // layout, so another queued touch must not act on the same one again.
+        self.hits.clear();
         if self.pad.is_some() {
             return self.tap_pad(h);
         }
@@ -2633,9 +2658,18 @@ impl App {
         if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_)) {
             self.stop_typing(true);
         }
-        self.tap_library(h);
-        self.tap_settings(h);
-        self.tap_note(h, menu);
+        if h == Hit::Scan {
+            // One tap, one camera request. From the library the photo starts
+            // a note; inside one it joins that note.
+            if !matches!(self.screen, Screen::Note(_)) {
+                self.new_note();
+            }
+            self.scan();
+        } else {
+            self.tap_library(h);
+            self.tap_settings(h);
+            self.tap_note(h, menu);
+        }
         // "Select notes" and "Select all" set the selection on purpose.
         if h != Hit::SelectNone && h != Hit::PickAll {
             self.keep_picked_visible();
@@ -2671,6 +2705,9 @@ impl App {
             }
             Hit::RenameFolder(i) => self.type_into(Field::FolderName(i), self.shelf.folders[i].name.clone()),
             Hit::DropFolder(i) => {
+                if i >= self.shelf.folders.len() {
+                    return;
+                }
                 let f = self.shelf.folders.remove(i);
                 self.shelf.folders.iter_mut().filter(|o| o.parent == Some(f.id)).for_each(|o| o.parent = f.parent);
                 for k in 0..self.notes.len() {
@@ -2713,10 +2750,6 @@ impl App {
             Hit::Sure(s) => self.sure = Some(s),
             Hit::New if self.can.pdfs || self.can.camera => self.menu = Some(Menu::New),
             Hit::New | Hit::BlankNote => self.new_note(),
-            Hit::Scan => {
-                self.new_note();
-                self.scan();
-            }
             Hit::Select(i) => self.picked = Some(vec![i]),
             Hit::DoneSelecting => self.picked = None,
             Hit::StarPicked => {
@@ -2946,6 +2979,8 @@ impl App {
                 if self.typing.is_some() {
                     self.stop_typing(true);
                 }
+                let Some(item) = self.notes[i].items().get(k) else { return };
+                let (bounds, body) = (item.bounds, item.body.clone());
                 let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
                 if open {
                     // The card is in the way: put it out and edit at the end
@@ -2954,8 +2989,8 @@ impl App {
                     self.word_hint = None;
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.tool = Tool::Words;
-                    let b = self.notes[i].items()[k].bounds;
-                    let Body::Words { text, .. } = &self.notes[i].items()[k].body else { return };
+                    let b = bounds;
+                    let Body::Words { text, .. } = body else { return };
                     let start: usize = text.split('\n').take(para).map(|p| p.chars().count() + 1).sum();
                     let end = text.split('\n').nth(para).map_or(0, |p| p.chars().count());
                     let caret = (start + end).min(text.chars().count());
@@ -3014,8 +3049,10 @@ impl App {
                 }
             }),
             Hit::StarPage(p) => {
-                self.notes[i].pages[p].starred ^= true;
-                self.touch(i);
+                if let Some(page) = self.notes[i].pages.get_mut(p) {
+                    page.starred ^= true;
+                    self.touch(i);
+                }
             }
             Hit::Dropper => {
                 self.dropper = true;
@@ -3039,7 +3076,6 @@ impl App {
                 self.asks.push(Ask::Camera(id));
             }
             Hit::Pdf => self.import_pdf(),
-            Hit::Scan => self.scan(),
             Hit::Export | Hit::Share | Hit::Print | Hit::SavePicture => self.export(i, h),
             Hit::Record => {
                 self.stop_playing();
@@ -3049,11 +3085,12 @@ impl App {
             }
             Hit::StopRecording => self.stop_recording(),
             Hit::Clip(k) => {
+                let Some(clip) = self.notes[i].clips.get(k).map(|c| c.id) else { return };
                 let same = self.playing.is_some_and(|p| p.0 == k);
                 self.stop_playing();
                 if !same {
                     self.playing = Some((k, self.now));
-                    self.asks.push(Ask::Play(self.notes[i].clips[k].id));
+                    self.asks.push(Ask::Play(clip));
                 }
             }
             Hit::DropClip(k) => self.sure = Some(Sure::DropClip(i, k)),
@@ -3146,6 +3183,9 @@ impl App {
     }
 
     fn destroy(&mut self, i: usize) {
+        if i >= self.notes.len() {
+            return;
+        }
         let n = self.notes.remove(i);
         if let Some(dir) = &self.store {
             if !store::remove(dir, &n, &self.notes) {
@@ -3525,6 +3565,8 @@ impl App {
         self.selection = None;
         self.premise_pick = None;
         self.ink_changed();
+        // Pages that went away take their room with them.
+        self.clamp();
     }
 
     /// A picture the person chose is now in the notes folder.
@@ -3957,6 +3999,17 @@ impl App {
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
+        }
+        // An undo can take away the item a text box is editing, so the box
+        // is closed rather than left pointing at an index that is gone.
+        if let Some(Typing { field: Field::Words(k, _), .. }) = &self.typing {
+            let k = *k;
+            let kept = self.note().is_some_and(|n| matches!(n.items().get(k).map(|i| &i.body), Some(Body::Words { .. })));
+            if !kept {
+                self.typing = None;
+                self.asks.push(Ask::Keyboard(Keys::Off));
+                self.dirty = true;
+            }
         }
         if mark {
             self.ink_stale = true;
@@ -5890,7 +5943,7 @@ impl App {
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
         let card = {
-            let item = &self.notes[i].items()[k];
+            let Some(item) = self.notes[i].items().get(k) else { return };
             let Body::Words { text, .. } = &item.body else { return };
             let Some(card) = self.word_hint_content(text, para) else { return };
             card
@@ -6277,7 +6330,7 @@ impl App {
     }
 
     pub fn zoom(&mut self, x: f32, y: f32, by: f32) {
-        if self.note().is_none() || self.shelf.prefs.still {
+        if !by.is_finite() || self.note().is_none() || self.shelf.prefs.still {
             return;
         }
         if self.zoom_plot_at(x, y, by) {
@@ -6924,6 +6977,59 @@ mod tests {
         }
         app.frame(t + 0.001);
         t
+    }
+
+    #[test]
+    fn a_reader_verdict_starts_the_solved_animation() {
+        use crate::check::LineState;
+        use crate::read::Job;
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        let mut item = crate::model::Item::ink(
+            vec![
+                crate::model::Point { x: 300.0, y: 300.0, r: 2.0 },
+                crate::model::Point { x: 420.0, y: 300.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            INK,
+        );
+        item.question = Some(0);
+        app.notes[i].questions.push(crate::model::Question {
+            frame: crate::draw::rect(0.0, 0.0, PAGE_W, crate::model::PAGE_H),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        app.notes[i].items_mut().push(item);
+        assert_eq!(app.notes[i].lines(0).len(), 1);
+        let job = Job {
+            note: app.notes[i].id,
+            question: 0,
+            top: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            right: 0.0,
+            fingerprint: 0,
+            stamp: crate::read::stamp(&app.notes[i], 0),
+        };
+        assert!(!app.solved.contains_key(&0));
+        assert!(app.apply_read(&job, vec![LineState::Proven]));
+        assert!(app.solved.contains_key(&0), "a solved question starts its closing animation");
+    }
+
+    #[test]
+    fn a_non_finite_zoom_factor_is_ignored() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+        let before = app.camera;
+        app.zoom(600.0, 400.0, f32::NAN);
+        app.zoom(600.0, 400.0, f32::INFINITY);
+        assert_eq!(app.camera, before);
     }
 
     #[test]
