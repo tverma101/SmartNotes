@@ -7294,14 +7294,26 @@ mod tests {
         assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
         assert_eq!(app.steps_left(q), Some(1), "one step left");
 
+        // A valid continuation the checker has not proved is not planned
+        // over; a stale cache or a missing state guard would say Some(1).
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Unsupported(crate::math::StepError::NoContext)]));
+        assert_eq!(app.steps_left(q), None, "no cue over an unproved line");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        assert_eq!(app.steps_left(q), Some(1), "proved again, planned again");
+
         app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8", "x = 4"]));
         assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven, LineState::Proven]));
         assert_eq!(app.steps_left(q), None, "the answer is written");
 
-        // A line the checker could not prove is not planned over.
-        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 9"]));
-        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Unsupported(crate::math::StepError::NoContext)]));
-        assert_eq!(app.steps_left(q), None, "no cue over an unproved line");
+        // A different but valid method replans, and writes no verdict.
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "x + 3 = 7"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        let before = app.notes[i].line_states().get(&q).cloned();
+        assert_eq!(app.steps_left(q), Some(1), "divide first, one step left");
+        assert_eq!(app.notes[i].line_states().get(&q).cloned(), before, "the cue writes no verdict");
     }
 
     /// A tap, then a hold on the same button before the next layout: the

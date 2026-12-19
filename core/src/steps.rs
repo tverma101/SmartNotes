@@ -307,12 +307,14 @@ mod tests {
     #[test]
     fn every_planned_step_is_proved() {
         for line in ["2x + 6 = 14", "x^2 - 5x + 6 = 0", "3x - 6 = 0", "(x-1)^2 = 0", "x^2 + x = 2"] {
-            let plan = plan_from(line).unwrap_or_default();
+            let plan = plan_from(line).unwrap_or_else(|| panic!("{line} should have a plan"));
+            assert!(!plan.is_empty(), "{line} plans nothing");
             let mut previous = line.to_string();
             for next in &plan {
                 assert!(matches!(check_step(&previous, next), Step::Right), "{previous} -> {next}");
                 previous = next.clone();
             }
+            assert!(plan_from(&previous).is_none(), "{line} ends on its answer, not more work");
         }
     }
 }
