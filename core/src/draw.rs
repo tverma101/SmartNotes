@@ -58,6 +58,10 @@ impl Rect {
 pub enum Face {
     Regular,
     SemiBold,
+    /// KaTeX Main upright serif (digits, operators, delimiters, function names).
+    Math,
+    /// KaTeX Math italic serif (variables and Greek math symbols).
+    MathItalic,
 }
 
 /// How thick outlines are, and how far blocks peek out.
@@ -240,6 +244,8 @@ struct Glyph {
 
 const REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-Regular.ttf");
 const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf");
+const MATH_BYTES: &[u8] = include_bytes!("../../assets/fonts/KaTeX_Main-Regular.ttf");
+const MATH_ITALIC_BYTES: &[u8] = include_bytes!("../../assets/fonts/KaTeX_Math-Italic.ttf");
 
 /// The bundled faces, parsed once per process instead of once per scene.
 /// Tests and the snapshot tool make a scene per screen; parsing the same
@@ -247,9 +253,13 @@ const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"
 fn font_of(face: Face) -> &'static fontdue::Font {
     static REGULAR: OnceLock<fontdue::Font> = OnceLock::new();
     static SEMI: OnceLock<fontdue::Font> = OnceLock::new();
+    static MATH: OnceLock<fontdue::Font> = OnceLock::new();
+    static MATH_ITALIC: OnceLock<fontdue::Font> = OnceLock::new();
     match face {
         Face::Regular => REGULAR.get_or_init(|| fontdue::Font::from_bytes(REGULAR_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
         Face::SemiBold => SEMI.get_or_init(|| fontdue::Font::from_bytes(SEMI_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
+        Face::Math => MATH.get_or_init(|| fontdue::Font::from_bytes(MATH_BYTES, fontdue::FontSettings::default()).expect("bundled KaTeX main font")),
+        Face::MathItalic => MATH_ITALIC.get_or_init(|| fontdue::Font::from_bytes(MATH_ITALIC_BYTES, fontdue::FontSettings::default()).expect("bundled KaTeX math italic font")),
     }
 }
 
@@ -286,6 +296,8 @@ impl Default for Text {
         // scenes reuse them through `font_of`.
         font_of(Face::Regular);
         font_of(Face::SemiBold);
+        font_of(Face::Math);
+        font_of(Face::MathItalic);
         Text {
             advances: RefCell::new(HashMap::new()),
             kerns: RefCell::new(HashMap::new()),
@@ -309,6 +321,8 @@ impl Text {
     pub(crate) fn metrics_only() -> Self {
         font_of(Face::Regular);
         font_of(Face::SemiBold);
+        font_of(Face::Math);
+        font_of(Face::MathItalic);
         Text {
             advances: RefCell::new(HashMap::new()),
             kerns: RefCell::new(HashMap::new()),
@@ -323,6 +337,11 @@ impl Text {
             y: 0,
             row: 0,
         }
+    }
+
+    /// Whether `face` contains a real glyph (not `.notdef`) for `ch`.
+    pub(crate) fn has_glyph(&self, face: Face, ch: char) -> bool {
+        font_of(face).lookup_glyph_index(ch) != 0
     }
 
     /// Advance width, ink above the baseline and ink below it for one glyph,

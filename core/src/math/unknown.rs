@@ -13,6 +13,7 @@
 
 use super::{
     is_complex_claim, is_coord_formula, is_coord_value_claim, is_definition_line, is_derivative,
+    is_mat172_claim,
     is_discrete_claim, is_discrete_definition, is_discrete_set_claim, is_division_claim,
     is_given_claim, is_improper_claim, is_integral_claim, is_matrix_claim, is_method_claim,
     is_multivar_claim, is_probability_claim, is_probability_model_line, is_sequence_claim,
@@ -199,6 +200,7 @@ fn structured(line: &str, has_sequence: bool) -> bool {
         || is_coord_value_claim(line)
         || is_coord_formula(line)
         || is_complex_claim(line)
+        || is_mat172_claim(line)
         || is_division_claim(line)
         || is_method_claim(line)
 }

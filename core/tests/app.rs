@@ -193,12 +193,13 @@ fn tools_leave_while_writing_and_come_back() {
     let [x, y] = d.find(Hit::Tool(Tool::Eraser));
     d.send(1, Kind::Pen, Phase::Down, 400.0, 300.0);
     d.wait(0.4);
-    // The tools are gone, so nothing under the pen can be pressed by accident.
-    assert_eq!(d.app.place(Hit::Tool(Tool::Eraser)), None);
+    // Writing on the page keeps the top bar and dock visible and steady.
+    assert!(d.app.place(Hit::Home).is_some(), "top bar never hides while writing");
+    assert!(d.app.place(Hit::Tool(Tool::Eraser)).is_some(), "dock stays visible when writing above it");
     d.send(1, Kind::Pen, Phase::Move, x, y - 120.0);
     d.send(1, Kind::Pen, Phase::Up, x, y - 120.0);
     assert_eq!(d.ink(), 1);
-    d.wait(2.0);
+    d.wait(0.5);
     d.tap(x, y);
     assert_eq!(d.app.tool, Tool::Eraser);
 }
@@ -4418,23 +4419,33 @@ fn settings_change_how_writing_works_and_stay_set() {
     let dir = folder("settings");
     let start = || App::load(1200.0, 750.0, 2.0, &dir);
     let mut d = Desk::of(start(), |a| a.new_note());
-    // With hiding off, the bar stays put under the pen.
-    d.app.tap(Hit::Set(Set::Hide));
+    // Hiding defaults off, and the top bar stays put under the pen either way.
+    assert!(!d.app.shelf.prefs.hide);
     d.send(1, Kind::Pen, Phase::Down, 400.0, 300.0);
     d.wait(0.4);
+    assert!(d.app.place(Hit::Home).is_some(), "top bar stays visible while writing");
     d.send(1, Kind::Pen, Phase::Up, 500.0, 300.0);
     d.press(Hit::Tool(Tool::Eraser));
     assert_eq!(d.app.tool, Tool::Eraser);
+    // Turning hiding on still leaves the top bar visible during drawing.
+    d.app.tap(Hit::Set(Set::Hide));
+    assert!(d.app.shelf.prefs.hide);
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.send(1, Kind::Pen, Phase::Down, 400.0, 350.0);
+    d.wait(0.4);
+    assert!(d.app.place(Hit::Home).is_some(), "top bar stays visible even with hide on");
+    d.send(1, Kind::Pen, Phase::Up, 500.0, 350.0);
+    d.app.tap(Hit::Set(Set::Hide));
     // The pen's button erases at first, then selects once asked to.
     d.app.tap(Hit::Tool(Tool::Pen));
     d.drag(Kind::Pen, [400.0, 400.0], [500.0, 400.0]);
     d.wait(1.0);
-    assert_eq!(d.ink(), 2);
+    assert_eq!(d.ink(), 3);
     d.drag(Kind::Button, [450.0, 380.0], [450.0, 420.0]);
-    assert_eq!(d.ink(), 1);
+    assert_eq!(d.ink(), 2);
     d.app.tap(Hit::Set(Set::Button(Button::Select)));
     d.path(Kind::Button, &[[300.0, 200.0], [600.0, 200.0], [600.0, 350.0], [300.0, 350.0], [300.0, 210.0]]);
-    assert_eq!(d.ink(), 1);
+    assert_eq!(d.ink(), 2);
     assert_eq!(d.app.tool, Tool::Pen);
     d.wait(2.0);
     drop(d);
@@ -5882,11 +5893,21 @@ fn pinch_on_step(d: &mut Desk, l: usize) {
     pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
 }
 
+fn dismiss_step_tip(d: &mut Desk, l: usize) {
+    if d.app.shown_live_tip().is_some() {
+        pinch_on_step(d, l);
+        d.wait(0.6);
+        assert_eq!(d.app.shown_live_tip(), None, "dismissed auto-opened tip");
+    }
+}
+
 #[test]
 fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "local tip auto-opens on wrong step");
+    dismiss_step_tip(&mut d, 2);
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the step is tappable");
     let (cam, ink) = (d.app.scene.camera, d.ink());
     spread_on_step(&mut d, 2);
@@ -5906,6 +5927,7 @@ fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
 fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    dismiss_step_tip(&mut d, 2);
     spread_on_step(&mut d, 2);
     assert!(d.app.shown_live_tip().is_some(), "first spread opens the local tip");
     assert!(d.app.explain_consent().is_none());
@@ -6013,6 +6035,7 @@ fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
 #[test]
 fn sideways_and_off_step_spreads_still_zoom() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let z = d.app.scene.camera.zoom;
     let c = step_screen(&d, 2);
@@ -6044,6 +6067,7 @@ fn spreading_on_grey_ink_still_zooms() {
 #[test]
 fn a_slow_small_spread_on_a_step_changes_nothing() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let cam = d.app.scene.camera;
     let c = step_screen(&d, 2);
@@ -6060,6 +6084,7 @@ fn a_slow_small_spread_on_a_step_changes_nothing() {
 #[test]
 fn cancelling_a_claimed_step_spread_opens_nothing() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let (cam, ink) = (d.app.scene.camera, d.ink());
     let c = step_screen(&d, 2);
@@ -6083,6 +6108,7 @@ fn cancelling_a_claimed_step_spread_opens_nothing() {
 #[test]
 fn a_third_finger_lets_a_step_spread_go() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let cam = d.app.scene.camera;
     let c = step_screen(&d, 2);
@@ -6110,7 +6136,6 @@ fn a_third_finger_lets_a_step_spread_go() {
 fn a_spread_starting_on_send_never_sends_or_closes_consent() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
-    tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
     d.app.tap(Hit::ExplainOnline);
     d.wait(0.4);
@@ -6131,7 +6156,7 @@ fn a_spread_starting_on_send_never_sends_or_closes_consent() {
 fn a_stationary_finger_on_send_does_not_consent_during_zoom() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
-    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
     d.app.tap(Hit::ExplainOnline);
     d.wait(0.4);
     let send = d.find(Hit::ExplainSend);
@@ -8135,7 +8160,6 @@ fn a_wrong_live_step_explains_its_exact_witness() {
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the live row is tappable");
-    tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the exact witness is shown");
     assert!(d.app.shown_live_tip().unwrap().contains("Check this number."), "the proven repair is offered");
     assert_eq!(d.app.live_tip_answer(), Some("x=4"));
@@ -8296,7 +8320,6 @@ fn a_wrong_live_system_explains_its_exact_point() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 2);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 2, y = 1"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
@@ -8328,7 +8351,6 @@ fn a_consecutive_line_system_checks_against_the_whole_system() {
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
     // A wrong value is red at the system's exact point.
     assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 3);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 3, y = 2"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
@@ -8348,7 +8370,6 @@ fn a_wrong_live_identity_explains_the_differing_point() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 2);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("Not identical"), "identity wording: {tip}");
     assert!(tip.contains("x = 0"), "the exact differing point: {tip}");
@@ -8364,7 +8385,6 @@ fn a_constant_only_logic_witness_reads_without_an_assignment() {
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("⊤ ↔ ⊥")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 0);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("the sides are true and false"), "constant witness wording: {tip}");
     assert!(!tip.contains("at ,"), "no empty assignment is rendered: {tip}");
@@ -8551,7 +8571,6 @@ fn read_mode_closes_live_feedback_without_erasing_the_verdict() {
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
-    tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
     d.press(Hit::ReadMode);
     d.wait(0.6);
@@ -10194,7 +10213,9 @@ fn explainer_desk_reads(port: u16, key_saved: bool, reads: &[smartnotes::reader:
         key_saved,
         key_from_environment: false,
     });
-    tap_live_line(&mut d, 0, 2);
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 2);
+    }
     assert!(d.app.shown_live_tip().is_some());
     d
 }
@@ -10234,10 +10255,10 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     d.app.tap(Hit::ExplainOnline);
     let (host, preview) = d.app.explain_consent().expect("consent card");
     assert_eq!(host, format!("http://127.0.0.1:{port}/v1/chat/completions"), "card names the full destination");
-    assert!(preview.contains("Previous step (already checked): 2x=8"), "{preview}");
-    assert!(preview.contains("This step: x=5"), "{preview}");
-    assert!(preview.contains("Exact witness:"), "{preview}");
-    assert!(preview.contains("Kind: equation"), "{preview}");
+    assert!(preview.contains("Previous: 2x=8"), "{preview}");
+    assert!(preview.contains("Step: x=5"), "{preview}");
+    assert!(preview.contains("Issue:"), "{preview}");
+    assert!(preview.contains("Topic: equation"), "{preview}");
     d.app.pump_explainer(&sink);
     assert!(seen.lock().unwrap().is_empty(), "nothing sent before consent");
     assert!(sink.bodies.lock().unwrap().is_empty());
@@ -10642,7 +10663,7 @@ fn an_environment_key_sends_and_a_save_never_removes_it() {
         key_saved: false,
         key_from_environment: true,
     });
-    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     assert!(ask_online(&mut d, &sink), "an environment key may send");
     assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 gives x=4."));
@@ -11822,7 +11843,6 @@ fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
         key_saved: true,
         key_from_environment: false,
     });
-    tap_live_line(&mut d, q, 2);
     assert!(d.app.shown_live_tip().is_some());
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     assert!(ask_online(&mut d, &sink));
@@ -12081,7 +12101,6 @@ fn a_bracket_scaffold_marks_a_wrong_product_red_at_its_row() {
     );
     assert!(n.line_states()[&0].iter().enumerate().all(|(i, s)| i == 7 || *s == LineState::LongDivision));
     assert_eq!(n.lines(0)[7].state, State::Wrong);
-    tap_live_line(&mut d, 0, 7);
     let tip = d.app.shown_live_tip().expect("the red tip opens");
     assert!(tip.contains("the product is 35, not 34"), "{tip}");
     d.wait(1.0);
@@ -13715,4 +13734,122 @@ fn clipboard_picture_and_shared_clip_survive_note_or_clip_deletion() {
     assert!(!dir.join("clip-80.m4a").exists());
     assert!(!dir.join("clip-80.m4a.new").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_zoom_preserves_zoom_and_shows_unlock_button() {
+    use smartnotes::settings::Set;
+    let mut d = Desk::new();
+    d.app.zoom(500.0, 300.0, 1.6);
+    d.wait(0.1);
+    let locked_z = d.app.scene.camera.zoom;
+    assert!(locked_z > 1.2);
+    assert!(d.app.place(Hit::Set(Set::Still)).is_none(), "no lock icon while unlocked");
+
+    d.app.tap(Hit::Set(Set::Still));
+    d.wait(0.1);
+    assert!(d.app.shelf.prefs.still);
+    assert!(d.app.place(Hit::Set(Set::Still)).is_some(), "top bar shows lock icon when zoom is locked");
+
+    // Manual zoom, go_page, and look_at must preserve zoom when locked.
+    d.app.zoom(500.0, 300.0, 0.5);
+    assert!((d.app.scene.camera.zoom - locked_z).abs() < 1e-4);
+    d.app.look_at(Some(0));
+    d.wait(0.6);
+    assert!((d.app.scene.camera.zoom - locked_z).abs() < 1e-4);
+    d.app.look_at(None);
+    d.wait(0.6);
+    assert!((d.app.scene.camera.zoom - locked_z).abs() < 1e-4);
+
+    // Tapping the top-bar lock button unlocks zoom again.
+    d.press(Hit::Set(Set::Still));
+    d.wait(0.1);
+    assert!(!d.app.shelf.prefs.still);
+    assert!(d.app.place(Hit::Set(Set::Still)).is_none());
+    d.app.zoom(500.0, 300.0, 0.8);
+    d.wait(0.1);
+    assert!(d.app.scene.camera.zoom < locked_z * 0.9);
+}
+
+#[test]
+fn horizontal_two_finger_zoom_starts_immediately_over_a_live_step() {
+    let mut d = wrong_step_desk();
+    let c = step_screen(&d, 2);
+    let z0 = d.app.scene.camera.zoom;
+    // Finger 0 lands on the live step, finger 1 beside it; moving horizontally
+    // zooms immediately without waiting for an 18px single-finger drag threshold.
+    pinch(&mut d, [c[0] - 20.0, c[1]], [c[0] - 80.0, c[1]], [c[0] + 20.0, c[1]], [c[0] + 80.0, c[1]], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z0 * 1.25, "two-finger zoom started cleanly over LiveStep");
+}
+
+#[test]
+fn forgiving_step_spread_opens_tip_even_beside_short_equation() {
+    let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
+    let c = step_screen(&d, 2);
+    // Slightly diagonal spread positioned to the right of the equation inside the question frame.
+    let x = c[0] + 180.0;
+    pinch(&mut d, [x - 5.0, c[1] - 20.0], [x - 15.0, c[1] - 75.0], [x + 5.0, c[1] + 20.0], [x + 15.0, c[1] + 75.0], 6, 0.0);
+    assert!(d.app.shown_live_tip().is_some(), "diagonal spread in question band opens the step tip");
+}
+
+#[test]
+fn wrong_step_auto_opens_local_explanation_and_respects_dismissal() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    // Local explanation auto-opens with no tap and no network call.
+    assert!(d.app.shown_live_tip().unwrap().contains("Doesn't match for x = 5"));
+    assert!(d.app.explain_consent().is_none());
+    // Dismissing via pinch keeps it closed across a re-read of the same mistake.
+    dismiss_step_tip(&mut d, 2);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+    d.app.read_due(&mut reader);
+    assert_eq!(d.app.shown_live_tip(), None);
+}
+
+#[test]
+fn wrong_step_has_no_consent_card_and_drags_equation_then_answer_then_closes() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    // No consent card or "Explain online" button on wrong math steps.
+    assert!(d.app.shown_live_tip().is_some());
+    assert!(d.app.explain_consent().is_none());
+    assert_eq!(d.app.place(Hit::ExplainOnline), None);
+    // Starts at Issue level (corrected equation hidden until dragged down).
+    assert_eq!(d.app.place(Hit::LiveTipGhost(0, 1)), None);
+    // Drag down on the wrong step -> expands to show corrected equation `2x=8`.
+    let step = step_screen(&d, 1);
+    d.send(1, Kind::Finger, Phase::Down, step[0], step[1]);
+    d.send(1, Kind::Finger, Phase::Move, step[0], step[1] + 44.0);
+    d.send(1, Kind::Finger, Phase::Up, step[0], step[1] + 44.0);
+    d.wait(0.3);
+    assert!(d.app.explain_consent().is_none());
+    assert!(d.app.place(Hit::LiveTipGhost(0, 1)).is_some(), "corrected equation row revealed");
+    assert_eq!(d.app.shown_live_equation(), Some("2x=8"));
+    assert_eq!(d.app.shown_live_answer(), None);
+    // Drag down on the corrected equation row -> reveals final answer `x = 4`.
+    let ghost = d.find(Hit::LiveTipGhost(0, 1));
+    d.send(1, Kind::Finger, Phase::Down, ghost[0], ghost[1]);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] + 44.0);
+    d.send(1, Kind::Finger, Phase::Up, ghost[0], ghost[1] + 44.0);
+    d.wait(0.3);
+    assert_eq!(d.app.shown_live_answer(), Some("x = 4"));
+    // Drag up easily closes the tip (from the equation row itself).
+    let ghost = d.find(Hit::LiveTipGhost(0, 1));
+    d.send(1, Kind::Finger, Phase::Down, ghost[0], ghost[1]);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 44.0);
+    d.send(1, Kind::Finger, Phase::Up, ghost[0], ghost[1] - 44.0);
+    d.wait(0.4);
+    assert_eq!(d.app.shown_live_tip(), None);
 }

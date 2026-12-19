@@ -98,7 +98,7 @@ impl Default for Prefs {
             button: Button::Erase,
             tidy: true,
             graphs: true,
-            hide: true,
+            hide: false,
             steady: 0,
             still: false,
             awake: false,
@@ -275,6 +275,9 @@ impl App {
             self.flip = Some((s, e));
         }
         self.shelf_changed();
+        if s == Set::Still {
+            self.say(if self.shelf.prefs.still { "Zoom locked" } else { "Zoom unlocked" });
+        }
     }
 
     pub(crate) fn tap_settings(&mut self, h: Hit) {

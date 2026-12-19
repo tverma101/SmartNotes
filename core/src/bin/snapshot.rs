@@ -318,7 +318,9 @@ fn wrong_line(a: &mut App) {
         key_saved: true,
         key_from_environment: false,
     });
-    a.tap(Hit::LiveStep(0, 2));
+    if a.shown_live_tip().is_none() {
+        a.tap(Hit::LiveStep(0, 2));
+    }
 }
 
 /// Captures one explainer request so the scene can answer it by hand.

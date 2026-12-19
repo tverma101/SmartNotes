@@ -460,9 +460,9 @@ pub(crate) fn pinch_settles_open(extra: f32, travel: f32, velocity: f32) -> bool
 }
 
 /// The least finger travel, in dp, for a checked-step gesture to count.
-pub(crate) const PINCH_STEP_MIN: f32 = 20.0;
+pub(crate) const PINCH_STEP_MIN: f32 = 16.0;
 /// Travel, in dp, at which a slow checked-step gesture settles on release.
-pub(crate) const PINCH_STEP_TRAVEL: f32 = 44.0;
+pub(crate) const PINCH_STEP_TRAVEL: f32 = 36.0;
 
 /// Decides ownership of a two-finger gesture over one checked step from
 /// how the finger separation changed since the second finger came down:
@@ -476,9 +476,9 @@ pub(crate) fn pinch_decide_two_way(span_dx: f32, span_dy: f32, allow_open: bool,
     if ay < PINCH_SLOP && ax < PINCH_SLOP {
         return Pinch::Undecided;
     }
-    if ay >= ax * 1.5 && span_dy >= PINCH_SLOP {
+    if ay >= ax * 1.2 && span_dy >= PINCH_SLOP {
         if allow_open { Pinch::Claim } else { Pinch::Reject }
-    } else if ay >= ax * 1.5 && span_dy <= -PINCH_SLOP {
+    } else if ay >= ax * 1.2 && span_dy <= -PINCH_SLOP {
         if allow_close { Pinch::Claim } else { Pinch::Reject }
     } else {
         Pinch::Reject

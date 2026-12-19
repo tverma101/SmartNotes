@@ -37,6 +37,31 @@ pub fn steps_left(lines: &[&str]) -> Option<usize> {
     Some(plan.len())
 }
 
+/// The proved final answer from a line (e.g. `2x = 8` -> `x = 4`), verified
+/// end-to-end by `check_step`. Returns `None` if no exact plan exists or the
+/// line is already the final answer.
+pub fn proved_answer(line: &str) -> Option<String> {
+    let start = line.trim();
+    let (rewritten, unknown) = match crate::math::one_unknown(&[start]) {
+        Some(u) => (crate::math::rewrite(start, u), Some(u)),
+        None => (start.to_string(), None),
+    };
+    let is_alg = plan_from(&rewritten).is_some();
+    let plan = plan_from(&rewritten).or_else(|| calculus_plan(&rewritten))?;
+    let mut previous = rewritten;
+    for next in &plan {
+        if !matches!(check_step(&previous, next), Step::Right) {
+            return None;
+        }
+        previous = next.clone();
+    }
+    let last = plan.last()?.clone();
+    Some(match (is_alg, unknown) {
+        (true, Some(u)) => last.replace('x', &u.written().to_string()),
+        _ => last,
+    })
+}
+
 /// A canonical chain of lines from `line` to its answer, with repeated or
 /// already-written steps removed. Empty means the line is the answer.
 fn plan_from(line: &str) -> Option<Vec<String>> {

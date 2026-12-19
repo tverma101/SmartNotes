@@ -23,6 +23,10 @@ pub(crate) struct Glyph {
     pub y: f32,
     /// Size as a share of the line's font size.
     pub scale: f32,
+    /// Character range (`start..end`) in the original input line.
+    pub span: (usize, usize),
+    /// Whether this glyph uses KaTeX math italic (variables / Greek letters).
+    pub italic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +37,8 @@ pub(crate) struct Rule {
     pub y2: f32,
     /// Stroke thickness in em.
     pub thick: f32,
+    /// Character range (`start..end`) in the original input line.
+    pub span: (usize, usize),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,6 +55,7 @@ pub(crate) struct Layout {
 /// with the bundled fonts (an unknown command, a missing glyph, unbalanced
 /// brackets, an empty stretch). Bounded: long or deeply nested lines fail.
 pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
+    let lead = text.chars().take_while(|c| c.is_whitespace()).count();
     let text = text.trim();
     if text.is_empty() || text.chars().count() > MAX_CHARS || text.contains(['\n', '\r']) {
         return None;
@@ -62,11 +69,45 @@ pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
     let mut f = Fonts { t: fonts, cache: HashMap::new() };
     let m = measure(&node, &mut f, 1.0)?;
     let mut out = Layout { width: m.w, ascent: m.asc, descent: m.desc, ..Default::default() };
-    place(&node, &mut f, 1.0, 0.0, 0.0, &mut out)?;
+    place(&node, &mut f, 1.0, 0.0, 0.0, (0, 0), &mut out)?;
+    if lead > 0 {
+        for g in &mut out.glyphs {
+            if g.span.0 < g.span.1 {
+                g.span = (g.span.0 + lead, g.span.1 + lead);
+            }
+        }
+        for r in &mut out.rules {
+            if r.span.0 < r.span.1 {
+                r.span = (r.span.0 + lead, r.span.1 + lead);
+            }
+        }
+    }
     if out.glyphs.is_empty() || !out.width.is_finite() || out.width <= 0.0 {
         return None;
     }
     Some(out)
+}
+
+/// Chooses the authentic KaTeX face for a laid-out math glyph, falling back to
+/// `Face::Regular` only when KaTeX has no glyph for `ch` (never a tofu box).
+fn math_face(fonts: &Text, ch: char, italic: bool) -> Face {
+    if italic && fonts.has_glyph(Face::MathItalic, ch) {
+        Face::MathItalic
+    } else if fonts.has_glyph(Face::Math, ch) {
+        Face::Math
+    } else {
+        Face::Regular
+    }
+}
+
+/// Whether a `Node::Run` represents a math variable (set in italic serif)
+/// rather than a number, operator, or upright function word (`sin`, `cos`, ...).
+fn is_italic_var_char(chars: &[char], idx: usize) -> bool {
+    let ch = chars[idx];
+    if ch.is_ascii_alphabetic() {
+        return chars.len() == 1;
+    }
+    matches!(ch, 'α'..='ω' | 'ϑ' | 'ϕ') && chars.len() == 1
 }
 
 /// Draws a layout with its left edge at `x` and its baseline at `baseline`,
@@ -75,11 +116,148 @@ pub(crate) fn draw(layer: &mut Layer, fonts: &mut Text, lay: &Layout, em: f32, x
     let mut buf = [0u8; 4];
     for g in &lay.glyphs {
         let it = g.ch.encode_utf8(&mut buf);
-        layer.text(fonts, Face::Regular, em * g.scale, x + g.x * em, baseline + g.y * em, color, it);
+        let face = math_face(fonts, g.ch, g.italic);
+        layer.text(fonts, face, em * g.scale, x + g.x * em, baseline + g.y * em, color, it);
     }
     for r in &lay.rules {
         layer.path(&[[x + r.x1 * em, baseline + r.y1 * em], [x + r.x2 * em, baseline + r.y2 * em]], r.thick * em, color);
     }
+}
+
+/// Character range (`start..end`) in a line's original transcript string.
+pub(crate) type CharSpan = (usize, usize);
+
+/// Colouring for a math row with an optional highlighted character span.
+#[derive(Clone, Copy)]
+pub(crate) struct SpanStyle {
+    pub base: Rgba,
+    pub highlight: Option<CharSpan>,
+    pub color: Rgba,
+}
+
+/// Draws a layout highlighting glyphs and rules overlapping `style.highlight`
+/// in `style.color` and all other glyphs/rules in `style.base`.
+pub(crate) fn draw_span_highlight(
+    layer: &mut Layer,
+    fonts: &mut Text,
+    lay: &Layout,
+    em: f32,
+    x: f32,
+    baseline: f32,
+    style: SpanStyle,
+) {
+    draw_span_highlight_inner(layer, fonts, lay, em, x, baseline, style, false);
+}
+
+/// Like [`draw_span_highlight`], plus a crisp underline beneath every
+/// highlighted glyph/rule so thin wrong glyphs (`-`, `+`, `/`, `1`, small
+/// exponents) stand out directly.
+pub(crate) fn draw_wrong_row(
+    layer: &mut Layer,
+    fonts: &mut Text,
+    lay: &Layout,
+    em: f32,
+    x: f32,
+    baseline: f32,
+    style: SpanStyle,
+) {
+    draw_span_highlight_inner(layer, fonts, lay, em, x, baseline, style, true);
+}
+
+fn span_hits(highlight: Option<CharSpan>, span: CharSpan) -> bool {
+    highlight.is_some_and(|(s, e)| s < e && span.0 < e && span.1 > s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_span_highlight_inner(
+    layer: &mut Layer,
+    fonts: &mut Text,
+    lay: &Layout,
+    em: f32,
+    x: f32,
+    baseline: f32,
+    style: SpanStyle,
+    underline: bool,
+) {
+    let mut buf = [0u8; 4];
+    let mut ul_x1 = f32::INFINITY;
+    let mut ul_x2 = f32::NEG_INFINITY;
+    let mut ul_y = f32::NEG_INFINITY;
+    for g in &lay.glyphs {
+        let hit = span_hits(style.highlight, g.span);
+        let c = if hit { style.color } else { style.base };
+        let it = g.ch.encode_utf8(&mut buf);
+        let face = math_face(fonts, g.ch, g.italic);
+        let end_x = layer.text(fonts, face, em * g.scale, x + g.x * em, baseline + g.y * em, c, it);
+        if underline && hit {
+            let gx1 = x + g.x * em;
+            let gx2 = end_x.max(gx1 + em * 0.25 * g.scale);
+            ul_x1 = ul_x1.min(gx1);
+            ul_x2 = ul_x2.max(gx2);
+            ul_y = ul_y.max(baseline + g.y * em + em * 0.16 * g.scale);
+        }
+    }
+    for r in &lay.rules {
+        let hit = span_hits(style.highlight, r.span);
+        let c = if hit { style.color } else { style.base };
+        let rx1 = x + r.x1 * em;
+        let rx2 = x + r.x2 * em;
+        let ry1 = baseline + r.y1 * em;
+        let ry2 = baseline + r.y2 * em;
+        layer.path(&[[rx1, ry1], [rx2, ry2]], r.thick * em, c);
+        if underline && hit {
+            ul_x1 = ul_x1.min(rx1);
+            ul_x2 = ul_x2.max(rx2);
+            ul_y = ul_y.max(ry1.max(ry2) + em * 0.18);
+        }
+    }
+    if underline && ul_x1.is_finite() && ul_x2 > ul_x1 {
+        let uy = ul_y.max(baseline + em * 0.18);
+        layer.path(&[[ul_x1 - 1.5, uy], [ul_x2 + 1.5, uy]], (em * 0.09).max(1.8), style.color);
+    }
+}
+
+/// Draws a ghost correction row: unchanged glyphs in softened `style.base`
+/// (0.66 alpha) and changed glyphs overlapping `style.highlight` in
+/// full-strength `style.color`.
+pub(crate) fn draw_ghost_row(
+    layer: &mut Layer,
+    fonts: &mut Text,
+    lay: &Layout,
+    em: f32,
+    x: f32,
+    baseline: f32,
+    style: SpanStyle,
+) {
+    let soft = SpanStyle { base: crate::theme::alpha(style.base, 0.66), ..style };
+    draw_span_highlight(layer, fonts, lay, em, x, baseline, soft);
+}
+
+/// Computes the minimal differing character spans `(in_from, in_to)` between
+/// two lines by trimming their common prefix and non-overlapping common suffix.
+/// When the lines differ after ignoring whitespace, diffs in non-whitespace
+/// space so formatting spaces (e.g. `"2x + 3 = 15"` vs `"2x+3=14"`) never
+/// inflate the highlighted span across unchanged terms.
+pub(crate) fn minimal_diff_spans(from: &str, to: &str) -> (Option<CharSpan>, Option<CharSpan>) {
+    let a_ns: Vec<(usize, char)> = from.chars().enumerate().filter(|(_, c)| !c.is_whitespace()).collect();
+    let b_ns: Vec<(usize, char)> = to.chars().enumerate().filter(|(_, c)| !c.is_whitespace()).collect();
+    let mut pre = 0;
+    while pre < a_ns.len() && pre < b_ns.len() && a_ns[pre].1 == b_ns[pre].1 {
+        pre += 1;
+    }
+    if pre == a_ns.len() && pre == b_ns.len() {
+        return (None, None);
+    }
+    let mut suf = 0;
+    let max_suf = (a_ns.len() - pre).min(b_ns.len() - pre);
+    while suf < max_suf && a_ns[a_ns.len() - 1 - suf].1 == b_ns[b_ns.len() - 1 - suf].1 {
+        suf += 1;
+    }
+    let a_end = a_ns.len() - suf;
+    let b_end = b_ns.len() - suf;
+    let from_span = (pre < a_end).then(|| (a_ns[pre].0, a_ns[a_end - 1].0 + 1));
+    let to_span = (pre < b_end).then(|| (b_ns[pre].0, b_ns[b_end - 1].0 + 1));
+    (from_span, to_span)
 }
 
 const MAX_CHARS: usize = 240;
@@ -91,15 +269,21 @@ const SCRIPT_SCALE: f32 = 0.7;
 /// The math axis height above the baseline, in em.
 const AXIS: f32 = 0.25;
 
+type GlyphMetrics = (f32, f32, f32);
+
 struct Fonts<'a> {
     t: &'a Text,
-    cache: HashMap<char, Option<(f32, f32, f32)>>,
+    cache: HashMap<(Face, char), Option<GlyphMetrics>>,
 }
 
 impl Fonts<'_> {
     /// Advance, ink above the baseline and ink below it, at one em.
     fn glyph(&mut self, ch: char) -> Option<(f32, f32, f32)> {
-        *self.cache.entry(ch).or_insert_with(|| self.t.glyph_em(Face::Regular, ch))
+        self.glyph_styled(ch, false)
+    }
+    fn glyph_styled(&mut self, ch: char, italic: bool) -> Option<(f32, f32, f32)> {
+        let face = math_face(self.t, ch, italic);
+        *self.cache.entry((face, ch)).or_insert_with(|| self.t.glyph_em(face, ch))
     }
     fn adv(&mut self, ch: char, scale: f32) -> Option<f32> {
         Some(self.glyph(ch)?.0 * scale)
@@ -159,6 +343,15 @@ enum Node {
     /// A base with a centered subscript below it, as under `lim`.
     Under { base: Box<Node>, sub: Box<Node> },
     Delim { open: Option<char>, body: Box<Node>, close: Option<char> },
+    /// Transparent wrapper carrying the source character range for highlighting.
+    Span(Box<Node>, (usize, usize)),
+}
+
+fn peel(mut node: &Node) -> &Node {
+    while let Node::Span(inner, _) = node {
+        node = inner;
+    }
+    node
 }
 
 /// Space before an item, in em at the sequence's scale.
@@ -187,8 +380,8 @@ fn measure(node: &Node, f: &mut Fonts, scale: f32) -> Option<M> {
     match node {
         Node::Run(chars) => {
             let (mut w, mut asc, mut desc) = (0.0, 0.0f32, 0.0f32);
-            for &ch in chars {
-                let g = f.glyph(ch)?;
+            for (i, &ch) in chars.iter().enumerate() {
+                let g = f.glyph_styled(ch, is_italic_var_char(chars, i))?;
                 w += g.0 * scale;
                 asc = asc.max(g.1 * scale);
                 desc = desc.max(g.2 * scale);
@@ -269,6 +462,7 @@ fn measure(node: &Node, f: &mut Fonts, scale: f32) -> Option<M> {
             }
             Some(M { w, asc, desc })
         }
+        Node::Span(inner, _) => measure(inner, f, scale),
     }
 }
 
@@ -293,20 +487,26 @@ fn delim_scale(f: &mut Fonts, ch: char, scale: f32, need: f32) -> Option<f32> {
     Some(scale * 4.6)
 }
 
-fn run_glyphs(chars: &[char], f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layout) -> Option<f32> {
+fn run_glyphs(chars: &[char], f: &mut Fonts, scale: f32, x: f32, y: f32, span: (usize, usize), out: &mut Layout) -> Option<f32> {
     let mut pen = x;
-    for &ch in chars {
-        let g = f.glyph(ch)?;
-        out.glyphs.push(Glyph { ch, x: pen, y, scale });
+    let exact = chars.len() == span.1.saturating_sub(span.0);
+    for (i, &ch) in chars.iter().enumerate() {
+        let italic = is_italic_var_char(chars, i);
+        let g = f.glyph_styled(ch, italic)?;
+        let gspan = if exact { (span.0 + i, span.0 + i + 1) } else { span };
+        out.glyphs.push(Glyph { ch, x: pen, y, scale, span: gspan, italic });
         pen += g.0 * scale;
     }
     Some(pen)
 }
 
-fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layout) -> Option<()> {
+fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, span: (usize, usize), out: &mut Layout) -> Option<()> {
     match node {
+        Node::Span(inner, sp) => {
+            place(inner, f, scale, x, y, *sp, out)?;
+        }
         Node::Run(chars) => {
-            run_glyphs(chars, f, scale, x, y, out)?;
+            run_glyphs(chars, f, scale, x, y, span, out)?;
         }
         Node::Seq(items) => {
             let (mut pen, mut prev) = (x, None::<&Cls>);
@@ -314,7 +514,7 @@ fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layou
                 if let Some(p) = prev {
                     pen += gap(p, &it.cls, scale);
                 }
-                place(&it.node, f, scale, pen, y, out)?;
+                place(&it.node, f, scale, pen, y, span, out)?;
                 pen += measure(&it.node, f, scale)?.w;
                 prev = Some(&it.cls);
             }
@@ -327,9 +527,9 @@ fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layou
             let side = 0.14 * scale;
             let num_y = y - AXIS * scale - 0.10 * scale - n.desc;
             let den_y = y - AXIS * scale + 0.10 * scale + d.asc;
-            place(num, f, cs, x + (m.w - n.w) / 2.0, num_y, out)?;
-            place(den, f, cs, x + (m.w - d.w) / 2.0, den_y, out)?;
-            out.rules.push(Rule { x1: x + side * 0.4, y1: y - AXIS * scale, x2: x + m.w - side * 0.4, y2: y - AXIS * scale, thick: 0.05 * scale });
+            place(num, f, cs, x + (m.w - n.w) / 2.0, num_y, span, out)?;
+            place(den, f, cs, x + (m.w - d.w) / 2.0, den_y, span, out)?;
+            out.rules.push(Rule { x1: x + side * 0.4, y1: y - AXIS * scale, x2: x + m.w - side * 0.4, y2: y - AXIS * scale, thick: 0.05 * scale, span });
         }
         Node::Sqrt { body, index } => {
             let b = measure(body, f, scale)?;
@@ -339,47 +539,47 @@ fn place(node: &Node, f: &mut Fonts, scale: f32, x: f32, y: f32, out: &mut Layou
             let root_w = f.adv('√', gs)?;
             if let Some(i) = index {
                 let im = measure(i, f, scale * 0.62)?;
-                place(i, f, scale * 0.62, x + root_w * 0.30, y - (b.asc + 0.12 * scale) * 0.55 - im.desc, out)?;
+                place(i, f, scale * 0.62, x + root_w * 0.30, y - (b.asc + 0.12 * scale) * 0.55 - im.desc, span, out)?;
             }
-            out.glyphs.push(Glyph { ch: '√', x, y, scale: gs });
+            out.glyphs.push(Glyph { ch: '√', x, y, scale: gs, span, italic: false });
             let bx = x + root_w + 0.04 * scale;
-            place(body, f, scale, bx, y, out)?;
+            place(body, f, scale, bx, y, span, out)?;
             let top = y - b.asc - 0.10 * scale;
-            out.rules.push(Rule { x1: x + root_w * 0.52, y1: top, x2: bx + b.w + 0.04 * scale, y2: top, thick: 0.05 * scale });
+            out.rules.push(Rule { x1: x + root_w * 0.52, y1: top, x2: bx + b.w + 0.04 * scale, y2: top, thick: 0.05 * scale, span });
         }
         Node::Script { base, sup, sub } => {
             let b = measure(base, f, scale)?;
-            place(base, f, scale, x, y, out)?;
+            place(base, f, scale, x, y, span, out)?;
             let ss = scale * SCRIPT_SCALE;
             let sx = x + b.w + 0.03 * scale;
             if let Some(s) = sup {
-                place(s, f, ss, sx, y - sup_raise(scale), out)?;
+                place(s, f, ss, sx, y - sup_raise(scale), span, out)?;
             }
             if let Some(s) = sub {
-                place(s, f, ss, sx, y + sub_drop(scale), out)?;
+                place(s, f, ss, sx, y + sub_drop(scale), span, out)?;
             }
         }
         Node::Under { base, sub } => {
             let b = measure(base, f, scale)?;
             let s = measure(sub, f, scale * SCRIPT_SCALE)?;
             let m = measure(node, f, scale)?;
-            place(base, f, scale, x + (m.w - b.w) / 2.0, y, out)?;
+            place(base, f, scale, x + (m.w - b.w) / 2.0, y, span, out)?;
             let sy = y + b.desc + 0.06 * scale + s.asc;
-            place(sub, f, scale * SCRIPT_SCALE, x + (m.w - s.w) / 2.0, sy, out)?;
+            place(sub, f, scale * SCRIPT_SCALE, x + (m.w - s.w) / 2.0, sy, span, out)?;
         }
         Node::Delim { open, body, close } => {
             let b = measure(body, f, scale)?;
             let mut pen = x;
             if let Some(ch) = open {
                 let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
-                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g });
+                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g, span: (span.0, span.0.saturating_add(1).min(span.1)), italic: false });
                 pen += f.adv(*ch, g)?;
             }
-            place(body, f, scale, pen, y, out)?;
+            place(body, f, scale, pen, y, span, out)?;
             pen += b.w;
             if let Some(ch) = close {
                 let g = delim_scale(f, *ch, scale, b.asc + b.desc)?;
-                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g });
+                out.glyphs.push(Glyph { ch: *ch, x: pen, y, scale: g, span: (span.1.saturating_sub(1).max(span.0), span.1), italic: false });
             }
         }
     }
@@ -442,12 +642,12 @@ fn subscript_digit(c: char) -> Option<char> {
 /// not as a bare radical's body. Explicit groups (delimiters, braced
 /// stretches, function calls) are not word heads.
 fn bare_word(node: &Node) -> bool {
-    match node {
+    match peel(node) {
         Node::Run(chars) => chars.len() > 1 && chars.iter().all(|c| c.is_ascii_alphabetic()),
         Node::Script { base, .. } => bare_word(base),
         Node::Seq(items) => {
             // A function call (`sin(x)`, `log_2(x)`) is one factor already.
-            let func_call = items.len() == 2 && matches!(items[1].cls, Cls::Ord) && matches!(&items[1].node, Node::Delim { open: Some('('), .. });
+            let func_call = items.len() == 2 && matches!(items[1].cls, Cls::Ord) && matches!(peel(&items[1].node), Node::Delim { open: Some('('), .. });
             if func_call {
                 return false;
             }
@@ -459,6 +659,7 @@ fn bare_word(node: &Node) -> bool {
         }
         Node::Under { base, .. } => bare_word(base),
         Node::Frac(..) | Node::Sqrt { .. } | Node::Delim { .. } => false,
+        Node::Span(..) => unreachable!("peeled above"),
     }
 }
 
@@ -552,11 +753,12 @@ impl Parser {
             if self.stopped(stops) {
                 break;
             }
+            let tok_start = self.at;
             let c = self.peek()?;
             // Operators written as commands bind between factors.
             if c == '\\' {
                 if let Some((node, cls)) = self.command_op()? {
-                    items.push(Item { node, cls });
+                    items.push(Item { node: Node::Span(Box::new(node), (tok_start, self.at)), cls });
                     operand = matches!(cls, Cls::Bin | Cls::Rel);
                     continue;
                 }
@@ -567,49 +769,50 @@ impl Parser {
                 }
                 if c == '+' {
                     self.at += 1;
-                    items.push(Item { node: run_str("+"), cls: Cls::Tight });
+                    items.push(Item { node: Node::Span(Box::new(run_str("+")), (tok_start, self.at)), cls: Cls::Tight });
                     continue;
                 }
                 if matches!(c, '-' | '−' | '–') {
                     self.at += 1;
-                    items.push(Item { node: run_str("−"), cls: Cls::Tight });
+                    items.push(Item { node: Node::Span(Box::new(run_str("−")), (tok_start, self.at)), cls: Cls::Tight });
                     continue;
                 }
                 if self.relation().is_some() {
                     return None;
                 }
             } else if let Some(rel) = self.relation() {
-                items.push(Item { node: run_str(rel), cls: Cls::Rel });
+                items.push(Item { node: Node::Span(Box::new(run_str(rel)), (tok_start, self.at)), cls: Cls::Rel });
                 operand = true;
                 continue;
             }
             match c {
                 '+' if !operand => {
                     self.at += 1;
-                    items.push(Item { node: run_str("+"), cls: Cls::Bin });
+                    items.push(Item { node: Node::Span(Box::new(run_str("+")), (tok_start, self.at)), cls: Cls::Bin });
                     operand = true;
                 }
                 '-' | '−' | '–' if !operand => {
                     self.at += 1;
-                    items.push(Item { node: run_str("−"), cls: Cls::Bin });
+                    items.push(Item { node: Node::Span(Box::new(run_str("−")), (tok_start, self.at)), cls: Cls::Bin });
                     operand = true;
                 }
                 '×' | '*' => {
                     self.at += 1;
-                    items.push(Item { node: run_str("×"), cls: Cls::Bin });
+                    items.push(Item { node: Node::Span(Box::new(run_str("×")), (tok_start, self.at)), cls: Cls::Bin });
                     operand = true;
                 }
                 '·' => {
                     self.at += 1;
-                    items.push(Item { node: run_str("·"), cls: Cls::Bin });
+                    items.push(Item { node: Node::Span(Box::new(run_str("·")), (tok_start, self.at)), cls: Cls::Bin });
                     operand = true;
                 }
                 '÷' => {
                     self.at += 1;
-                    items.push(Item { node: run_str("÷"), cls: Cls::Bin });
+                    items.push(Item { node: Node::Span(Box::new(run_str("÷")), (tok_start, self.at)), cls: Cls::Bin });
                     operand = true;
                 }
                 '/' if !operand => {
+                    let slash_start = self.at;
                     self.at += 1;
                     let mut num = Vec::new();
                     // Units pop with their number, as the unit lane reads
@@ -633,7 +836,7 @@ impl Parser {
                     // Refuse. A prose word before an ordinary numerator
                     // (`sequence 1/n`) is fine: the bar starts after it.
                     if matches!(items.last().map(|i| &i.cls), Some(Cls::Text))
-                        && matches!(num.first().map(|i| &i.node), Some(Node::Delim { open: Some('('), .. }))
+                        && matches!(num.first().map(|i| peel(&i.node)), Some(Node::Delim { open: Some('('), .. }))
                     {
                         return None;
                     }
@@ -646,14 +849,15 @@ impl Parser {
                     // checker's own `x` and `e` are the exceptions: there
                     // a following group is an implicit product.
                     self.space();
+                    let sign_start = self.at;
                     let sign = match self.peek() {
                         Some('+') => {
                             self.at += 1;
-                            Some(run_str("+"))
+                            Some(Node::Span(Box::new(run_str("+")), (sign_start, self.at)))
                         }
                         Some('-' | '−' | '–') => {
                             self.at += 1;
-                            Some(run_str("−"))
+                            Some(Node::Span(Box::new(run_str("−")), (sign_start, self.at)))
                         }
                         _ => None,
                     };
@@ -664,24 +868,30 @@ impl Parser {
                     if den_cls != Cls::Unit && bare_word(&den) {
                         return None;
                     }
-                    if matches!(&den, Node::Run(chars) if chars.len() == 1 && chars[0].is_ascii_alphabetic() && chars[0] != 'x' && chars[0] != 'e') && self.peek() == Some('(') {
+                    if matches!(peel(&den), Node::Run(chars) if chars.len() == 1 && chars[0].is_ascii_alphabetic() && chars[0] != 'x' && chars[0] != 'e') && self.peek() == Some('(') {
                         return None;
                     }
                     let den = match sign {
                         Some(s) => Node::Seq(vec![Item { node: s, cls: Cls::Tight }, Item { node: den, cls: Cls::Ord }]),
                         None => den,
                     };
-                    items.push(Item { node: Node::Frac(Box::new(Node::Seq(num)), Box::new(den)), cls: Cls::Ord });
+                    items.push(Item {
+                        node: Node::Span(
+                            Box::new(Node::Frac(Box::new(Node::Seq(num)), Box::new(den))),
+                            (slash_start, slash_start + 1),
+                        ),
+                        cls: Cls::Ord,
+                    });
                     operand = false;
                 }
                 ',' | ';' => {
                     self.at += 1;
-                    items.push(Item { node: run(&[c]), cls: Cls::Punct });
+                    items.push(Item { node: Node::Span(Box::new(run(&[c])), (tok_start, self.at)), cls: Cls::Punct });
                     operand = true;
                 }
                 ':' => {
                     self.at += 1;
-                    items.push(Item { node: run_str(":"), cls: Cls::Punct });
+                    items.push(Item { node: Node::Span(Box::new(run_str(":")), (tok_start, self.at)), cls: Cls::Punct });
                     operand = true;
                 }
                 ')' | ']' | '}' => return None,
@@ -805,68 +1015,76 @@ impl Parser {
                 '^' => {
                     // A second superscript on one base is a stack the
                     // checker refuses (`x^2^3`); refuse the layout too.
-                    if matches!(&base, Node::Script { sup: Some(_), .. }) {
+                    if matches!(peel(&base), Node::Script { sup: Some(_), .. }) {
                         return None;
                     }
                     self.at += 1;
-                    let sup = self.script(ScriptKind::Sup)?;
+                    let sup_start = self.at;
+                    let sup = Node::Span(Box::new(self.script(ScriptKind::Sup)?), (sup_start, self.at));
                     base = match base {
                         Node::Script { base: b, sup: None, sub } => Node::Script { base: b, sup: Some(Box::new(sup)), sub },
                         other => Node::Script { base: Box::new(other), sup: Some(Box::new(sup)), sub: None },
                     };
                 }
                 '_' => {
-                    if matches!(&base, Node::Script { sub: Some(_), .. }) {
+                    if matches!(peel(&base), Node::Script { sub: Some(_), .. }) {
                         return None;
                     }
                     self.at += 1;
-                    let sub = self.script(ScriptKind::Sub)?;
+                    let sub_start = self.at;
+                    let sub = Node::Span(Box::new(self.script(ScriptKind::Sub)?), (sub_start, self.at));
                     base = match base {
                         Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(sub)) },
                         other => Node::Script { base: Box::new(other), sup: None, sub: Some(Box::new(sub)) },
                     };
                 }
                 '\'' | '′' => {
+                    let p_start = self.at;
                     let mut primes = Vec::new();
                     while matches!(self.peek(), Some('\'' | '′')) {
                         primes.push('′');
                         self.at += 1;
                     }
-                    base = Node::Script { base: Box::new(base), sup: Some(Box::new(run(&primes))), sub: None };
+                    base = Node::Script { base: Box::new(base), sup: Some(Box::new(Node::Span(Box::new(run(&primes)), (p_start, self.at)))), sub: None };
                 }
                 '%' | '°' => {
+                    let p_start = self.at;
                     let c = self.bump()?;
                     base = Node::Seq(vec![
                         Item { node: base, cls: Cls::Ord },
-                        Item { node: run(&[c]), cls: Cls::Tight },
+                        Item { node: Node::Span(Box::new(run(&[c])), (p_start, self.at)), cls: Cls::Tight },
                     ]);
                 }
                 // A factorial mark, unless it begins `!=`.
                 '!' if self.peek_at(1) != Some('=') => {
+                    let p_start = self.at;
                     self.at += 1;
                     base = Node::Seq(vec![
                         Item { node: base, cls: Cls::Ord },
-                        Item { node: run_str("!"), cls: Cls::Tight },
+                        Item { node: Node::Span(Box::new(run_str("!")), (p_start, self.at)), cls: Cls::Tight },
                     ]);
                 }
                 c if superscript_digit(c).is_some() => {
-                    if matches!(&base, Node::Script { sup: Some(_), .. }) {
+                    if matches!(peel(&base), Node::Script { sup: Some(_), .. }) {
                         return None;
                     }
+                    let d_start = self.at;
                     let mut digits = Vec::new();
                     while let Some(d) = self.peek().and_then(superscript_digit) {
                         digits.push(d);
                         self.at += 1;
                     }
+                    let sup_node = Node::Span(Box::new(run(&digits)), (d_start, self.at));
                     base = match base {
-                        Node::Script { base: b, sup: None, sub } => Node::Script { base: b, sup: Some(Box::new(run(&digits))), sub },
-                        other => Node::Script { base: Box::new(other), sup: Some(Box::new(run(&digits))), sub: None },
+                        Node::Script { base: b, sup: None, sub } => Node::Script { base: b, sup: Some(Box::new(sup_node)), sub },
+                        other => Node::Script { base: Box::new(other), sup: Some(Box::new(sup_node)), sub: None },
                     };
                 }
                 c if subscript_digit(c).is_some() => {
-                    if matches!(&base, Node::Script { sub: Some(_), .. }) {
+                    if matches!(peel(&base), Node::Script { sub: Some(_), .. }) {
                         return None;
                     }
+                    let d_start = self.at;
                     let mut digits = Vec::new();
                     while let Some(d) = self.peek().and_then(subscript_digit) {
                         digits.push(d);
@@ -877,9 +1095,10 @@ impl Parser {
                     if digits.len() > 1 {
                         return None;
                     }
+                    let sub_node = Node::Span(Box::new(run(&digits)), (d_start, self.at));
                     base = match base {
-                        Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(run(&digits))) },
-                        other => Node::Script { base: Box::new(other), sup: None, sub: Some(Box::new(run(&digits))) },
+                        Node::Script { base: b, sup, sub: None } => Node::Script { base: b, sup, sub: Some(Box::new(sub_node)) },
+                        other => Node::Script { base: Box::new(other), sup: None, sub: Some(Box::new(sub_node)) },
                     };
                 }
                 _ => {
@@ -1206,17 +1425,20 @@ impl Parser {
 
     /// A function name with its argument group, when one follows directly.
     fn function(&mut self, name: &str, cls: Cls) -> Option<(Node, Cls)> {
-        let mut node = run_str(name);
+        let name_len = name.chars().count();
+        let name_start = self.at.saturating_sub(name_len);
+        let mut node = Node::Span(Box::new(run_str(name)), (name_start, self.at));
         let save = self.at;
         self.space();
         if matches!(name, "sin" | "cos" | "tan") && self.inverse_marker() {
             // Only the inverse reading, and only with its `(...)`
             // argument, exactly where the checker reads it so.
+            let inv_span = (save, self.at);
             self.space();
             if self.peek() != Some('(') {
                 return None;
             }
-            node = Node::Script { base: Box::new(node), sup: Some(Box::new(run_str("−1"))), sub: None };
+            node = Node::Script { base: Box::new(node), sup: Some(Box::new(Node::Span(Box::new(run_str("−1")), inv_span))), sub: None };
         } else if self.peek() == Some('^') && name != "log" {
             if matches!(name, "asin" | "acos" | "atan" | "arcsin" | "arccos" | "arctan") {
                 return None;
@@ -1232,11 +1454,13 @@ impl Parser {
                 self.at = at;
             }
             self.at += 1;
-            let sup = self.script(ScriptKind::Sup)?;
+            let sup_start = self.at;
+            let sup = Node::Span(Box::new(self.script(ScriptKind::Sup)?), (sup_start, self.at));
             node = Node::Script { base: Box::new(node), sup: Some(Box::new(sup)), sub: None };
         } else if self.peek() == Some('_') && name == "log" {
             self.at += 1;
-            let sub = self.script(ScriptKind::LogSub)?;
+            let sub_start = self.at;
+            let sub = Node::Span(Box::new(self.script(ScriptKind::LogSub)?), (sub_start, self.at));
             node = Node::Script { base: Box::new(node), sup: None, sub: Some(Box::new(sub)) };
         } else {
             self.at = save;
@@ -1251,7 +1475,16 @@ impl Parser {
 
     fn primary(&mut self) -> Option<(Node, Cls)> {
         self.enter()?;
-        let out = self.primary_inner();
+        self.space();
+        let start = self.at;
+        let out = self.primary_inner().map(|(node, cls)| {
+            let node = if matches!(peel(&node), Node::Run(_) | Node::Delim { .. } | Node::Sqrt { .. }) && !matches!(node, Node::Span(..)) {
+                Node::Span(Box::new(node), (start, self.at))
+            } else {
+                node
+            };
+            (node, cls)
+        });
         self.leave();
         out
     }
@@ -1441,6 +1674,7 @@ impl Parser {
     /// A command argument: a braced stretch or one written token.
     fn tex_arg(&mut self) -> Option<Node> {
         self.space();
+        let start = self.at;
         match self.peek()? {
             '{' => {
                 self.at += 1;
@@ -1450,17 +1684,20 @@ impl Parser {
                 }
                 Some(body)
             }
-            c if c.is_ascii_digit() || c == '.' => Some(run_str(&self.number()?)),
+            c if c.is_ascii_digit() || c == '.' => {
+                let n = self.number()?;
+                Some(Node::Span(Box::new(run_str(&n)), (start, self.at)))
+            }
             'π' => {
                 self.at += 1;
-                Some(run_str("π"))
+                Some(Node::Span(Box::new(run_str("π")), (start, self.at)))
             }
             c if c.is_ascii_alphabetic() => {
                 let w = self.word();
                 match w.as_str() {
-                    "pi" => Some(run_str("π")),
-                    "inf" | "infinity" => Some(run_str("∞")),
-                    _ if w.chars().count() == 1 => Some(run_str(&w)),
+                    "pi" => Some(Node::Span(Box::new(run_str("π")), (start, self.at))),
+                    "inf" | "infinity" => Some(Node::Span(Box::new(run_str("∞")), (start, self.at))),
+                    _ if w.chars().count() == 1 => Some(Node::Span(Box::new(run_str(&w)), (start, self.at))),
                     _ => None,
                 }
             }
@@ -1494,6 +1731,29 @@ mod tests {
         assert_eq!(chars(&lay("1.5y")), "1.5y");
         assert_eq!(chars(&lay("−3")), "−3");
         assert_eq!(chars(&lay("-3")), "−3");
+    }
+
+    #[test]
+    fn wrong_glyph_spans_stay_tight_for_delimiters_bars_and_whitespace() {
+        // Parentheses carry their own single-char spans (never default 0..0).
+        let l = lay("2(x+3)=14");
+        let open = l.glyphs.iter().find(|g| g.ch == '(').unwrap();
+        let close = l.glyphs.iter().find(|g| g.ch == ')').unwrap();
+        assert_eq!(open.span, (1, 2));
+        assert_eq!(close.span, (5, 6));
+
+        // Fraction slash bar carries the `/` character span.
+        let fl = lay("2x/3");
+        assert_eq!(fl.rules.len(), 1);
+        assert_eq!(fl.rules[0].span, (2, 3));
+
+        // Insignificant spaces never inflate minimal_diff_spans across unchanged terms.
+        let (ws, gs) = minimal_diff_spans("2x + 3 = 15", "2x+3=14");
+        assert_eq!(ws, Some((10, 11)));
+        assert_eq!(gs, Some((6, 7)));
+
+        // Whitespace-only difference yields no highlight span.
+        assert_eq!(minimal_diff_spans("2x + 3 = 14", "2x+3=14"), (None, None));
     }
 
     #[test]
@@ -1701,7 +1961,6 @@ mod tests {
             "sqrt",
             "sqrt(x",
             "\\alpha",
-            "θ=1",
             "x = = 3",
             "((x)",
             "x + * 2",
@@ -1715,7 +1974,7 @@ mod tests {
     use crate::math::{parse as checker_parse, Expr};
 
     fn run_text(node: &Node) -> Option<String> {
-        if let Node::Run(chars) = node {
+        if let Node::Run(chars) = peel(node) {
             Some(chars.iter().collect())
         } else {
             None
@@ -1731,7 +1990,7 @@ mod tests {
 
     /// A superscript that is one signed number, as the checker reads `x^-2`.
     fn script_number_sexp(node: &Node) -> Option<String> {
-        match node {
+        match peel(node) {
             Node::Run(_) => run_text(node).and_then(|t| number_sexp(&t)),
             Node::Seq(items) if items.len() == 2 && matches!(items[0].cls, Cls::Tight) => {
                 let sign = run_text(&items[0].node)?;
@@ -1747,7 +2006,7 @@ mod tests {
 
     fn func_name(node: &Node) -> Option<String> {
         const FUNCS: [&str; 9] = ["sin", "cos", "tan", "sec", "csc", "cot", "ln", "exp", "log"];
-        match node {
+        match peel(node) {
             Node::Run(_) => {
                 let t = run_text(node)?;
                 match t.as_str() {
@@ -1770,7 +2029,7 @@ mod tests {
     }
 
     fn mt_sexp(node: &Node) -> String {
-        match node {
+        match peel(node) {
             Node::Run(_) => {
                 let t = run_text(node).unwrap();
                 number_sexp(&t).unwrap_or(t)
@@ -1792,6 +2051,7 @@ mod tests {
             }
             Node::Under { base, sub } => format!("(under {} {})", mt_sexp(base), mt_sexp(sub)),
             Node::Delim { body, .. } => mt_sexp(body),
+            Node::Span(..) => unreachable!("peeled above"),
         }
     }
 
@@ -2122,5 +2382,24 @@ mod tests {
         assert!(left_bar.x2 < right_bar.x1, "d/dx sits strictly left of sin(x)/x");
         let t = Text::default();
         assert!(layout(r"\fraction{d}{dx}", &t).is_none(), "alphabetic continuation after \\frac must refuse");
+    }
+
+    #[test]
+    fn glyph_spans_track_exact_char_offsets_and_minimal_diffs() {
+        let l = lay("2x+6=14");
+        let plus = glyph(&l, '+');
+        assert_eq!(plus.span, (2, 3));
+        assert_eq!(glyph(&l, '6').span, (3, 4));
+        assert_eq!(glyph(&l, '1').span, (5, 6));
+        assert_eq!(glyph(&l, '4').span, (6, 7));
+
+        // Leading whitespace shifts glyph spans to match the original string.
+        let padded = lay("  2x=8");
+        assert_eq!(glyph(&padded, '8').span, (5, 6));
+
+        // Minimal diff finds only the changed characters.
+        assert_eq!(minimal_diff_spans("2x+6=14", "2x-6=14"), (Some((2, 3)), Some((2, 3))));
+        assert_eq!(minimal_diff_spans("2x=10", "2x=8"), (Some((3, 5)), Some((3, 4))));
+        assert_eq!(minimal_diff_spans("x=4", "x=4"), (None, None));
     }
 }

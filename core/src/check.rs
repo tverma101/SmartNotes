@@ -12,7 +12,7 @@ use crate::math::{
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
     is_radical_claim,
     is_vector_claim, is_matrix_claim, coord_claim, is_coord_value_claim, complex_claim,
-    is_complex_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
+    is_complex_claim, is_mat172_claim, mat172_claim, method_claim, multivar_claim, vector_claim, matrix_claim, DivisionCheck,
     MethodCheck,
     is_limit, is_one_sided_unit_line, is_percent_claim, is_series_claim, is_stats_claim,
     is_taylor_claim, is_trig_claim, is_unit_claim, percent_claim,
@@ -176,6 +176,7 @@ const COMPLEX: u32 = 1 << 23;
 const RADICAL: u32 = 1 << 24;
 const CONSTANT: u32 = 1 << 25;
 const PERCENT: u32 = 1 << 26;
+const MAT172: u32 = 1 << 27;
 fn line_flags(line: &str) -> u32 {
     let mut flags = 0;
     for (bit, found) in [
@@ -200,6 +201,7 @@ fn line_flags(line: &str) -> u32 {
         (BOUNDED, is_bounded_trig_equation(line)),
         (TRIG, is_trig_claim(line)),
         (COMPLEX, is_complex_claim(line)),
+        (MAT172, is_mat172_claim(line)),
         (RADICAL, is_radical_claim(line)),
         (CONSTANT, is_constant_claim(line)),
         (PERCENT, is_percent_claim(line)),
@@ -400,6 +402,11 @@ fn check_named_with_deps(
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
+    // Consecutive linear equations in general single-letter variables (e.g.
+    // `A + B = 0`, `A - B = 1` from partial fractions or physics).
+    let mut any_system_premises: Vec<usize> = Vec::new();
+    // Multi-step partial-fraction decomposition context (`1/(x^2-1) = A/(x-1)+B/(x+1)`).
+    let mut partial_ctx: Option<(usize, crate::math::PartialContext)> = None;
     // One explicit data list may serve every statistics claim in this
     // box or question, before or after the declaration line.
     let stats_scope = StatsScope::new(lines);
@@ -989,6 +996,24 @@ fn check_named_with_deps(
             states.push(state);
             continue;
         }
+        // A Wake Tech MAT-172 self-contained claim is judged on its own and
+        // neither supplies nor breaks algebra context.
+        if flags & MAT172 != 0 {
+            bounded = None;
+            bounded_root = None;
+            let state = cached_line(&mut cache, line, |line| match mat172_claim(line) {
+                Ok(MethodCheck::Right) => LineState::Proven,
+                Ok(MethodCheck::Wrong { evidence }) => LineState::Wrong {
+                    counterexample: Counterexample::integral(evidence),
+                },
+                Err(error) => LineState::Unsupported(error),
+            });
+            if matches!(state, LineState::Wrong { .. }) {
+                deps[i] = Some(Vec::new());
+            }
+            states.push(state);
+            continue;
+        }
         // A constant radical or exact constant claim, such as
         // `sqrt(2) = 1.414`, `ln(2) + ln(3) = ln(6)` or `pi*3^2 = 9pi`, is a
         // self-contained exercise too: it names no variable, so it is judged
@@ -1014,6 +1039,92 @@ fn check_named_with_deps(
         // a limit first does on the main checker. Transparent over-budget
         // context lines (grey Overflow above) count as context here too;
         // an over-budget set claim does not, as within budget.
+        // Multi-step partial-fraction decomposition: once a parametric setup
+        // line (`1/(x^2-1) = A/(x-1) + B/(x+1)`) starts the derivation, each
+        // subsequent line is checked exactly as:
+        //   1. An equivalent cleared-denominator / expanded identity in `x, A, B, ...`
+        //   2. A coefficient-matching or cover-up equation in `A, B, ...`
+        //   3. The final parameter-free rational identity matching the original LHS
+        if let Some((ctx_at, ref pctx)) = partial_ctx.clone() {
+            if let Some(mut next_ctx) = crate::math::parse_partial_context(line, Some(pctx.params())) {
+                match pctx.same_identity(&next_ctx) {
+                    Ok(true) => {
+                        states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                        next_ctx.preserve_origin(pctx);
+                        partial_ctx = Some((i, next_ctx));
+                        root = None;
+                        continue;
+                    }
+                    Ok(false) => {
+                        let counterexample = Counterexample::identity(crate::math::Rational::ZERO);
+                        if let Some(r) = root {
+                            deps[i] = Some(vec![ctx_at, r]);
+                            states.push(LineState::Carried { root: r, counterexample });
+                        } else {
+                            deps[i] = Some(vec![ctx_at]);
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        states.push(LineState::Unsupported(e));
+                        partial_ctx = None;
+                        last_proven = None;
+                        root = None;
+                        broken = true;
+                        continue;
+                    }
+                }
+            }
+            if let Some(step) = pctx.check_param_line(line) {
+                match step {
+                    Step::Right => {
+                        states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                        root = None;
+                    }
+                    Step::Wrong { counterexample } => {
+                        if let Some(r) = root {
+                            deps[i] = Some(vec![ctx_at, r]);
+                            states.push(LineState::Carried { root: r, counterexample });
+                        } else {
+                            deps[i] = Some(vec![ctx_at]);
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                    Step::Unsupported(e) => {
+                        states.push(LineState::Unsupported(e));
+                    }
+                }
+                continue;
+            }
+            if let Some(step) = pctx.check_final_line(line) {
+                match step {
+                    Step::Right => {
+                        states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
+                        partial_ctx = None;
+                        root = None;
+                    }
+                    Step::Wrong { counterexample } => {
+                        if let Some(r) = root {
+                            deps[i] = Some(vec![ctx_at, r]);
+                            states.push(LineState::Carried { root: r, counterexample });
+                        } else {
+                            deps[i] = Some(vec![ctx_at]);
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                    Step::Unsupported(e) => {
+                        states.push(LineState::Unsupported(e));
+                    }
+                }
+                continue;
+            }
+            // Any unrelated line leaves the partial-fraction context cleanly.
+            partial_ctx = None;
+        }
         if last_proven.is_none()
             && !broken
             && !premise_taken
@@ -1025,6 +1136,12 @@ fn check_named_with_deps(
                     )
             })
         {
+            if let Some(pctx) = crate::math::parse_partial_context(line, None) {
+                states.push(LineState::Premise);
+                last_proven = Some(i);
+                partial_ctx = Some((i, pctx));
+                continue;
+            }
             match cached_step(&mut cache, line, line) {
                 Step::Right => {
                     states.push(LineState::Premise);
@@ -1033,9 +1150,19 @@ fn check_named_with_deps(
                     // of a consecutive-line system; later lines decide.
                     if crate::system::context(&[line]).is_ok() {
                         system_premises = vec![i];
+                    } else if crate::system::context_any(&[line]).is_ok() {
+                        any_system_premises = vec![i];
                     }
                 }
                 Step::Unsupported(e) => {
+                    if let Ok(sys) = crate::system::context_any(&[line]) {
+                        if sys.vars().len() >= 2 {
+                            states.push(LineState::Premise);
+                            last_proven = Some(i);
+                            any_system_premises = vec![i];
+                            continue;
+                        }
+                    }
                     states.push(LineState::Unsupported(e));
                     broken = true;
                 }
@@ -1159,6 +1286,85 @@ fn check_named_with_deps(
         }
         // Any line the pairwise checker handles ends the system run.
         system_premises.clear();
+        // General-letter linear system (e.g. `A + B = 0`, `A - B = 1`, `A = 1/2`, `B = -1/2`).
+        if !any_system_premises.is_empty() {
+            let premise_lines: Vec<&str> =
+                any_system_premises.iter().map(|&at| lines[at]).collect();
+            let handled = (|| -> Option<()> {
+                let ctx = crate::system::context_any(&premise_lines).ok()?;
+                let line_system = crate::system::parse_line_any(line).ok()?;
+                let mut vars: Vec<char> = ctx.vars().to_vec();
+                for name in line_system.vars() {
+                    if !vars.contains(name) {
+                        vars.push(*name);
+                    }
+                }
+                if !(2..=3).contains(&vars.len()) {
+                    return None;
+                }
+                let new_variable =
+                    line_system.vars().iter().any(|name| !ctx.vars().contains(name));
+                if new_variable {
+                    if root.is_some() {
+                        return None;
+                    }
+                    let mut joined = premise_lines.clone();
+                    joined.push(line);
+                    if crate::system::context_any(&joined).ok()?.is_inconsistent() {
+                        return None;
+                    }
+                    any_system_premises.push(i);
+                    states.push(LineState::Premise);
+                    return Some(());
+                }
+                let line_over = crate::system::over_any(line, ctx.vars()).ok()?;
+                let witness = crate::system::entails(&ctx, &line_over).ok()?;
+                if witness.is_some()
+                    && root.is_none()
+                    && !ctx.is_inconsistent()
+                    && !ctx.is_determined()
+                {
+                    let mut joined = premise_lines.clone();
+                    joined.push(line);
+                    if !crate::system::context_any(&joined).ok()?.is_inconsistent() {
+                        any_system_premises.push(i);
+                        states.push(LineState::Premise);
+                        return Some(());
+                    }
+                }
+                match witness {
+                    None => {
+                        states.push(if root.is_some() {
+                            LineState::Recovered
+                        } else {
+                            LineState::Proven
+                        });
+                        root = None;
+                    }
+                    Some(witness) => {
+                        let counterexample = Counterexample::point(witness);
+                        if let Some(root_at) = root {
+                            let mut used = any_system_premises.clone();
+                            used.push(root_at);
+                            deps[i] = Some(used);
+                            states.push(LineState::Carried {
+                                root: root_at,
+                                counterexample,
+                            });
+                        } else {
+                            deps[i] = Some(any_system_premises.clone());
+                            states.push(LineState::Wrong { counterexample });
+                            root = Some(i);
+                        }
+                    }
+                }
+                Some(())
+            })();
+            if handled.is_some() {
+                continue;
+            }
+        }
+        any_system_premises.clear();
         match cached_step(&mut cache, lines[last], line) {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
@@ -1240,9 +1446,82 @@ mod tests {
 
     #[test]
     fn a_correction_is_judged_against_the_last_proven_line() {
+        // A correction is judged against the last proven line.
         assert_eq!(
             check(&["2x+6=14", "2x=14", "2x=8", "x=4"]).lines,
             vec![LineState::Premise, wrong(7), LineState::Recovered, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn multi_step_partial_fractions_track_and_catch_wrong_steps() {
+        let deriv = check(&[
+            "1/(x^2 - 1) = A/(x - 1) + B/(x + 1)",
+            "1 = A(x + 1) + B(x - 1)",
+            "1 = (A + B)x + (A - B)",
+            "A + B = 0",
+            "A - B = 1",
+            "A = 1/2",
+            "B = -1/2",
+            "1/(x^2 - 1) = 1/(2(x - 1)) - 1/(2(x + 1))",
+        ]);
+        assert_eq!(
+            deriv.lines,
+            vec![
+                LineState::Premise,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+                LineState::Proven,
+            ]
+        );
+
+        let with_mistake = check(&[
+            "1/(x^2 - 1) = A/(x - 1) + B/(x + 1)",
+            "1 = A(x + 1) - B(x - 1)",
+            "1 = A(x + 1) + B(x - 1)",
+            "A = -1/2",
+            "A = 1/2",
+            "1/(x^2 - 1) = 1/(2(x - 1)) + 1/(2(x + 1))",
+        ]);
+        assert_eq!(with_mistake.lines[0], LineState::Premise);
+        assert!(matches!(with_mistake.lines[1], LineState::Wrong { .. }));
+        assert_eq!(with_mistake.lines[2], LineState::Recovered);
+        assert!(matches!(with_mistake.lines[3], LineState::Wrong { .. }));
+        assert_eq!(with_mistake.lines[4], LineState::Recovered);
+        assert!(matches!(with_mistake.lines[5], LineState::Wrong { .. }));
+
+        // General-letter linear system without setup line.
+        let sys = check(&["A + B = 0", "A - B = 1", "A = 1/2", "B = -1/2"]);
+        assert_eq!(
+            sys.lines,
+            vec![LineState::Premise, LineState::Premise, LineState::Proven, LineState::Proven]
+        );
+    }
+
+    #[test]
+    fn multi_step_polynomial_long_division_checks_steps_and_unicode_neq() {
+        let chain = check(&[
+            "(x^3 - 1)/(x - 1)",
+            "x^2 + (x^2 - 1)/(x - 1)",
+            "x^2 + x + (x - 1)/(x - 1)",
+        ]);
+        assert_eq!(chain.lines, vec![LineState::Premise, LineState::Proven, LineState::Proven]);
+
+        // Unicode `≠` in exclusion list works identically to ASCII `!=`.
+        let claim = check(&["quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x ≠ 1"]);
+        assert_eq!(claim.lines, vec![LineState::Proven]);
+
+        // Proved correction for a wrong polynomial division claim.
+        let fixed = crate::math::division_proved_correction(
+            "quotient of x^3 - 1 by x - 1 is x^2 + 3x + 1 remainder 0 for x != 1",
+        );
+        assert_eq!(
+            fixed.as_deref(),
+            Some("quotient of x^3 - 1 by x - 1 is x^2 + x + 1 remainder 0 for x != 1")
         );
     }
 

@@ -46,10 +46,12 @@ mod inequality;
 mod integrals;
 mod limit;
 mod long_division;
+mod mat172;
 mod matrices;
 mod methods;
 mod mixed_trig;
 mod multivar;
+mod partial_fractions;
 mod parser;
 mod percent;
 mod probability;
@@ -115,7 +117,13 @@ pub use self::discrete::{
     discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
     DiscreteScope,
 };
-pub use self::division::{claim as division_claim, is_claim as is_division_claim, DivisionCheck};
+pub use self::division::{
+    claim as division_claim, is_claim as is_division_claim,
+    proved_correction as division_proved_correction, DivisionCheck,
+};
+pub(crate) use self::partial_fractions::{
+    parse_context as parse_partial_context, PartialContext,
+};
 pub use self::matrices::{claim as matrix_claim, is_claim as is_matrix_claim};
 pub use self::methods::{claim as method_claim, is_claim as is_method_claim, MethodCheck};
 pub use self::evidence::MatrixEvidence;
@@ -126,6 +134,7 @@ pub use self::coord::{
     is_value_claim as is_coord_value_claim, step_pair as coord_step_pair,
 };
 pub use self::complex::{claim as complex_claim, is_claim as is_complex_claim};
+pub use self::mat172::{claim as mat172_claim, is_claim as is_mat172_claim};
 pub use self::evidence::CoordEvidence;
 pub use self::multivar::{
     check_identity as two_var_identity, claim as multivar_claim, is_claim as is_multivar_claim,

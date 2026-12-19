@@ -91,6 +91,13 @@ impl App {
             icon(l, glyph, b.x + 24.0, b.y + 24.0, 1.05, on_pick(on));
             spots.push((b, hit));
         }
+        if self.shelf.prefs.still {
+            x -= 50.0;
+            let b = rect(x, y + 8.0, 48.0, 48.0);
+            l.chosen(b.grow(-3.0), 12.0);
+            icon(l, LOCK, b.x + 24.0, b.y + 24.0, 0.9, on_pick(true));
+            spots.push((b, Hit::Set(crate::settings::Set::Still)));
+        }
 
         // The questions, as far as there's room.
         let room = ((x - 16.0 - 220.0) / 42.0).max(0.0) as usize;

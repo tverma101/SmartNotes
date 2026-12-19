@@ -165,13 +165,10 @@ impl App {
         };
         let Some(live) = live else { return };
         self.aid.starting();
-        let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
         self.live_ribbon = None;
         self.live = Some((p.id, live));
-        if !grab && self.shelf.prefs.hide {
-            self.chrome_at = None;
-            self.chrome.go(0.0, self.now, 0.16);
-        }
+        // Never hide the top bar during drawing; when hiding is enabled,
+        // only tuck the bottom dock if the stroke moves under it.
         if tool == Tool::Eraser {
             self.extend(p);
         }

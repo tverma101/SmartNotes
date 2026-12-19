@@ -97,7 +97,7 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     };
     let previous_numbers = numbers(previous);
     let mut best: Option<(u8, Repair)> = None;
-    for edit in edits(&chars, &previous_numbers, min_start) {
+    for edit in edits(&chars, &previous_numbers, min_start, !answer_only) {
         if edit.start < min_start {
             continue;
         }
@@ -193,7 +193,12 @@ fn clause_start(current: &str) -> Option<usize> {
     None
 }
 
-fn edits(chars: &[char], previous_numbers: &[i128], min_start: usize) -> Vec<Edit> {
+fn edits(
+    chars: &[char],
+    previous_numbers: &[i128],
+    min_start: usize,
+    allow_leading_neg: bool,
+) -> Vec<Edit> {
     let mut out = Vec::new();
     for (i, c) in chars.iter().enumerate() {
         if i < min_start {
@@ -204,11 +209,42 @@ fn edits(chars: &[char], previous_numbers: &[i128], min_start: usize) -> Vec<Edi
             '-' | '−' | '–' => Some("+"),
             '*' | '×' => Some("/"),
             '/' | '÷' => Some("*"),
+            '<' if allow_leading_neg => Some(">"),
+            '>' if allow_leading_neg => Some("<"),
+            '≤' if allow_leading_neg => Some("≥"),
+            '≥' if allow_leading_neg => Some("≤"),
             _ => None,
         };
         if let Some(r) = replacement {
             let kind = if "+-−–".contains(*c) { Kind::Sign } else { Kind::Operator };
             out.push(Edit::new(i, i + 1, r, kind, if kind == Kind::Sign { 0 } else { 1 }));
+        }
+        // Strict vs non-strict inequality flips (`<` <-> `<=`, `>` <-> `>=`) on algebra steps.
+        if allow_leading_neg {
+            if *c == '<' {
+                out.push(Edit::new(i, i + 1, "≤", Kind::Operator, 1));
+            } else if *c == '>' {
+                out.push(Edit::new(i, i + 1, "≥", Kind::Operator, 1));
+            } else if *c == '≤' {
+                out.push(Edit::new(i, i + 1, "<", Kind::Operator, 1));
+            } else if *c == '≥' {
+                out.push(Edit::new(i, i + 1, ">", Kind::Operator, 1));
+            }
+        }
+        // A missing leading minus sign before a letter or `(` (e.g. `-x` written `x`).
+        // Restricted to algebra step lines so self-contained interval clauses
+        // like `on x > 0` are never rewritten to `on -x > 0`.
+        if allow_leading_neg {
+            let at_term_start = i == min_start
+                || (i > min_start
+                    && chars[..i]
+                        .iter()
+                        .rev()
+                        .find(|ch| !ch.is_whitespace())
+                        .is_some_and(|ch| matches!(ch, '=' | '(' | '[' | '+' | '*' | '×' | '/' | '÷')));
+            if at_term_start && (c.is_ascii_alphabetic() || *c == '(') {
+                out.push(Edit::new(i, i + 1, format!("-{c}"), Kind::Sign, 1));
+            }
         }
         // A unary sign may just be in the way: prefer `cos(x)` over `+cos(x)`
         // when dropping it is proved. A binary sign keeps its replacement,
@@ -462,5 +498,17 @@ mod tests {
         let chars: Vec<char> = "2x+6=14".chars().collect();
         assert_eq!(numbers_in(&chars), [(0, 1), (3, 4), (5, 7)]);
         assert_eq!(apply(&chars, &Edit::new(3, 4, "8", Kind::Number, 6)), "2x+8=14");
+    }
+
+    #[test]
+    fn inequality_flip_and_missing_minus_repairs_are_proved() {
+        let r = repair("-2x < 6", "x < -3");
+        assert_eq!(r.kind, Kind::Operator);
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("<", ">"));
+        assert_eq!(r.apply("x < -3").as_deref(), Some("x > -3"));
+
+        let r = repair("-(x+1) = 2", "x+1 = 2");
+        let fixed = r.apply("x+1 = 2").expect("applies");
+        assert_eq!(check_step("-(x+1) = 2", &fixed), Step::Right);
     }
 }
