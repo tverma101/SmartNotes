@@ -2493,6 +2493,35 @@ fn pages_can_be_added_moved_copied_and_removed() {
 }
 
 #[test]
+fn the_wheel_scrolls_the_pages_panel_under_the_pointer() {
+    use smartnotes::model::{Note, Page};
+    let mut n = Note::blank(985, "many pages", smartnotes::theme::INK);
+    for _ in 0..8 {
+        n.pages.push(Page::default());
+    }
+    let mut d = desk_with_note(n);
+    d.app.tap(Hit::Panel);
+    d.wait(1.0);
+    assert!(d.app.panel, "the pages panel is open");
+    let camera = d.app.scene.camera;
+    let page = d.app.place(Hit::GoPage(1)).expect("page 2 is in the panel");
+    d.app.scroll(d.app.w - 40.0, 300.0, 0.0, -120.0);
+    d.wait(1.0);
+    assert_eq!(d.app.scene.camera, camera, "the page stays still under the wheel");
+    let moved = d.app.place(Hit::GoPage(1)).expect("page 2 is still in the panel");
+    assert!(moved[1] < page[1], "the panel scrolled up: {page:?} -> {moved:?}");
+}
+
+#[test]
+fn the_wheel_over_the_page_still_moves_it() {
+    let mut d = Desk::new();
+    let before = d.app.scene.camera;
+    d.app.scroll(600.0, 375.0, 0.0, -120.0);
+    d.wait(0.5);
+    assert!(d.app.scene.camera.y < before.y, "the page moved up");
+}
+
+#[test]
 fn a_note_always_has_a_page() {
     let mut d = Desk::new();
     d.app.tap(Hit::PageGone(0));
@@ -3173,6 +3202,28 @@ fn on_a_small_screen_the_drawer_covers_the_notes_until_tapped_away() {
     assert_eq!(d.app.screen, Screen::Library);
     d.tap(500.0, 250.0);
     assert_ne!(d.app.screen, Screen::Library);
+}
+
+#[test]
+fn the_wheel_scrolls_the_library_sidebar_under_the_pointer() {
+    let mut d = Desk::with(|a| {
+        for k in 0..20 {
+            a.shelf.folders.push(smartnotes::store::Folder {
+                id: 500 + k,
+                name: format!("Folder {k}"),
+                color: smartnotes::theme::INK,
+                parent: None,
+            });
+        }
+        a.go_home();
+    });
+    let row = d.app.place(Hit::Section(Section::Folder(500))).expect("the first folder row");
+    let card = d.app.place(Hit::Card(0)).expect("a note card");
+    d.app.scroll(40.0, 400.0, 0.0, -120.0);
+    d.wait(1.0);
+    let moved = d.app.place(Hit::Section(Section::Folder(500))).expect("the first folder row is still drawn");
+    assert!(moved[1] < row[1], "the sidebar scrolled up: {row:?} -> {moved:?}");
+    assert_eq!(d.app.place(Hit::Card(0)), Some(card), "the notes grid stays still");
 }
 
 // ---- keeping things ----
@@ -4532,7 +4583,7 @@ fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
     assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(BUILT_IN)]);
     // Scroll to the foot of the page and write past its bottom edge. The
     // stroke's middle stays on page one, but its end crosses into page two.
-    d.app.scroll(0.0, -1800.0);
+    d.app.scroll(600.0, 375.0, 0.0, -1800.0);
     d.wait(0.1);
     let (a, b) = (screen(&d, 150.0, 1390.0), screen(&d, 150.0, 1550.0));
     d.drag(Kind::Pen, a, b);
@@ -10399,7 +10450,7 @@ fn ink_revealed_by_scrolling_shows_without_an_edit() {
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "near stroke is built at fit");
     assert!(!ink_near(&d.app, 1390.0, 1450.0), "far stroke starts culled");
-    d.app.scroll(0.0, -800.0);
+    d.app.scroll(600.0, 375.0, 0.0, -800.0);
     d.wait(1.0);
     assert!(ink_near(&d.app, 1390.0, 1450.0), "far stroke appears after scrolling, with no ink edit");
     assert_eq!(d.app.wake(), None, "settled again after the scroll");
@@ -10639,11 +10690,11 @@ fn ink_between_two_jumps_reappears() {
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "top stroke is built at fit");
     assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke starts culled");
-    d.app.scroll(0.0, -2600.0);
+    d.app.scroll(600.0, 375.0, 0.0, -2600.0);
     d.wait(1.0);
     assert!(ink_near(&d.app, 3190.0, 3240.0), "bottom stroke appears after the jump");
     assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke is not in view after the jump");
-    d.app.scroll(0.0, 1400.0);
+    d.app.scroll(600.0, 375.0, 0.0, 1400.0);
     d.wait(1.0);
     assert!(ink_near(&d.app, 1590.0, 1640.0), "middle stroke reappears when scrolled back to, with no edit");
     assert_eq!(d.app.wake(), None, "settled again after the jumps");
@@ -10680,7 +10731,7 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
             0 => {
                 let dx = (next() % 2401) as f32 - 1200.0;
                 let dy = (next() % 3201) as f32 - 1600.0;
-                d.app.scroll(dx, dy);
+                d.app.scroll(600.0, 375.0, dx, dy);
             }
             1 => {
                 let by = 0.55 + (next() % 140) as f32 / 100.0;
@@ -10688,7 +10739,7 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
             }
             _ => {
                 let dy = (next() % 801) as f32 - 400.0;
-                d.app.scroll(0.0, dy);
+                d.app.scroll(600.0, 375.0, 0.0, dy);
             }
         }
         d.wait(0.05);
@@ -10742,7 +10793,7 @@ fn revealed_ink_draws_under_later_strokes_it_crosses() {
     let first = |app: &App, c: smartnotes::theme::Rgba| app.scene.ink.shapes.iter().position(|s| s.fill == c);
     assert!(first(&d.app, blue).is_some(), "the long stroke is built at fit");
     assert!(first(&d.app, red).is_none(), "the short stroke starts culled");
-    d.app.scroll(0.0, -800.0);
+    d.app.scroll(600.0, 375.0, 0.0, -800.0);
     d.wait(1.0);
     let r = first(&d.app, red).expect("the red stroke is revealed");
     let b = first(&d.app, blue).expect("the blue stroke is still built");

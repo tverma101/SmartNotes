@@ -1676,7 +1676,7 @@ impl App {
         if let Some((v, last)) = self.fling {
             let dt = (now - last).clamp(0.0, 0.05) as f32;
             let v = v.map(|v| v * (-4.0 * dt).exp());
-            self.slide(v[0] * dt, v[1] * dt);
+            self.glide_camera(v[0] * dt, v[1] * dt);
             self.fling = (v[0].hypot(v[1]) > 12.0).then_some((v, now));
         }
         self.dirty = false;
@@ -6244,29 +6244,36 @@ impl App {
 
     // ---- moving around ----
 
-    /// Scroll wheel and trackpad.
-    pub fn scroll(&mut self, dx: f32, dy: f32) {
+    /// Scroll wheel and trackpad at a pointer position. Whatever the pointer
+    /// is over scrolls: a panel, the library sidebar, or the page.
+    pub fn scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.stop_moving();
-        self.slide(dx, dy);
+        self.slide(x, y, dx, dy);
     }
 
-    fn slide(&mut self, dx: f32, dy: f32) {
+    fn slide(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.live_ribbon = None;
         self.dirty = true;
+        let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
-        } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
+        } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, (self.tall - self.h).max(0.0));
-        } else if self.panel && self.touches.down.first().is_some_and(|t| t.2 > self.w - PANEL) {
+        } else if self.panel && panel.has(x, y) {
             self.panel_y = (self.panel_y - dy).clamp(0.0, (self.panel_tall - self.h).max(0.0));
         } else {
-            self.camera.x += dx;
-            self.camera.y += dy;
-            self.dock.tuck.go(0.0, self.now, 0.22);
-            self.clamp();
+            self.glide_camera(dx, dy);
         }
+    }
+
+    /// Moves the page itself, for a fling after the fingers have lifted.
+    fn glide_camera(&mut self, dx: f32, dy: f32) {
+        self.camera.x += dx;
+        self.camera.y += dy;
+        self.dock.tuck.go(0.0, self.now, 0.22);
+        self.clamp();
     }
 
     pub fn zoom(&mut self, x: f32, y: f32, by: f32) {
@@ -6588,7 +6595,7 @@ impl App {
         let dist = (pts[0][0] - pts[1][0]).hypot(pts[0][1] - pts[1][1]).max(20.0);
         let by = dist / pr.start_dist.max(20.0);
         self.zoom(mid[0], mid[1], by);
-        self.scroll(mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
+        self.scroll(mid[0], mid[1], mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
     }
 
     fn touch_move(&mut self, p: &Pointer) {
@@ -6608,7 +6615,7 @@ impl App {
                 let dt = (now - t.last).max(0.004) as f32;
                 t.speed = [t.speed[0] * 0.6 + dx / dt * 0.4, t.speed[1] * 0.6 + dy / dt * 0.4];
                 t.last = now;
-                self.scroll(dx, dy);
+                self.scroll(p.x, p.y, dx, dy);
             }
             2 => {
                 let o = t.down[1 - i];
@@ -6677,7 +6684,7 @@ impl App {
                         let by = d((p.id, p.kind, p.x, p.y)) / d(was);
                         let mid = [(p.x + o.2) / 2.0, (p.y + o.3) / 2.0];
                         self.zoom(mid[0], mid[1], by);
-                        self.scroll(dx / 2.0, dy / 2.0);
+                        self.scroll(mid[0], mid[1], dx / 2.0, dy / 2.0);
                     }
                 }
             }
