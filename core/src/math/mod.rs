@@ -39,6 +39,7 @@ mod division;
 mod evidence;
 mod exact;
 mod exp_log;
+mod expected;
 mod givens;
 mod improper;
 mod inequality;
@@ -107,6 +108,7 @@ pub use self::check::{
 };
 pub use self::relation::{is_constant_claim, is_radical_claim};
 pub use self::derivative::{derivative_claim, is_derivative};
+pub use self::expected::proved_correction;
 pub use self::discrete::{
     discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
     DiscreteScope,
