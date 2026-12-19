@@ -404,8 +404,11 @@ pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
         Err(_) => return false,
     }
     // An uncommitted save of this note must go with it, or the next start
-    // would rename it into place and bring the deleted note back.
-    let _ = fs::remove_file(fresh(&note_file(dir, n.id)));
+    // would rename it into place and bring the deleted note back. Both the
+    // current name and the old writer's replaced-extension name.
+    let file = note_file(dir, n.id);
+    let _ = fs::remove_file(fresh(&file));
+    let _ = fs::remove_file(file.with_extension("new"));
     for id in pictures(n).into_iter().filter(|i| !kept_pictures.contains(i)) {
         let _ = fs::remove_file(asset(dir, id));
     }
@@ -1265,11 +1268,13 @@ mod tests {
         let dir = temp_folder("store-live-new");
         save_note(&dir, &Note::blank(5, "one", crate::theme::INK)).unwrap();
         save_shelf(&dir, &Shelf::default()).unwrap();
-        // A save that wrote and synced but never renamed (a crash, or a full
-        // disk) leaves the complete new version beside the old one.
-        fs::copy(dir.join("note-5.bin"), dir.join("note-5.bin.new")).unwrap();
+        // A save cut short (a full disk) leaves half a note beside the good
+        // one: if it were renamed into place it would not open at all.
+        let bytes = fs::read(dir.join("note-5.bin")).unwrap();
+        fs::write(dir.join("note-5.bin.new"), &bytes[..bytes.len() / 2]).unwrap();
         let (_, notes, _) = load(&dir).unwrap().unwrap();
         assert_eq!(notes.len(), 1, "the committed note is the one that counts");
+        assert_eq!(notes[0].name, "one", "the committed note was not replaced");
         assert!(!dir.join("note-5.bin.new").exists(), "the uncommitted copy is dropped, not kept");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1281,8 +1286,10 @@ mod tests {
         save_note(&dir, &n).unwrap();
         save_shelf(&dir, &Shelf::default()).unwrap();
         fs::copy(dir.join("note-5.bin"), dir.join("note-5.bin.new")).unwrap();
+        // The old writer replaced the extension instead of appending to it.
+        fs::copy(dir.join("note-5.bin"), dir.join("note-5.new")).unwrap();
         assert!(remove(&dir, &n, &[]));
-        // The next start must not read the leftover as the deleted note.
+        // The next start must not read either leftover as the deleted note.
         let (_, notes, _) = load(&dir).unwrap().unwrap();
         assert!(notes.is_empty(), "a deleted note came back from its .new");
         fs::remove_dir_all(dir).unwrap();
