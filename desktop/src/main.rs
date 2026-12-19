@@ -85,12 +85,16 @@ impl Shell {
                 let stem = if name.to_ascii_lowercase().ends_with(".pdf") { &name[..name.len() - 4] } else { &name };
                 let suggested = format!("{stem}.pdf");
                 let Some(destination) = FileDialog::new().set_title("Save worksheet as PDF").set_file_name(&suggested).add_filter("PDF", &["pdf"]).save_file() else {
+                    let _ = std::fs::remove_file(&source);
                     self.app.export_cancelled();
                     return;
                 };
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let result = files::save_pdf(&source, &destination);
+                    if result.is_ok() {
+                        let _ = std::fs::remove_file(&source);
+                    }
                     let _ = proxy.send_event(Event::PdfSaved { result });
                 });
             }
@@ -120,6 +124,9 @@ impl Shell {
 
 impl ApplicationHandler<Event> for Shell {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.out.is_some() {
+            return;
+        }
         let attrs = Window::default_attributes().with_title("SmartNotes").with_inner_size(LogicalSize::new(1200, 750));
         let window = Arc::new(el.create_window(attrs).expect("a window"));
         let size = window.inner_size();
@@ -171,6 +178,7 @@ impl ApplicationHandler<Event> for Shell {
         match e {
             WindowEvent::CloseRequested => {
                 self.app.save();
+                explainer::flush_saves();
                 el.exit();
             }
             WindowEvent::RedrawRequested => {
@@ -194,6 +202,19 @@ impl ApplicationHandler<Event> for Shell {
                     self.app.resize(s.width as f32 / d, s.height as f32 / d, d);
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some((screen, w)) = &mut self.out {
+                    let s = w.inner_size();
+                    let d = scale_factor as f32;
+                    screen.resize(s.width, s.height);
+                    self.app.resize(s.width as f32 / d, s.height as f32 / d, d);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(kind) = self.held.take() {
+                    self.point(kind, Phase::Cancel);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let d = self.app.scene.density as f64;
                 self.at = ((position.x / d) as f32, (position.y / d) as f32);
@@ -204,9 +225,14 @@ impl ApplicationHandler<Event> for Shell {
             WindowEvent::MouseInput { state, button, .. } => {
                 let kind = if button == MouseButton::Left { Kind::Mouse } else { Kind::Finger };
                 if state == ElementState::Pressed {
-                    self.held = Some(kind);
+                    if let Some(prev) = self.held.replace(kind) {
+                        if prev != kind {
+                            self.point(prev, Phase::Cancel);
+                        }
+                    }
                     self.point(kind, Phase::Down);
-                } else if self.held.take() == Some(kind) {
+                } else if self.held == Some(kind) {
+                    self.held = None;
                     self.point(kind, Phase::Up);
                 }
             }

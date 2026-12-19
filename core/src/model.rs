@@ -517,6 +517,14 @@ pub enum Undo {
     Completed(usize),
     /// One question's typeset-or-ink choice.
     Formatted(usize),
+    /// One question's premise and its cached verdicts (avoids cloning the whole note).
+    Premise {
+        question: usize,
+        premise: Option<Premise>,
+        line_states: Option<Vec<LineState>>,
+        line_texts: Option<Vec<String>>,
+        line_sigs: Option<crate::read::Sig>,
+    },
     All(Box<Content>),
 }
 
@@ -923,8 +931,60 @@ impl Note {
     // ---- changes ----
 
     pub fn record(&mut self, u: Undo) {
+        const MAX_UNDO: usize = 200;
+        const MAX_UNDO_ALL: usize = 16;
         self.done.push(u);
         self.undone.clear();
+        // Dropping from the oldest end of `done` preserves every newer undo
+        // step's item indices while bounding session RAM growth.
+        let all_count = self.done.iter().filter(|e| matches!(e, Undo::All(_))).count();
+        if all_count > MAX_UNDO_ALL {
+            if let Some(first_all) = self.done.iter().position(|e| matches!(e, Undo::All(_))) {
+                self.done.drain(0..=first_all);
+            }
+        }
+        if self.done.len() > MAX_UNDO {
+            let extra = self.done.len() - MAX_UNDO;
+            self.done.drain(0..extra);
+        }
+    }
+
+    /// Picture asset IDs referenced only inside this note's in-memory undo/redo
+    /// stacks, so deleting another note sharing those assets cannot yank them
+    /// out from under a pending Undo.
+    pub(crate) fn undo_pictures(&self) -> Vec<Id> {
+        let mut out = Vec::new();
+        for u in self.done.iter().chain(self.undone.iter()) {
+            match u {
+                Undo::All(c) => {
+                    for p in &c.pages {
+                        if let Some(id) = p.back {
+                            if id < crate::demo::BUILT_IN {
+                                out.push(id);
+                            }
+                        }
+                    }
+                    for i in &c.items {
+                        if let Body::Picture(id) = i.body {
+                            if id < crate::demo::BUILT_IN {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                Undo::Swap(pairs) => {
+                    for (_, item) in pairs {
+                        if let Body::Picture(id) = item.body {
+                            if id < crate::demo::BUILT_IN {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Puts an item on the page without an undo step.
@@ -1568,11 +1628,13 @@ impl Note {
         };
         let text = row.text.clone();
         let fingerprint = premise_hash(page_no, back, fingerprint_layer, region, &text);
-        let before = self.keep();
-        if let Some(question) = self.questions.get_mut(q) {
-            question.premise = Some(Premise { page: page_no, back, layer: fingerprint_layer, region, text, fingerprint });
-        }
-        self.record(Undo::All(Box::new(before)));
+        let old_premise = self.questions.get_mut(q).and_then(|question| {
+            question.premise.replace(Premise { page: page_no, back, layer: fingerprint_layer, region, text, fingerprint })
+        });
+        let line_states = self.line_states.get(&q).cloned();
+        let line_texts = self.line_texts.get(&q).cloned();
+        let line_sigs = self.line_sigs.get(&q).cloned();
+        self.record(Undo::Premise { question: q, premise: old_premise, line_states, line_texts, line_sigs });
         Ok(())
     }
 
@@ -1585,11 +1647,11 @@ impl Note {
         {
             return false;
         }
-        let before = self.keep();
-        if let Some(question) = self.questions.get_mut(q) {
-            question.premise = None;
-        }
-        self.record(Undo::All(Box::new(before)));
+        let old_premise = self.questions.get_mut(q).and_then(|question| question.premise.take());
+        let line_states = self.line_states.get(&q).cloned();
+        let line_texts = self.line_texts.get(&q).cloned();
+        let line_sigs = self.line_sigs.get(&q).cloned();
+        self.record(Undo::Premise { question: q, premise: old_premise, line_states, line_texts, line_sigs });
         true
     }
 
@@ -1678,6 +1740,22 @@ impl Note {
             Undo::Formatted(q) => {
                 if let Some(question) = self.questions.get_mut(*q) {
                     question.formatted ^= true;
+                }
+            }
+            Undo::Premise { question: q, premise, line_states, line_texts, line_sigs } => {
+                if let Some(question) = self.questions.get_mut(*q) {
+                    fn swap_map<V>(map: &mut HashMap<usize, V>, key: usize, slot: &mut Option<V>) {
+                        let prev = map.remove(&key);
+                        if let Some(val) = slot.take() {
+                            map.insert(key, val);
+                        }
+                        *slot = prev;
+                    }
+                    std::mem::swap(&mut question.premise, premise);
+                    swap_map(&mut self.line_states, *q, line_states);
+                    swap_map(&mut self.line_texts, *q, line_texts);
+                    swap_map(&mut self.line_sigs, *q, line_sigs);
+                    self.states_changed();
                 }
             }
             Undo::All(c) => {
@@ -2207,5 +2285,51 @@ mod tests {
         let n = Note::blank(1, "ÉCOLE", crate::theme::INK);
         assert!(n.mentions("École"), "a raw word is lowered by mentions itself");
         assert!(n.mentions("ÉCOLE"));
+    }
+
+    #[test]
+    fn undo_stack_is_bounded_and_premise_round_trips_without_full_snapshot() {
+        let mut n = Note::blank(1, "bounded", crate::theme::INK);
+        n.pages[0].back = Some(42);
+        n.pages[0].text = Some(PageText {
+            spans: vec![SpanText {
+                text: "2x = 8".into(),
+                region: crate::draw::rect(10.0, 10.0, 100.0, 24.0),
+            }],
+            fingerprint: 99,
+        });
+        n.questions.push(Question {
+            frame: crate::draw::rect(0.0, 0.0, 400.0, 200.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+        });
+        n.set_premise(0, 0).expect("set premise");
+        assert!(matches!(n.done.last(), Some(Undo::Premise { .. })), "set_premise uses lightweight Undo::Premise");
+        assert!(n.valid_premise(0).is_some());
+        assert!(n.undo());
+        assert!(n.valid_premise(0).is_none(), "undo removes premise");
+        assert!(n.redo());
+        assert!(n.valid_premise(0).is_some(), "redo restores premise");
+
+        // Record >200 steps and >16 full-note Undo::All snapshots; verify caps hold.
+        for _ in 0..25 {
+            n.arrange(&[Some(0)]);
+        }
+        let all_count = n.done.iter().filter(|u| matches!(u, Undo::All(_))).count();
+        assert!(all_count <= 16, "Undo::All count must stay capped, got {all_count}");
+
+        for k in 0..260 {
+            let item = Item::ink(
+                vec![Point { x: k as f32, y: 10.0, r: 2.0 }, Point { x: k as f32 + 2.0, y: 12.0, r: 2.0 }],
+                Nib::Ball,
+                crate::theme::INK,
+            );
+            n.place(item);
+        }
+        assert!(n.done.len() <= 200, "Undo stack depth must stay capped, got {}", n.done.len());
     }
 }

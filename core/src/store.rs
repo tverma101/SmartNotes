@@ -6,6 +6,7 @@ use crate::theme::Rgba;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::{fs, io};
 
 const VERSION: u8 = 6;
@@ -107,7 +108,7 @@ fn fresh(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_no_dir_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use io::Write;
     let fresh = fresh(path);
     let mut file = fs::File::create(&fresh)?;
@@ -117,11 +118,29 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()?;
     drop(file);
     fs::rename(&fresh, path)?;
+    Ok(())
+}
+
+/// Makes renames inside `dir` durable, where the platform allows.
+pub fn sync_dir(dir: &Path) {
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+}
+
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_no_dir_sync(path, bytes)?;
     if let Some(dir) = path.parent() {
-        // The rename itself is made durable too, where the platform allows.
-        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        sync_dir(dir);
     }
     Ok(())
+}
+
+fn png_readable(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else { return false };
+    let d = png::Decoder::new(io::BufReader::new(file));
+    let Ok(mut r) = d.read_info() else { return false };
+    let Some(size) = r.output_buffer_size() else { return false };
+    let mut buf = vec![0u8; size];
+    r.next_frame(&mut buf).is_ok()
 }
 
 /// A crash between writing a file and renaming it into place leaves the
@@ -132,6 +151,13 @@ fn recover_new(dir: &Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".new")) else { continue };
+        // Transient export and shell handoff temps are never primary note
+        // data; drop leftovers so an interrupted export cannot become a
+        // stray extensionless `export-*` file.
+        if stem.starts_with("export-") || stem.starts_with("ask-") {
+            let _ = fs::remove_file(e.path());
+            continue;
+        }
         // The writer used to replace the extension ("note-5.new") and now
         // appends to it ("note-5.bin.new"). Both are the same file.
         let old = if Path::new(stem).extension().is_some() {
@@ -149,6 +175,24 @@ fn recover_new(dir: &Path) {
         // opens, and kept as the last good copy while the file does not.
         if !old.exists() {
             let _ = fs::rename(e.path(), old);
+        } else if stem.starts_with("asset-") && stem.ends_with(".png") {
+            if png_readable(&old) {
+                let _ = fs::remove_file(e.path());
+            } else if png_readable(&e.path()) {
+                if set_aside(&old).is_ok() {
+                    let _ = fs::rename(e.path(), &old);
+                }
+            } else {
+                let _ = fs::remove_file(e.path());
+            }
+        } else if stem.starts_with("clip-") && stem.ends_with(".m4a") {
+            let old_len = fs::metadata(&old).map_or(0, |m| m.len());
+            let new_len = fs::metadata(e.path()).map_or(0, |m| m.len());
+            if old_len > 0 || new_len == 0 {
+                let _ = fs::remove_file(e.path());
+            } else if set_aside(&old).is_ok() {
+                let _ = fs::rename(e.path(), &old);
+            }
         }
     }
 }
@@ -306,7 +350,13 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
     }
     notes.sort_by_key(|n| n.id);
     let mut shelf = shelf.unwrap_or_default();
-    highest = highest.max(notes.last().map_or(0, |n| n.id)).min(MOST_IDS - 1);
+    let mut seen_folders = HashSet::new();
+    shelf.folders.retain(|f| seen_folders.insert(f.id));
+    let max_folder = shelf.folders.iter().map(|f| f.id).max().unwrap_or(0);
+    highest = highest
+        .max(notes.last().map_or(0, |n| n.id))
+        .max(max_folder)
+        .min(MOST_IDS - 1);
     shelf.next = shelf.next.min(MOST_IDS).max(highest + 1);
     Ok(Some((shelf, notes, complete)))
 }
@@ -361,9 +411,17 @@ impl Serialize for Save<'_> {
     }
 }
 
-pub fn save_note(dir: &Path, n: &Note) -> io::Result<()> {
+/// Saves a note file atomically without fsyncing the parent directory.
+/// Callers saving a batch of notes should follow up with [`sync_dir`].
+pub fn save_note_nosync_dir(dir: &Path, n: &Note) -> io::Result<()> {
     let bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
-    write(&note_file(dir, n.id), &bytes)
+    write_no_dir_sync(&note_file(dir, n.id), &bytes)
+}
+
+pub fn save_note(dir: &Path, n: &Note) -> io::Result<()> {
+    save_note_nosync_dir(dir, n)?;
+    sync_dir(dir);
+    Ok(())
 }
 
 fn pictures(n: &Note) -> Vec<Id> {
@@ -371,6 +429,12 @@ fn pictures(n: &Note) -> Vec<Id> {
     let on = n.items().iter().filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None });
     // Built-in pages have no file and keep their number.
     n.pages.iter().filter_map(|p| p.back).chain(on).filter(|&id| id < crate::demo::BUILT_IN).collect()
+}
+
+fn pictures_with_undo(n: &Note) -> impl Iterator<Item = Id> + '_ {
+    pictures(n)
+        .into_iter()
+        .chain(n.undo_pictures().into_iter().filter(|&id| id < crate::demo::BUILT_IN))
 }
 
 /// Deletes picture files in `dir` that no page or picture item of any
@@ -407,11 +471,12 @@ pub fn collect_orphans(dir: &Path, notes: &[Note]) {
     let kept_clips: HashSet<Id> = notes.iter().flat_map(|n| n.clips.iter().map(|c| c.id)).collect();
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
-        if let Some(id) = name.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) {
+        let base = name.strip_suffix(".new").unwrap_or(&name);
+        if let Some(id) = base.strip_prefix("asset-").and_then(|s| s.strip_suffix(".png")).and_then(|s| s.parse::<Id>().ok()) {
             if id < crate::demo::BUILT_IN && !kept.contains(&id) {
                 let _ = fs::remove_file(e.path());
             }
-        } else if let Some(id) = name.strip_prefix("clip-").and_then(|s| s.strip_suffix(".m4a")).and_then(|s| s.parse::<Id>().ok()) {
+        } else if let Some(id) = base.strip_prefix("clip-").and_then(|s| s.strip_suffix(".m4a")).and_then(|s| s.parse::<Id>().ok()) {
             if !kept_clips.contains(&id) {
                 let _ = fs::remove_file(e.path());
             }
@@ -423,13 +488,14 @@ fn clip(dir: &Path, id: Id) -> PathBuf {
     dir.join(format!("clip-{id}.m4a"))
 }
 
-/// Deletes a note and its pictures and recordings, keeping any another note uses.
-pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
-    // Pictures and recordings have separate number spaces, so a recording
-    // numbered 7 never keeps a picture numbered 7.
-    let kept_pictures: HashSet<Id> = others.iter().flat_map(pictures).collect();
-    let kept_clips: HashSet<Id> = others.iter().flat_map(|o| o.clips.iter().map(|c| c.id)).collect();
-    let file = note_file(dir, n.id);
+/// Removes a recording and any uncommitted write beside it.
+pub fn discard_clip(dir: &Path, id: Id) {
+    let _ = fs::remove_file(fresh(&clip(dir, id)));
+    let _ = fs::remove_file(clip(dir, id));
+}
+
+fn unlink_note_files(dir: &Path, id: Id) -> bool {
+    let file = note_file(dir, id);
     // An uncommitted save of this note goes first. If it cannot be removed
     // the note stays (a delete that would come back is worse than none),
     // and if the process dies right after, the note is still there to be
@@ -444,19 +510,87 @@ pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
         }
     }
     match fs::remove_file(&file) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return false,
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
-    for id in pictures(n).into_iter().filter(|i| !kept_pictures.contains(i)) {
-        let _ = fs::remove_file(fresh(&asset(dir, id)));
-        let _ = fs::remove_file(asset(dir, id));
+}
+
+/// Deletes a note and its pictures and recordings, keeping any another note uses.
+pub fn remove(dir: &Path, n: &Note, others: &[Note]) -> bool {
+    remove_with_extra(dir, n, others, &[])
+}
+
+/// Deletes a note and its unshared pictures/recordings, also preserving any
+/// picture IDs in `extra_pictures` (such as the clipboard) and any picture
+/// referenced by another note's live content or undo stack.
+pub fn remove_with_extra(dir: &Path, n: &Note, others: &[Note], extra_pictures: &[Id]) -> bool {
+    if !unlink_note_files(dir, n.id) {
+        return false;
     }
-    for c in n.clips.iter().filter(|c| !kept_clips.contains(&c.id)) {
-        let _ = fs::remove_file(fresh(&clip(dir, c.id)));
-        let _ = fs::remove_file(clip(dir, c.id));
+    let doomed_pictures: Vec<Id> = pictures_with_undo(n).collect();
+    if !doomed_pictures.is_empty() {
+        // Pictures and recordings have separate number spaces, so a recording
+        // numbered 7 never keeps a picture numbered 7.
+        let kept_pictures: HashSet<Id> = others
+            .iter()
+            .flat_map(pictures_with_undo)
+            .chain(extra_pictures.iter().copied())
+            .collect();
+        let mut seen = HashSet::new();
+        for id in doomed_pictures {
+            if seen.insert(id) && !kept_pictures.contains(&id) {
+                discard_picture(dir, id);
+            }
+        }
+    }
+    if !n.clips.is_empty() {
+        let kept_clips: HashSet<Id> = others.iter().flat_map(|o| o.clips.iter().map(|c| c.id)).collect();
+        for c in n.clips.iter().filter(|c| !kept_clips.contains(&c.id)) {
+            discard_clip(dir, c.id);
+        }
     }
     true
+}
+
+/// Deletes a batch of notes while scanning remaining notes at most once for
+/// shared pictures and recordings. Returns a per-note deletion mask.
+pub fn remove_many(dir: &Path, doomed: &[Note], kept_notes: &[Note], extra_pictures: &[Id]) -> Vec<bool> {
+    let removed: Vec<bool> = doomed.iter().map(|n| unlink_note_files(dir, n.id)).collect();
+    let mut doomed_pictures: HashSet<Id> = HashSet::new();
+    let mut doomed_clips: HashSet<Id> = HashSet::new();
+    for (n, &ok) in doomed.iter().zip(&removed) {
+        if ok {
+            doomed_pictures.extend(pictures_with_undo(n));
+            doomed_clips.extend(n.clips.iter().map(|c| c.id));
+        }
+    }
+    if !doomed_pictures.is_empty() {
+        let kept_pictures: HashSet<Id> = kept_notes
+            .iter()
+            .chain(doomed.iter().zip(&removed).filter(|(_, &ok)| !ok).map(|(n, _)| n))
+            .flat_map(pictures_with_undo)
+            .chain(extra_pictures.iter().copied())
+            .collect();
+        for id in doomed_pictures {
+            if !kept_pictures.contains(&id) {
+                discard_picture(dir, id);
+            }
+        }
+    }
+    if !doomed_clips.is_empty() {
+        let kept_clips: HashSet<Id> = kept_notes
+            .iter()
+            .chain(doomed.iter().zip(&removed).filter(|(_, &ok)| !ok).map(|(n, _)| n))
+            .flat_map(|o| o.clips.iter().map(|c| c.id))
+            .collect();
+        for id in doomed_clips {
+            if !kept_clips.contains(&id) {
+                discard_clip(dir, id);
+            }
+        }
+    }
+    removed
 }
 
 /// Every picture the note names, in the order it first names one.
@@ -635,6 +769,7 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
     }
     let mut folders: Vec<(Id, Id)> = Vec::new();
     let mut made = Vec::new();
+    let mut copied: Vec<PathBuf> = Vec::new();
     for mut n in notes {
         let same = content(from, &n);
         let known = same.as_ref().is_some_and(|(key, bytes)| {
@@ -651,9 +786,16 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
                 let id = fresh(&mut shelf);
                 // A missing picture isn't worth losing the note over, but a
                 // copy that fails (a full disk) must not leave a note that
-                // points at nothing.
+                // points at nothing — or orphan assets copied earlier.
                 if asset(from, old).exists() {
-                    fs::copy(asset(from, old), asset(dir, id))?;
+                    let dst = asset(dir, id);
+                    if let Err(e) = fs::copy(asset(from, old), &dst) {
+                        for p in &copied {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(e.into());
+                    }
+                    copied.push(dst);
                 }
                 swaps.push((old, id));
             }
@@ -675,13 +817,37 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
                 *id = new(*id);
             }
         }
+        // Remap clips in two passes (just like pictures) so a newly allocated
+        // clip ID that matches a later source clip ID never collides with it.
+        let mut clip_swaps: Vec<(Id, Id)> = Vec::new();
         for k in 0..n.clips.len() {
-            let (old, id) = (n.clips[k].id, fresh(&mut shelf));
-            if clip(from, old).exists() {
-                fs::copy(clip(from, old), clip(dir, id))?;
-            }
+            let old = n.clips[k].id;
+            let id = if let Some(&(_, mapped)) = clip_swaps.iter().find(|s| s.0 == old) {
+                mapped
+            } else {
+                let id = fresh(&mut shelf);
+                if clip(from, old).exists() {
+                    let dst = clip(dir, id);
+                    if let Err(e) = fs::copy(clip(from, old), &dst) {
+                        for p in &copied {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Err(e.into());
+                    }
+                    copied.push(dst);
+                }
+                clip_swaps.push((old, id));
+                id
+            };
             n.clips[k].id = id;
-            n.items_mut().iter_mut().filter_map(|i| i.heard.as_mut()).filter(|h| h.0 == old).for_each(|h| h.0 = id);
+        }
+        if !clip_swaps.is_empty() {
+            let new_clip = |old: Id| clip_swaps.iter().find(|s| s.0 == old).map_or(old, |s| s.1);
+            for i in n.items_mut() {
+                if let Some(h) = &mut i.heard {
+                    h.0 = new_clip(h.0);
+                }
+            }
         }
         // A note keeps its folder, with the folders above it. A folder the
         // backup does not name leaves the note in All notes rather than
@@ -1139,11 +1305,9 @@ impl Bitmap {
     }
 }
 
-pub fn picture(dir: &Path, id: Id) -> Option<Bitmap> {
-    if id >= crate::demo::BUILT_IN {
-        return crate::demo::built_in(id);
-    }
-    let mut d = png::Decoder::new(io::BufReader::new(fs::File::open(asset(dir, id)).ok()?));
+/// Decodes a PNG file at an arbitrary path into an RGBA [`Bitmap`].
+pub fn decode_png(path: &Path) -> Option<Bitmap> {
+    let mut d = png::Decoder::new(io::BufReader::new(fs::File::open(path).ok()?));
     d.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut r = d.read_info().ok()?;
     let mut raw = vec![0; r.output_buffer_size()?];
@@ -1159,19 +1323,34 @@ pub fn picture(dir: &Path, id: Id) -> Option<Bitmap> {
     Some(Bitmap { w: info.width, h: info.height, rgba })
 }
 
+pub fn picture(dir: &Path, id: Id) -> Option<Bitmap> {
+    if id >= crate::demo::BUILT_IN {
+        return crate::demo::built_in(id);
+    }
+    decode_png(&asset(dir, id))
+}
+
 /// Removes a staged picture that never became part of a note.
 pub fn discard_picture(dir: &Path, id: Id) {
     let _ = fs::remove_file(fresh(&asset(dir, id)));
     let _ = fs::remove_file(asset(dir, id));
 }
 
-/// Keeps a picture as asset `id`.
-pub fn save_picture(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
+/// Keeps a picture as asset `id` without fsyncing the parent directory.
+/// Callers saving a batch of pictures should follow up with [`sync_dir`].
+pub fn save_picture_nosync_dir(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
     let mut bytes = Vec::new();
     let mut e = png::Encoder::new(&mut bytes, b.w, b.h);
     e.set_color(png::ColorType::Rgba);
     e.write_header().and_then(|mut w| w.write_image_data(&b.rgba)).map_err(io::Error::other)?;
-    write(&asset(dir, id), &bytes)
+    write_no_dir_sync(&asset(dir, id), &bytes)
+}
+
+/// Keeps a picture as asset `id`.
+pub fn save_picture(dir: &Path, id: Id, b: &Bitmap) -> io::Result<()> {
+    save_picture_nosync_dir(dir, id, b)?;
+    sync_dir(dir);
+    Ok(())
 }
 
 /// A photo of a page laid on a white page, as big as it fits without stretching.
@@ -1209,8 +1388,21 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Minutes east of UTC. The shell sets SMARTNOTES_TZ.
+static TZ_SET: AtomicBool = AtomicBool::new(false);
+static TZ_MINUTES: AtomicI64 = AtomicI64::new(0);
+
+/// Sets the local UTC offset in minutes without mutating the process
+/// environment (avoiding POSIX `setenv`/`getenv` races on Android).
+pub fn set_timezone_offset(minutes: i64) {
+    TZ_MINUTES.store(minutes, Ordering::Relaxed);
+    TZ_SET.store(true, Ordering::Release);
+}
+
+/// Minutes east of UTC. Shells prefer [`set_timezone_offset`]; falls back to `SMARTNOTES_TZ`.
 fn zone() -> i64 {
+    if TZ_SET.load(Ordering::Acquire) {
+        return TZ_MINUTES.load(Ordering::Relaxed);
+    }
     std::env::var("SMARTNOTES_TZ").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
@@ -1962,5 +2154,153 @@ mod tests {
         assert_eq!(made[0].items()[0].points()[0].x, 20.0, "it is the other note");
         let _ = fs::remove_dir_all(from);
         let _ = fs::remove_dir_all(to);
+    }
+
+    #[test]
+    fn restore_remaps_colliding_clip_ids_in_two_passes() {
+        let (from, to) = (temp_folder("clip-remap-from"), temp_folder("clip-remap-to"));
+        let mut n = Note::blank(1, "recorded", crate::theme::INK);
+        n.clips.push(Clip { id: 1, seconds: 5 });
+        n.clips.push(Clip { id: 2, seconds: 8 });
+        let mut s1 = Item::ink(vec![Point { x: 10.0, y: 10.0, r: 2.0 }, Point { x: 20.0, y: 10.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        s1.heard = Some((1, 0.5));
+        let mut s2 = Item::ink(vec![Point { x: 10.0, y: 30.0, r: 2.0 }, Point { x: 20.0, y: 30.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        s2.heard = Some((2, 1.5));
+        n.items_mut().push(s1);
+        n.items_mut().push(s2);
+        save_note(&from, &n).unwrap();
+        fs::write(clip(&from, 1), b"clip-one").unwrap();
+        fs::write(clip(&from, 2), b"clip-two").unwrap();
+
+        // Start shelf.next at 1 so fresh_id allocates 2 for old clip 1 and 3 for old clip 2.
+        let mut shelf = Shelf { next: 1, ..Default::default() };
+        let made = restore(&to, &from, &mut shelf, &[]).unwrap();
+        assert_eq!(made.len(), 1);
+        let restored = &made[0];
+        assert_eq!(restored.clips[0].id, 2);
+        assert_eq!(restored.clips[1].id, 3);
+        assert_eq!(restored.items()[0].heard, Some((2, 0.5)), "first clip stroke must stay bound to clip 0");
+        assert_eq!(restored.items()[1].heard, Some((3, 1.5)), "second clip stroke must stay bound to clip 1");
+        assert_eq!(fs::read(clip(&to, 2)).unwrap(), b"clip-one");
+        assert_eq!(fs::read(clip(&to, 3)).unwrap(), b"clip-two");
+        let _ = fs::remove_dir_all(from);
+        let _ = fs::remove_dir_all(to);
+    }
+
+    #[test]
+    fn failed_restore_cleans_up_earlier_copied_assets_and_clips() {
+        use crate::model::Body;
+        let (from, to) = (temp_folder("rollback-from"), temp_folder("rollback-to"));
+        let mut ok = Note::blank(1, "first", crate::theme::INK);
+        ok.pages[0].back = Some(3);
+        ok.clips.push(Clip { id: 4, seconds: 2 });
+        save_note(&from, &ok).unwrap();
+        fs::write(asset(&from, 3), b"valid-asset").unwrap();
+        fs::write(clip(&from, 4), b"valid-clip").unwrap();
+
+        let mut bad = Note::blank(2, "second", crate::theme::INK);
+        bad.items_mut().push(Item::new(Body::Picture(7), crate::draw::rect(0.0, 0.0, 10.0, 10.0)));
+        save_note(&from, &bad).unwrap();
+        // Directory at asset-7.png causes fs::copy to fail after note 1's files were copied.
+        fs::create_dir_all(asset(&from, 7)).unwrap();
+
+        let mut into = Shelf::default();
+        assert!(restore(&to, &from, &mut into, &[]).is_err());
+        let remaining: Vec<_> = fs::read_dir(&to).unwrap().flatten().collect();
+        assert!(remaining.is_empty(), "failed restore must leave no copied orphan files: {remaining:?}");
+        let _ = fs::remove_dir_all(from);
+        let _ = fs::remove_dir_all(to);
+    }
+
+    #[test]
+    fn remove_preserves_pictures_in_other_notes_undo_stack_and_extra() {
+        let dir = temp_folder("remove-undo-extra");
+        let mut a = Note::blank(1, "a", crate::theme::INK);
+        a.pages[0].back = Some(50);
+        a.items_mut().push(Item::new(crate::model::Body::Picture(51), crate::draw::rect(0.0, 0.0, 10.0, 10.0)));
+        let mut b = Note::blank(2, "b", crate::theme::INK);
+        b.pages[0].back = Some(50);
+        // Replace page 0 in note B so asset 50 only lives in note B's Undo::All history.
+        b.arrange(&[None]);
+        assert_eq!(b.pages[0].back, None);
+        assert!(b.undo_pictures().contains(&50));
+
+        save_note(&dir, &a).unwrap();
+        save_note(&dir, &b).unwrap();
+        fs::write(asset(&dir, 50), b"shared-undo").unwrap();
+        fs::write(asset(&dir, 51), b"clipboard-pic").unwrap();
+
+        assert!(remove_with_extra(&dir, &a, std::slice::from_ref(&b), &[51]));
+        assert!(asset(&dir, 50).exists(), "asset in another note's undo stack must survive");
+        assert!(asset(&dir, 51).exists(), "asset referenced by clipboard must survive");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_leftovers_and_orphans_are_cleaned_without_resurrection() {
+        let dir = temp_folder("store-issue-294");
+        let mut n = Note::blank(1, "keep", crate::theme::INK);
+        n.pages[0].back = Some(10);
+        n.items_mut().push(Item::new(crate::model::Body::Picture(11), crate::draw::rect(0.0, 0.0, 10.0, 10.0)));
+        save_note(&dir, &n).unwrap();
+        save_shelf(&dir, &Shelf::default()).unwrap();
+
+        // Valid 1x1 PNG bytes.
+        let bmp = Bitmap { w: 1, h: 1, rgba: vec![255, 0, 0, 255] };
+        save_picture(&dir, 10, &bmp).unwrap();
+        // Stale corrupt .new beside valid asset-10.png.
+        fs::write(dir.join("asset-10.png.new"), b"half-png").unwrap();
+        // Corrupt asset-11.png beside valid asset-11.png.new.
+        save_picture(&dir, 11, &bmp).unwrap();
+        let good_png = fs::read(asset(&dir, 11)).unwrap();
+        fs::write(dir.join("asset-11.png.new"), &good_png).unwrap();
+        fs::write(asset(&dir, 11), b"corrupt").unwrap();
+        // Stale transient export and ask .new files.
+        fs::write(dir.join("export-4.new"), b"partial-pdf").unwrap();
+        fs::write(dir.join("ask-name-9.txt.new"), b"partial-name").unwrap();
+
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(!dir.join("export-4.new").exists());
+        assert!(!dir.join("export-4").exists(), "export-.new must never become extensionless export-4");
+        assert!(!dir.join("ask-name-9.txt.new").exists());
+        assert!(!dir.join("asset-10.png.new").exists(), "stale .new beside valid asset is dropped");
+        assert!(!dir.join("asset-11.png.new").exists(), "valid .new promoted over corrupt asset");
+        assert!(dir.join("asset-11.unreadable").exists(), "corrupt asset was set aside");
+        assert!(picture(&dir, 11).is_some(), "promoted asset opens as a valid PNG");
+
+        // Orphaned committed + .new assets and clips must both be swept so neither resurrects.
+        fs::remove_file(dir.join("asset-11.unreadable")).unwrap();
+        fs::write(dir.join("asset-99.png"), b"orphan").unwrap();
+        fs::write(dir.join("asset-99.png.new"), b"orphan-new").unwrap();
+        fs::write(dir.join("clip-88.m4a"), b"orphan-clip").unwrap();
+        fs::write(dir.join("clip-88.m4a.new"), b"orphan-clip-new").unwrap();
+        collect_orphans(&dir, &notes);
+        assert!(!dir.join("asset-99.png").exists());
+        assert!(!dir.join("asset-99.png.new").exists());
+        assert!(!dir.join("clip-88.m4a").exists());
+        assert!(!dir.join("clip-88.m4a.new").exists());
+
+        // discard_clip cleans both committed clip and .new.
+        fs::write(clip(&dir, 7), b"audio").unwrap();
+        fs::write(dir.join("clip-7.m4a.new"), b"audio-new").unwrap();
+        discard_clip(&dir, 7);
+        assert!(!clip(&dir, 7).exists());
+        assert!(!dir.join("clip-7.m4a.new").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_deduplicates_folders_and_advances_next_past_folder_ids() {
+        let dir = temp_folder("store-folder-ids");
+        let mut shelf = Shelf { next: 1, ..Default::default() };
+        shelf.folders.push(Folder { id: 50, name: "Math".into(), color: crate::theme::INK, parent: None });
+        shelf.folders.push(Folder { id: 50, name: "Dup".into(), color: crate::theme::INK, parent: Some(50) });
+        save_shelf(&dir, &shelf).unwrap();
+        let (loaded, _, _) = load(&dir).unwrap().unwrap();
+        assert_eq!(loaded.folders.len(), 1, "duplicate folder IDs are deduplicated on load");
+        assert_eq!(loaded.folders[0].name, "Math");
+        assert!(loaded.next >= 51, "shelf.next advances past folder IDs: {}", loaded.next);
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -21,12 +21,14 @@
 use crate::draw::{rect, Rect};
 use crate::model::{PAGE_H, PAGE_W};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STREAM: usize = 16 * 1024 * 1024;
 const MAX_SHOWS: usize = 20_000;
 const MAX_SPANS: usize = 2_000;
 const MAX_SHOW_CHARS: usize = 4_096;
+const MAX_ARRAY_DEPTH: usize = 64;
 /// A gap this wide between shows on one baseline reads as two columns:
 /// the row's reading order cannot be proven, so the row is dropped.
 const COLUMN_GAP: f32 = 120.0;
@@ -77,11 +79,19 @@ pub fn extract(bytes: &[u8]) -> Vec<ExtractedPage> {
     if bytes.len() > MAX_BYTES {
         return Vec::new();
     }
-    let Ok(doc) = lopdf::Document::load_mem(bytes) else {
+    let opts = lopdf::LoadOptions {
+        max_decompressed_size: Some(MAX_STREAM),
+        ..Default::default()
+    };
+    let Ok(doc) = lopdf::Document::load_mem_with_options(bytes, opts) else {
         return Vec::new();
     };
     let pages = doc.get_pages();
-    pages.values().map(|&id| extract_page(&doc, id)).collect()
+    let mut font_cache: HashMap<lopdf::ObjectId, Rc<Font>> = HashMap::new();
+    pages
+        .values()
+        .map(|&id| extract_page(&doc, id, &mut font_cache))
+        .collect()
 }
 
 /// The fitted placement of a PDF page inside the 1504x2000 page picture:
@@ -176,7 +186,11 @@ fn inherited<'a>(
     None
 }
 
-fn extract_page(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> ExtractedPage {
+fn extract_page(
+    doc: &lopdf::Document,
+    page_id: lopdf::ObjectId,
+    font_cache: &mut HashMap<lopdf::ObjectId, Rc<Font>>,
+) -> ExtractedPage {
     let mut seed = FNV_OFFSET;
     let Some(page_dict) = doc
         .get_object(page_id)
@@ -250,7 +264,7 @@ fn extract_page(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> ExtractedPag
             return rejected(seed);
         }
     }
-    let fonts = page_fonts(doc, &page_dict, page_id);
+    let fonts = page_fonts(doc, &page_dict, page_id, font_cache);
     let mut walk = Walk::default();
     walk.run(&content, &fonts, (x0 as f32, y0 as f32));
     if walk.overflow {
@@ -304,7 +318,11 @@ struct Font {
 impl Font {
     /// Decodes one show's bytes. None when any code or width is unproven.
     fn decode(&self, bytes: &[u8]) -> Option<(String, f32)> {
-        if bytes.is_empty() || !bytes.len().is_multiple_of(self.code_len) {
+        if self.code_len == 0
+            || self.code_len > 4
+            || bytes.is_empty()
+            || !bytes.len().is_multiple_of(self.code_len)
+        {
             return None;
         }
         let mut text = String::new();
@@ -312,7 +330,7 @@ impl Font {
         for chunk in bytes.chunks(self.code_len) {
             let mut code = 0u32;
             for &b in chunk {
-                code = code * 256 + b as u32;
+                code = code.checked_mul(256)?.checked_add(b as u32)?;
             }
             let piece = self
                 .to_unicode
@@ -342,14 +360,100 @@ fn stream_text(doc: &lopdf::Document, o: Obj) -> Option<Vec<u8>> {
     }
 }
 
-/// Parses a ToUnicode CMap: `<src> <dst>` in bfchar, ranges in bfrange.
-/// Returns the code length from codespacerange and code -> text.
+enum CMapTok {
+    Hex(Vec<u8>),
+    Array(Vec<Vec<u8>>),
+}
+
+fn decode_hex_bytes(inner: &str) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(inner.len() / 2 + 1);
+    let mut acc: Option<u8> = None;
+    for b in inner.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let v = hex_val(b)?;
+        match acc.take() {
+            Some(hi) => decoded.push(hi * 16 + v),
+            None => acc = Some(v),
+        }
+    }
+    if let Some(hi) = acc {
+        decoded.push(hi * 16);
+    }
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+/// Tokenizes one `bfchar`/`bfrange` section preserving `[<...> ...]` array
+/// destinations so `bfrange` array forms can never shift out of phase.
+fn cmap_tokens(seg: &str) -> Option<Vec<CMapTok>> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'<' => {
+                let rel = seg[i..].find('>')?;
+                let decoded = decode_hex_bytes(&seg[i + 1..i + rel])?;
+                out.push(CMapTok::Hex(decoded));
+                i += rel + 1;
+            }
+            b'[' => {
+                i += 1;
+                let mut arr = Vec::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b']' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'<' => {
+                            let rel = seg[i..].find('>')?;
+                            let decoded = decode_hex_bytes(&seg[i + 1..i + rel])?;
+                            arr.push(decoded);
+                            i += rel + 1;
+                        }
+                        b'%' => {
+                            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                                i += 1;
+                            }
+                        }
+                        b if b.is_ascii_whitespace() => i += 1,
+                        _ => return None,
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(CMapTok::Array(arr));
+            }
+            _ => i += 1,
+        }
+    }
+    Some(out)
+}
+
+/// Parses a ToUnicode CMap: `<src> <dst>` in bfchar, and both scalar and
+/// array destinations in bfrange across all blocks. Returns the code length
+/// from codespacerange and code -> text.
 fn to_unicode(bytes: &[u8]) -> (usize, HashMap<u32, String>) {
     let text = String::from_utf8_lossy(bytes);
-    let val = |b: &[u8]| b.iter().fold(0u32, |a, &x| a * 256 + x as u32);
+    let val = |b: &[u8]| -> Option<u32> {
+        if b.is_empty() || b.len() > 4 {
+            return None;
+        }
+        b.iter().try_fold(0u32, |a, &x| a.checked_mul(256)?.checked_add(x as u32))
+    };
     let uni = |b: &[u8]| -> Option<String> {
         // Destination strings are UTF-16BE.
-        if !b.len().is_multiple_of(2) {
+        if b.is_empty() || !b.len().is_multiple_of(2) {
             return None;
         }
         let units: Vec<u16> = b
@@ -369,100 +473,95 @@ fn to_unicode(bytes: &[u8]) -> (usize, HashMap<u32, String>) {
         let seg = &text[at..];
         if let Some(lt) = seg.find('<') {
             if let Some(gt) = seg[lt..].find('>') {
-                code_len = seg[lt + 1..lt + gt]
-                    .split_whitespace()
-                    .next()
-                    .map_or(0, |h| h.len() / 2);
+                if let Some(decoded) = decode_hex_bytes(&seg[lt + 1..lt + gt]) {
+                    if decoded.len() <= 4 {
+                        code_len = decoded.len();
+                    }
+                }
             }
         }
     }
-    // Walk bfchar/bfrange sections as flat hex tokens.
-    for section in ["beginbfchar", "beginbfrange"] {
-        let Some(start) = text.find(section) else {
-            continue;
-        };
-        let end_word = if section.contains("char") {
-            "endbfchar"
-        } else {
-            "endbfrange"
-        };
-        let seg = &text[start
-            ..text[start..]
-                .find(end_word)
-                .map_or(text.len(), |e| start + e)];
-        let toks: Vec<Vec<u8>> = {
-            let mut v: Vec<Vec<u8>> = Vec::new();
-            let bytes = seg.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'<' {
-                    if let Some(rel) = seg[i..].find('>') {
-                        let inner: String = seg[i + 1..i + rel]
-                            .chars()
-                            .filter(|c| c.is_ascii_hexdigit())
-                            .collect();
-                        if !inner.is_empty() {
-                            // Pairs of nibbles; an odd trailing nibble is
-                            // the high half of a final zero-padded byte.
-                            let mut decoded = Vec::with_capacity(inner.len() / 2 + 1);
-                            let mut acc: Option<u8> = None;
-                            for &nb in inner.as_bytes() {
-                                let v = hex_val(nb).unwrap_or(0);
-                                match acc.take() {
-                                    Some(hi) => decoded.push(hi * 16 + v),
-                                    None => acc = Some(v),
-                                }
-                            }
-                            if let Some(hi) = acc {
-                                decoded.push(hi * 16);
-                            }
-                            v.push(decoded);
+    // Walk ALL bfchar and bfrange sections (PDF caps each block at 100 entries).
+    for (start_word, end_word, is_char) in [
+        ("beginbfchar", "endbfchar", true),
+        ("beginbfrange", "endbfrange", false),
+    ] {
+        let mut cursor = 0;
+        while let Some(rel_start) = text[cursor..].find(start_word) {
+            let body_start = cursor + rel_start + start_word.len();
+            let Some(rel_end) = text[body_start..].find(end_word) else {
+                break;
+            };
+            let seg = &text[body_start..body_start + rel_end];
+            cursor = body_start + rel_end + end_word.len();
+            let Some(toks) = cmap_tokens(seg) else {
+                continue;
+            };
+            if is_char {
+                let mut k = 0;
+                while k + 1 < toks.len() {
+                    if let (CMapTok::Hex(src), CMapTok::Hex(dst)) = (&toks[k], &toks[k + 1]) {
+                        if let (Some(code), Some(u)) = (val(src), uni(dst)) {
+                            map.insert(code, u);
+                            code_len = code_len.max(src.len());
                         }
-                        i += rel + 1;
+                    }
+                    k += 2;
+                }
+            } else {
+                let mut k = 0;
+                while k + 2 < toks.len() {
+                    let (CMapTok::Hex(lo_b), CMapTok::Hex(hi_b)) = (&toks[k], &toks[k + 1]) else {
+                        break;
+                    };
+                    let (Some(lo), Some(hi)) = (val(lo_b), val(hi_b)) else {
+                        k += 3;
                         continue;
-                    }
-                }
-                i += 1;
-            }
-            v
-        };
-        if section.contains("char") {
-            for pair in toks.chunks(2) {
-                if pair.len() == 2 {
-                    if let Some(u) = uni(&pair[1]) {
-                        map.insert(val(&pair[0]), u);
-                    }
-                    code_len = code_len.max(pair[0].len());
-                }
-            }
-        } else {
-            for triple in toks.chunks(3) {
-                if triple.len() == 3 {
-                    let (lo, hi) = (val(&triple[0]), val(&triple[1]));
+                    };
                     if hi < lo || hi - lo > 4096 {
+                        k += 3;
                         continue;
                     }
-                    if let Some(first) = uni(&triple[2]) {
-                        // Range destinations advance the last code unit.
-                        let base: Vec<u16> = first.encode_utf16().collect();
-                        for (k, code) in (lo..=hi).enumerate() {
-                            let mut units = base.clone();
-                            let last = units.len().saturating_sub(1);
-                            let v = units[last].wrapping_add(k as u16);
-                            units[last] = v;
-                            if let Ok(s) = String::from_utf16(&units) {
-                                if !s.chars().any(|c| c.is_control()) {
-                                    map.insert(code, s);
+                    match &toks[k + 2] {
+                        CMapTok::Hex(dst) => {
+                            if let Some(first) = uni(dst) {
+                                // Range destinations advance the last code unit.
+                                let base: Vec<u16> = first.encode_utf16().collect();
+                                if let Some(last) = base.len().checked_sub(1) {
+                                    for (offset, code) in (lo..=hi).enumerate() {
+                                        let Some(v) = base[last].checked_add(offset as u16) else {
+                                            break;
+                                        };
+                                        let mut units = base.clone();
+                                        units[last] = v;
+                                        if let Ok(s) = String::from_utf16(&units) {
+                                            if !s.chars().any(|c| c.is_control()) {
+                                                map.insert(code, s);
+                                            }
+                                        }
+                                    }
                                 }
+                            }
+                            code_len = code_len.max(lo_b.len());
+                        }
+                        CMapTok::Array(arr) => {
+                            let expected = (hi as usize - lo as usize) + 1;
+                            if arr.len() == expected {
+                                for (offset, dst) in arr.iter().enumerate() {
+                                    if let Some(u) = uni(dst) {
+                                        map.insert(lo + offset as u32, u);
+                                    }
+                                }
+                                code_len = code_len.max(lo_b.len());
                             }
                         }
                     }
-                    code_len = code_len.max(triple[0].len());
+                    k += 3;
                 }
             }
         }
     }
-    (if code_len == 0 { 2 } else { code_len }, map)
+    (if code_len == 0 || code_len > 4 { 2 } else { code_len }, map)
 }
 
 /// A glyph name's Unicode, for the names Differences arrays use. Covers
@@ -671,14 +770,21 @@ fn cid_widths(doc: &lopdf::Document, d: &lopdf::Dictionary) -> (HashMap<u32, f32
         let Some(first) = deref(doc, &warr[i]).and_then(num) else {
             break;
         };
+        if !first.is_finite() || first < 0.0 || first > u32::MAX as f64 {
+            break;
+        }
+        let first_u = first as u32;
         if i + 1 >= warr.len() {
             break;
         }
         match deref(doc, &warr[i + 1]) {
             Some(lopdf::Object::Array(ws)) => {
                 for (k, wo) in ws.iter().enumerate() {
-                    if let Some(w) = deref(doc, wo).and_then(num) {
-                        widths.insert(first as u32 + k as u32, w as f32);
+                    if let (Some(code), Some(w)) = (
+                        u32::try_from(k).ok().and_then(|o| first_u.checked_add(o)),
+                        deref(doc, wo).and_then(num),
+                    ) {
+                        widths.insert(code, w as f32);
                     }
                 }
                 i += 2;
@@ -692,10 +798,12 @@ fn cid_widths(doc: &lopdf::Document, d: &lopdf::Dictionary) -> (HashMap<u32, f32
                 let (Some(last), Some(w)) = (num(other), wobj.and_then(num)) else {
                     break;
                 };
-                let (lo, hi) = (first as u32, last as u32);
-                if hi >= lo && hi - lo <= 65_536 {
-                    for c in lo..=hi {
-                        widths.insert(c, w as f32);
+                if last.is_finite() && last >= 0.0 && last <= u32::MAX as f64 {
+                    let (lo, hi) = (first_u, last as u32);
+                    if hi >= lo && hi - lo <= 65_536 {
+                        for c in lo..=hi {
+                            widths.insert(c, w as f32);
+                        }
                     }
                 }
                 i += 3;
@@ -748,7 +856,8 @@ fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
         .ok()
         .and_then(|o| deref(doc, o))
         .and_then(num)
-        .unwrap_or(0.0) as u32;
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f64)
+        .map_or(0u32, |v| v as u32);
     if let Some(ws) = d
         .get(b"Widths")
         .ok()
@@ -756,41 +865,55 @@ fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
         .and_then(|o| o.as_array().ok())
     {
         for (k, wo) in ws.iter().enumerate() {
-            if let Some(w) = deref(doc, wo).and_then(num) {
-                widths.insert(first + k as u32, w as f32);
+            if let (Some(code), Some(w)) = (
+                u32::try_from(k).ok().and_then(|o| first.checked_add(o)),
+                deref(doc, wo).and_then(num),
+            ) {
+                widths.insert(code, w as f32);
             }
         }
     }
+    let fill_ascii = |enc: &mut HashMap<u32, String>| {
+        for c in 32..=126u32 {
+            if let Some(s) = char::from_u32(c).map(|ch| ch.to_string()) {
+                enc.insert(c, s);
+            }
+        }
+    };
+    let fill_winansi = |enc: &mut HashMap<u32, String>| {
+        for c in 32..=255u32 {
+            if let Some(s) = winansi(c) {
+                enc.insert(c, s);
+            }
+        }
+    };
     let mut encoding: HashMap<u32, String> = HashMap::new();
     if tu.is_none() {
         let enc = d.get(b"Encoding").ok().and_then(|o| deref(doc, o).cloned());
-        let mut base_ascii_only = false;
         match &enc {
-            Some(lopdf::Object::Name(n)) if n == b"WinAnsiEncoding" => {
-                for c in 32..=255u32 {
-                    if let Some(s) = winansi(c) {
-                        encoding.insert(c, s);
-                    }
-                }
-            }
+            Some(lopdf::Object::Name(n)) if n == b"WinAnsiEncoding" => fill_winansi(&mut encoding),
             Some(lopdf::Object::Name(n))
                 if n == b"StandardEncoding"
                     || n == b"MacRomanEncoding"
-                    || n == b"MacExpertEncoding" =>
+                    || n == b"PDFDocEncoding" =>
             {
-                base_ascii_only = true;
+                fill_ascii(&mut encoding);
             }
             Some(lopdf::Object::Dictionary(ed)) => {
+                // Populate proven base encoding BEFORE applying /Differences;
+                // omitted /BaseEncoding (font built-in, e.g. TeX math fonts)
+                // and non-ASCII encodings like MacExpertEncoding stay empty so
+                // only explicitly proven /Differences entries can decode.
                 match ed.get(b"BaseEncoding").ok().and_then(|o| name_of(doc, o)) {
-                    Some(n) if n == b"WinAnsiEncoding" => {
-                        for c in 32..=255u32 {
-                            if let Some(s) = winansi(c) {
-                                encoding.insert(c, s);
-                            }
-                        }
+                    Some(n) if n == b"WinAnsiEncoding" => fill_winansi(&mut encoding),
+                    Some(n)
+                        if n == b"StandardEncoding"
+                            || n == b"MacRomanEncoding"
+                            || n == b"PDFDocEncoding" =>
+                    {
+                        fill_ascii(&mut encoding);
                     }
-                    Some(_) => base_ascii_only = true,
-                    None => base_ascii_only = true,
+                    _ => {}
                 }
                 if let Some(diffs) = ed
                     .get(b"Differences")
@@ -801,8 +924,17 @@ fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
                     let mut code: Option<u32> = None;
                     for item in diffs {
                         match deref(doc, item) {
-                            Some(lopdf::Object::Integer(v)) => code = Some(*v as u32),
-                            Some(lopdf::Object::Real(v)) => code = Some(*v as u32),
+                            Some(lopdf::Object::Integer(v)) if (0..=255).contains(v) => {
+                                code = Some(*v as u32);
+                            }
+                            Some(lopdf::Object::Real(v))
+                                if v.is_finite() && (0.0..=255.0).contains(v) =>
+                            {
+                                code = Some(*v as u32);
+                            }
+                            Some(lopdf::Object::Integer(_) | lopdf::Object::Real(_)) => {
+                                code = None;
+                            }
                             Some(lopdf::Object::Name(n)) => {
                                 if let Some(c) = code {
                                     let gname = String::from_utf8_lossy(n).into_owned();
@@ -814,7 +946,7 @@ fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
                                             encoding.remove(&c);
                                         }
                                     }
-                                    code = Some(c + 1);
+                                    code = c.checked_add(1).filter(|&next| next <= 255);
                                 }
                             }
                             _ => {}
@@ -824,17 +956,10 @@ fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
             }
             _ => {}
         }
-        if base_ascii_only && encoding.is_empty() {
-            for c in 32..=126u32 {
-                if let Some(s) = char::from_u32(c).map(|ch| ch.to_string()) {
-                    encoding.insert(c, s);
-                }
-            }
-        }
     }
     let (code_len, map) = tu.unwrap_or((1, HashMap::new()));
     Font {
-        code_len: code_len.max(1),
+        code_len: code_len.clamp(1, 4),
         to_unicode: map,
         widths,
         default_width: None,
@@ -843,12 +968,13 @@ fn build_font(doc: &lopdf::Document, d: &lopdf::Dictionary) -> Font {
 }
 
 /// The page's fonts by resource name, from its own resources and the
-/// inherited ones.
+/// inherited ones, reusing parsed `Font` objects by `ObjectId` across pages.
 fn page_fonts(
     doc: &lopdf::Document,
     page: &lopdf::Dictionary,
     page_id: lopdf::ObjectId,
-) -> HashMap<Vec<u8>, Font> {
+    cache: &mut HashMap<lopdf::ObjectId, Rc<Font>>,
+) -> HashMap<Vec<u8>, Rc<Font>> {
     let mut fonts = HashMap::new();
     let mut dicts: Vec<lopdf::Dictionary> = Vec::new();
     if let Ok((Some(res), parents)) = doc.get_page_resources(page_id) {
@@ -872,18 +998,28 @@ fn page_fonts(
         let Some(font_dict) = res.get(b"Font").ok().and_then(|o| dict_of(doc, o).cloned()) else {
             continue;
         };
-        for (name, _) in font_dict.iter() {
+        for (name, obj) in font_dict.iter() {
             if fonts.contains_key(name.as_slice()) {
                 continue;
             }
-            let Some(fd) = font_dict
-                .get(name.as_slice())
-                .ok()
-                .and_then(|o| dict_of(doc, o).cloned())
-            else {
-                continue;
+            let font = if let lopdf::Object::Reference(id) = obj {
+                if let Some(hit) = cache.get(id) {
+                    Rc::clone(hit)
+                } else {
+                    let Some(fd) = dict_of(doc, obj) else {
+                        continue;
+                    };
+                    let built = Rc::new(build_font(doc, fd));
+                    cache.insert(*id, Rc::clone(&built));
+                    built
+                }
+            } else {
+                let Some(fd) = dict_of(doc, obj) else {
+                    continue;
+                };
+                Rc::new(build_font(doc, fd))
             };
-            fonts.insert(name.to_vec(), build_font(doc, &fd));
+            fonts.insert(name.to_vec(), font);
         }
     }
     fonts
@@ -1016,7 +1152,7 @@ fn hex_val(b: u8) -> Option<u8> {
 
 /// Scans one token starting at `i` (whitespace and comments already
 /// skipped by the caller). Returns the token and the next index.
-fn scan(content: &[u8], mut i: usize) -> Option<(Tok, usize)> {
+fn scan(content: &[u8], mut i: usize, depth: usize) -> Option<(Tok, usize)> {
     let b = *content.get(i)?;
     match b {
         b'(' => {
@@ -1135,6 +1271,9 @@ fn scan(content: &[u8], mut i: usize) -> Option<(Tok, usize)> {
             }
         }
         b'[' => {
+            if depth >= MAX_ARRAY_DEPTH {
+                return None;
+            }
             let mut items: Vec<Operand> = Vec::new();
             let mut j = i + 1;
             loop {
@@ -1145,7 +1284,7 @@ fn scan(content: &[u8], mut i: usize) -> Option<(Tok, usize)> {
                 if *c == b']' {
                     return Some((Tok::Arr(items), j + 1));
                 }
-                let (tok, next) = scan(content, j)?;
+                let (tok, next) = scan(content, j, depth + 1)?;
                 match tok {
                     Tok::Num(v) => items.push(Operand::Num(v)),
                     Tok::Name(n) => items.push(Operand::Name(n)),
@@ -1228,7 +1367,7 @@ fn skip_ws(content: &[u8], mut i: usize) -> usize {
 }
 
 impl Walk {
-    fn run(&mut self, content: &[u8], fonts: &HashMap<Vec<u8>, Font>, origin: (f32, f32)) {
+    fn run(&mut self, content: &[u8], fonts: &HashMap<Vec<u8>, Rc<Font>>, origin: (f32, f32)) {
         let mut ts = TextState::default();
         let mut ctm = Mat::default();
         // (ctm, text params without tm/tlm) saved by q.
@@ -1236,7 +1375,8 @@ impl Walk {
         let mut ops: Vec<Operand> = Vec::new();
         let mut i = skip_ws(content, 0);
         while i < content.len() {
-            let Some((tok, next)) = scan(content, i) else {
+            let Some((tok, next)) = scan(content, i, 0) else {
+                self.overflow = true;
                 break;
             };
             i = skip_ws(content, next);
@@ -1284,7 +1424,7 @@ impl Walk {
         ts: &mut TextState,
         ctm: &mut Mat,
         stack: &mut Vec<(Mat, TextState)>,
-        fonts: &HashMap<Vec<u8>, Font>,
+        fonts: &HashMap<Vec<u8>, Rc<Font>>,
         origin: (f32, f32),
     ) {
         match op {
@@ -1443,10 +1583,10 @@ impl Walk {
         bytes: &[u8],
         ts: &mut TextState,
         ctm: Mat,
-        fonts: &HashMap<Vec<u8>, Font>,
+        fonts: &HashMap<Vec<u8>, Rc<Font>>,
         origin: (f32, f32),
     ) {
-        let font = ts.font.as_ref().and_then(|n| fonts.get(n));
+        let font = ts.font.as_ref().and_then(|n| fonts.get(n)).map(Rc::as_ref);
         let decoded = font.and_then(|f| f.decode(bytes));
         let (text, advance) = match &decoded {
             Some((t, w1000)) => {
@@ -1471,10 +1611,12 @@ impl Walk {
         items: &[Operand],
         ts: &mut TextState,
         ctm: Mat,
-        fonts: &HashMap<Vec<u8>, Font>,
+        fonts: &HashMap<Vec<u8>, Rc<Font>>,
         origin: (f32, f32),
     ) {
-        let font = ts.font.as_ref().and_then(|n| fonts.get(n));
+        let font = ts.font.as_ref().and_then(|n| fonts.get(n)).map(Rc::as_ref);
+        let (m, _, _, _) = Self::geometry(ts, ctm);
+        let scale = (m.a * m.a + m.c * m.c).sqrt();
         let mut text = String::new();
         let mut advance = 0.0f32;
         let mut ok = font.is_some();
@@ -1490,12 +1632,18 @@ impl Walk {
                         ok = false;
                         break;
                     };
-                    if gap > 0.22 * ts.size
-                        && !text.is_empty()
-                        && !text.ends_with(' ')
-                        && !t.starts_with(' ')
-                    {
-                        text.push(' ');
+                    if !text.is_empty() {
+                        let user_gap = gap * scale;
+                        if !user_gap.is_finite() || user_gap > COLUMN_GAP || user_gap < -0.75 {
+                            ok = false;
+                            break;
+                        }
+                        if gap > 0.22 * ts.size
+                            && !text.ends_with(' ')
+                            && !t.starts_with(' ')
+                        {
+                            text.push(' ');
+                        }
                     }
                     gap = 0.0;
                     let glyphs = (bytes.len() / f.code_len.max(1)) as f32;
@@ -1506,9 +1654,17 @@ impl Walk {
                         * ts.scale_h
                         / 100.0;
                     text.push_str(&t);
+                    if text.chars().count() > MAX_SHOW_CHARS {
+                        ok = false;
+                        break;
+                    }
                 }
                 Operand::Num(n) => {
                     let adj = -n / 1000.0 * ts.size * ts.scale_h / 100.0;
+                    if !adj.is_finite() {
+                        ok = false;
+                        break;
+                    }
                     advance += adj;
                     gap += adj;
                 }
@@ -1546,16 +1702,25 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
             .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
     let mut lines: Vec<Line> = Vec::new();
+    let mut max_line_size = 0.0f32;
     for (fi, f) in frags.iter().enumerate() {
         let mut best: Option<usize> = None;
         let mut best_d = f32::MAX;
-        for (li, line) in lines.iter().enumerate() {
+        // `lines` is ordered by descending `y`; scan backward and stop once
+        // no earlier line can possibly fall within vertical baseline tolerance.
+        let max_tol = 0.5 * max_line_size.max(f.size);
+        for li in (0..lines.len()).rev() {
+            let line = &lines[li];
+            let dy = line.y - f.y;
+            if dy > max_tol {
+                break;
+            }
             let tol = 0.5 * line.size.max(f.size);
-            let dy = (f.y - line.y).abs();
+            let ady = dy.abs();
             let near_x = f.x <= line.x1 + 60.0 && f.x1 >= line.x0 - 60.0;
-            if dy <= tol && near_x && dy < best_d {
+            if ady <= tol && near_x && ady < best_d {
                 best = Some(li);
-                best_d = dy;
+                best_d = ady;
             }
         }
         match best {
@@ -1565,22 +1730,32 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
                 line.size = line.size.max(f.size);
                 line.x0 = line.x0.min(f.x);
                 line.x1 = line.x1.max(f.x1);
+                max_line_size = max_line_size.max(line.size);
             }
-            None => lines.push(Line {
-                y: f.y,
-                size: f.size,
-                x0: f.x,
-                x1: f.x1,
-                frags: vec![fi],
-            }),
+            None => {
+                max_line_size = max_line_size.max(f.size);
+                lines.push(Line {
+                    y: f.y,
+                    size: f.size,
+                    x0: f.x,
+                    x1: f.x1,
+                    frags: vec![fi],
+                });
+            }
         }
     }
-    let poison: Vec<&Show> = shows.iter().filter(|s| !s.verified).collect();
+    let mut poison: Vec<&Show> = shows.iter().filter(|s| !s.verified).collect();
+    poison.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
+    let max_poison_size = poison.iter().fold(0.0f32, |m, p| m.max(p.size));
     // Two rows on one baseline, far apart in x, are columns: neither
     // row's place in the reading order can be proven, so both drop.
     let mut column_bad = vec![false; lines.len()];
     for (i, a) in lines.iter().enumerate() {
+        let max_tol = 0.5 * a.size.max(max_line_size);
         for (j, b) in lines.iter().enumerate().skip(i + 1) {
+            if a.y - b.y > max_tol {
+                break;
+            }
             let tol = 0.5 * a.size.max(b.size);
             if (a.y - b.y).abs() > tol {
                 continue;
@@ -1615,8 +1790,13 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
                 bad = true;
             }
         }
-        if !bad {
-            for p in &poison {
+        if !bad && !poison.is_empty() {
+            let max_tol = 0.5 * line.size.max(max_poison_size);
+            let start = poison.partition_point(|p| p.y > line.y + max_tol);
+            for p in &poison[start..] {
+                if p.y < line.y - max_tol {
+                    break;
+                }
                 let tol = 0.5 * line.size.max(p.size);
                 if (p.y - line.y).abs() <= tol && p.x < line.x1 && p.x1.max(p.x + 1.0) > line.x0 {
                     bad = true;
@@ -1837,5 +2017,81 @@ mod tests {
     fn garbage_is_no_text_layer() {
         assert!(extract(b"not a pdf").is_empty());
         assert!(extract(&[]).is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_arrays_fail_closed_without_stack_overflow() {
+        let deep = format!("BT /F1 12 Tf 72 720 Td {} (2x=4) {} TJ ET", "[".repeat(2000), "]".repeat(2000));
+        let bytes = pdf(&[&deep]);
+        assert!(texts(&bytes).is_empty(), "deeply nested array must fail closed");
+    }
+
+    #[test]
+    fn to_unicode_handles_bfrange_arrays_and_multiple_blocks() {
+        let cmap = concat!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n",
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+            "1 beginbfchar\n<0010> <0078>\nendbfchar\n",
+            "1 beginbfchar\n<0011> <003D>\nendbfchar\n",
+            "2 beginbfrange\n",
+            "<0001> <0002> [<0032> <0035>]\n",
+            "<0040> <0041> <0037>\n",
+            "endbfrange\n",
+            "1 beginbfrange\n<0050> <0051> <0031>\nendbfrange\n",
+            "endcmap end end"
+        );
+        let (len, map) = to_unicode(cmap.as_bytes());
+        assert_eq!(len, 2);
+        assert_eq!(map.get(&0x0001).map(String::as_str), Some("2"));
+        assert_eq!(map.get(&0x0002).map(String::as_str), Some("5"));
+        assert_eq!(map.get(&0x0040).map(String::as_str), Some("7"));
+        assert_eq!(map.get(&0x0041).map(String::as_str), Some("8"));
+        assert_eq!(map.get(&0x0035), None, "no fabricated out-of-phase mapping");
+        assert_eq!(map.get(&0x0010).map(String::as_str), Some("x"));
+        assert_eq!(map.get(&0x0011).map(String::as_str), Some("="), "second bfchar block parsed");
+        assert_eq!(map.get(&0x0051).map(String::as_str), Some("2"), "second bfrange block parsed");
+    }
+
+    #[test]
+    fn tj_column_gap_and_overlap_and_encoding_edge_cases_fail_closed() {
+        // Two-column TJ array must be rejected.
+        let col = pdf(&["BT /F1 12 Tf 72 720 Td [(1. 2x=4) -20000 (2. 3x=9)] TJ ET"]);
+        assert!(texts(&col).is_empty(), "two-column TJ must drop row");
+        // Overprinted back-step TJ array must be rejected.
+        let overlap = pdf(&["BT /F1 12 Tf 72 720 Td [(2x=4) 5000 (x=9)] TJ ET"]);
+        assert!(texts(&overlap).is_empty(), "overlapping TJ must drop row");
+
+        // StandardEncoding + Differences keeps ASCII base AND applies Differences.
+        let content = "BT /F1 12 Tf 72 720 Td <32788034> Tj ET";
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic /Encoding << /BaseEncoding /StandardEncoding /Differences [128 /equal] >> /FirstChar 32 /LastChar 128 /Widths [{} 600 600] >>",
+                widths()
+            ),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        assert_eq!(texts(&assemble_pdf(&objects)), ["2x=4"]);
+
+        // MacExpertEncoding and omitted BaseEncoding with Differences must NOT assume ASCII.
+        for enc in [
+            "/Encoding /MacExpertEncoding",
+            "/Encoding << /Differences [128 /equal] >>",
+        ] {
+            let content = "BT /F1 12 Tf 72 720 Td (2x=4) Tj ET";
+            let objs = vec![
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+                format!(
+                    "<< /Type /Font /Subtype /TrueType /BaseFont /Synthetic {enc} /FirstChar 32 /LastChar 126 /Widths [{}] >>",
+                    widths()
+                ),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            ];
+            assert!(texts(&assemble_pdf(&objs)).is_empty(), "{enc} must not fabricate ASCII");
+        }
     }
 }

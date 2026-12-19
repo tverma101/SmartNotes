@@ -32,6 +32,19 @@ final class Files {
     private static final int LARGEST_PICTURE = 2000;
     /** Ids Rust sets aside for one PDF. */
     private static final int MOST_PAGES = 1000;
+    /** Caps on backup zip decompression so a crafted archive cannot fill storage. */
+    private static final long MAX_RESTORE_BYTES = 512L * 1024 * 1024;
+    private static final int MAX_RESTORE_ENTRIES = 10_000;
+    private static final Object RESTORE_LOCK = new Object();
+
+    static final class PrintJob {
+        final String name;
+        final File pdf;
+        PrintJob(String name, File pdf) {
+            this.name = name;
+            this.pdf = pdf;
+        }
+    }
 
     /** What a backup holds: the library, the notes, their pictures and their recordings. */
     private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
@@ -115,70 +128,118 @@ final class Files {
     }
 
     static void export(Context c, Uri to, long id) {
-        try (InputStream in = java.nio.file.Files.newInputStream(source(c, id).toPath());
-                OutputStream out = c.getContentResolver().openOutputStream(to, "wt")) {
-            copy(in, out);
-            c.getMainExecutor().execute(() -> toast(c, "Saved"));
+        File src = null;
+        try {
+            src = takeSource(c, id);
+            try (InputStream in = java.nio.file.Files.newInputStream(src.toPath());
+                    OutputStream out = c.getContentResolver().openOutputStream(to, "wt")) {
+                if (out == null) throw new IOException("no output stream");
+                copy(in, out);
+                c.getMainExecutor().execute(() -> toast(c, "Saved"));
+            }
         } catch (IOException | RuntimeException e) {
             c.getMainExecutor().execute(() -> toast(c, "Couldn't save the PDF"));
+        } finally {
+            if (src != null) src.delete();
         }
     }
 
-    /** The PDF for this request. Never another request's. */
-    static File source(Context c, long id) throws IOException {
-        String path = new String(java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "ask-path-" + id + ".txt").toPath()), "UTF-8").trim();
-        if (path.isEmpty()) throw new IOException("no export path");
-        return new File(path);
+    /** Cleans up handoff files and the transient export PDF when an export picker is cancelled. */
+    static void dropExport(Context c, long id) {
+        new File(c.getFilesDir(), "ask-name-" + id + ".txt").delete();
+        new File(c.getFilesDir(), "ask-page-" + id + ".txt").delete();
+        try {
+            takeSource(c, id).delete();
+        } catch (IOException ignored) {
+        }
+    }
+
+    /** The PDF for this request, removing the ask-path handoff file once consumed. */
+    static File takeSource(Context c, long id) throws IOException {
+        File meta = new File(c.getFilesDir(), "ask-path-" + id + ".txt");
+        try {
+            String path = new String(java.nio.file.Files.readAllBytes(meta.toPath()), "UTF-8").trim();
+            if (path.isEmpty()) throw new IOException("no export path");
+            return new File(path);
+        } finally {
+            meta.delete();
+        }
+    }
+
+    /** Prepares a PDF copy in cacheDir/out off the UI thread for printing, removing the transient export PDF. */
+    static PrintJob preparePrint(Context c, long id) {
+        String name = takeName(c, id);
+        File src = null;
+        try {
+            src = takeSource(c, id);
+            File pdf = new File(Out.dir(c), "print-" + id + ".pdf");
+            java.nio.file.Files.copy(src.toPath(), pdf.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return new PrintJob(name, pdf);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        } finally {
+            if (src != null) src.delete();
+        }
     }
 
     /** Copies the PDF where another app may read it, under the note's name. Null if it can't. */
     static String lend(Context c, long id) {
-        String name = name(c, id);
+        String name = takeName(c, id);
         if (name.isEmpty()) name = "Note";
         // Each request has its own file, so a later share cannot replace this one.
         name += "-" + id + ".pdf";
+        File src = null;
         try {
-            java.nio.file.Files.copy(source(c, id).toPath(), new File(Out.dir(c), name).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            src = takeSource(c, id);
+            java.nio.file.Files.copy(src.toPath(), new File(Out.dir(c), name).toPath(), StandardCopyOption.REPLACE_EXISTING);
             return name;
         } catch (IOException e) {
             return null;
+        } finally {
+            if (src != null) src.delete();
         }
     }
 
     /** Puts one page of the PDF in the tablet's pictures. */
     static void shot(Context c, long id) {
-        String name = name(c, id);
-        int page = page(c, id);
+        String name = takeName(c, id);
+        int page = takePage(c, id);
         ContentResolver r = c.getContentResolver();
         Uri at = null;
-        try (ParcelFileDescriptor f = ParcelFileDescriptor.open(source(c, id), ParcelFileDescriptor.MODE_READ_ONLY);
-                PdfRenderer pdf = new PdfRenderer(f)) {
-            Bitmap b;
-            try (PdfRenderer.Page p = pdf.openPage(Math.max(0, Math.min(page, pdf.getPageCount() - 1)))) {
-                float k = PAGE_W / (float) p.getWidth();
-                b = Bitmap.createBitmap(PAGE_W, Math.round(p.getHeight() * k), Bitmap.Config.ARGB_8888);
-                b.eraseColor(Color.WHITE);
-                Matrix m = new Matrix();
-                m.setScale(k, k);
-                p.render(b, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+        File src = null;
+        try {
+            src = takeSource(c, id);
+            try (ParcelFileDescriptor f = ParcelFileDescriptor.open(src, ParcelFileDescriptor.MODE_READ_ONLY);
+                    PdfRenderer pdf = new PdfRenderer(f)) {
+                Bitmap b;
+                try (PdfRenderer.Page p = pdf.openPage(Math.max(0, Math.min(page, pdf.getPageCount() - 1)))) {
+                    float k = PAGE_W / (float) p.getWidth();
+                    b = Bitmap.createBitmap(PAGE_W, Math.round(p.getHeight() * k), Bitmap.Config.ARGB_8888);
+                    b.eraseColor(Color.WHITE);
+                    Matrix m = new Matrix();
+                    m.setScale(k, k);
+                    p.render(b, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                }
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Images.Media.DISPLAY_NAME, (name.isEmpty() ? "Note" : name) + ", page " + (page + 1) + ".png");
+                v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/SmartNotes");
+                v.put(MediaStore.Images.Media.IS_PENDING, 1);
+                at = r.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v);
+                if (at == null) throw new IOException("no room");
+                try (OutputStream out = r.openOutputStream(at)) {
+                    if (out == null || !b.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("not saved");
+                }
+                v.clear();
+                v.put(MediaStore.Images.Media.IS_PENDING, 0);
+                r.update(at, v, null, null);
+                c.getMainExecutor().execute(() -> toast(c, "Saved to Pictures"));
             }
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.Images.Media.DISPLAY_NAME, (name.isEmpty() ? "Note" : name) + ", page " + (page + 1) + ".png");
-            v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-            v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/SmartNotes");
-            v.put(MediaStore.Images.Media.IS_PENDING, 1);
-            at = r.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v);
-            if (at == null) throw new IOException("no room");
-            try (OutputStream out = r.openOutputStream(at)) {
-                if (out == null || !b.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("not saved");
-            }
-            v.clear();
-            v.put(MediaStore.Images.Media.IS_PENDING, 0);
-            r.update(at, v, null, null);
-            c.getMainExecutor().execute(() -> toast(c, "Saved to Pictures"));
         } catch (IOException | RuntimeException e) {
             if (at != null) r.delete(at, null, null);
             c.getMainExecutor().execute(() -> toast(c, "Couldn't save the picture"));
+        } finally {
+            if (src != null) src.delete();
         }
     }
 
@@ -200,19 +261,38 @@ final class Files {
         }
     }
 
-    /** Unpacks a backup into "restore" for Rust to look through. Only files a backup holds come out. */
+    /** Unpacks a backup into a clean "restore" dir with byte and entry caps. Aborts cleanly on error. */
     static void restore(Context c, Uri from) {
-        File into = new File(c.getFilesDir(), "restore");
-        try (InputStream in = c.getContentResolver().openInputStream(from); ZipInputStream z = new ZipInputStream(in)) {
-            into.mkdirs();
-            for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                if (e.isDirectory() || !KEPT.matcher(e.getName()).matches()) continue;
-                java.nio.file.Files.copy(z, new File(into, e.getName()).toPath(), StandardCopyOption.REPLACE_EXISTING);
+        synchronized (RESTORE_LOCK) {
+            File into = new File(c.getFilesDir(), "restore");
+            ReaderDownload.deleteTree(into);
+            try (InputStream in = c.getContentResolver().openInputStream(from)) {
+                if (in == null) throw new IOException("no input stream");
+                try (ZipInputStream z = new ZipInputStream(in)) {
+                    if (!into.mkdirs() && !into.isDirectory()) throw new IOException("no restore dir");
+                    long totalBytes = 0;
+                    int entries = 0;
+                    byte[] buf = new byte[1 << 16];
+                    for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                        if (++entries > MAX_RESTORE_ENTRIES) throw new IOException("too many backup entries");
+                        if (e.isDirectory() || !KEPT.matcher(e.getName()).matches()) continue;
+                        File dst = new File(into, e.getName());
+                        try (OutputStream out = new FileOutputStream(dst)) {
+                            for (int n; (n = z.read(buf)) > 0; ) {
+                                totalBytes += n;
+                                if (totalBytes > MAX_RESTORE_BYTES) throw new IOException("backup too large");
+                                out.write(buf, 0, n);
+                            }
+                        }
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                ReaderDownload.deleteTree(into);
+                c.getMainExecutor().execute(() -> toast(c, "Couldn't read that backup"));
+                return;
             }
-        } catch (IOException | RuntimeException e) {
-            // Whatever came out is checked by Rust, which says if it isn't a backup.
+            Pad.done(Pad.RESTORE, 0, 0);
         }
-        Pad.done(Pad.RESTORE, 0, 0);
     }
 
     static void copy(InputStream in, OutputStream out) throws IOException {
@@ -220,13 +300,16 @@ final class Files {
         for (int n; (n = in.read(some)) > 0; ) out.write(some, 0, n);
     }
 
-    /** The name for one export request. */
-    static String name(Context c, long id) {
+    /** The name for one export request, removing the ask-name handoff file once consumed. */
+    static String takeName(Context c, long id) {
+        File meta = new File(c.getFilesDir(), "ask-name-" + id + ".txt");
         try {
-            byte[] b = java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "ask-name-" + id + ".txt").toPath());
+            byte[] b = java.nio.file.Files.readAllBytes(meta.toPath());
             return clean(new String(b, "UTF-8"));
         } catch (IOException e) {
             return "Note";
+        } finally {
+            meta.delete();
         }
     }
 
@@ -234,12 +317,15 @@ final class Files {
         return s.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", " ").trim();
     }
 
-    private static int page(Context c, long id) {
+    private static int takePage(Context c, long id) {
+        File meta = new File(c.getFilesDir(), "ask-page-" + id + ".txt");
         try {
-            String s = new String(java.nio.file.Files.readAllBytes(new File(c.getFilesDir(), "ask-page-" + id + ".txt").toPath()), "UTF-8").trim();
+            String s = new String(java.nio.file.Files.readAllBytes(meta.toPath()), "UTF-8").trim();
             return Integer.parseInt(s);
         } catch (IOException | NumberFormatException e) {
             return 0;
+        } finally {
+            meta.delete();
         }
     }
 
@@ -252,11 +338,16 @@ final class Files {
     }
 
     private static void png(Context c, Bitmap b, long id) throws IOException {
-        File at = new File(c.getFilesDir(), "asset-" + id + ".png"), part = new File(c.getCacheDir(), "part.png");
-        try (OutputStream out = new FileOutputStream(part)) {
-            if (!b.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("not a picture");
+        File at = new File(c.getFilesDir(), "asset-" + id + ".png");
+        File part = File.createTempFile("part-", ".png", c.getCacheDir());
+        try {
+            try (OutputStream out = new FileOutputStream(part)) {
+                if (!b.compress(Bitmap.CompressFormat.PNG, 100, out)) throw new IOException("not a picture");
+            }
+            java.nio.file.Files.move(part.toPath(), at.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            part.delete();
         }
-        java.nio.file.Files.move(part.toPath(), at.toPath(), StandardCopyOption.REPLACE_EXISTING);
     }
 
     private static void toast(Context c, String s) {

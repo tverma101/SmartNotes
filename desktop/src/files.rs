@@ -60,20 +60,23 @@ pub fn open_pdf(pdf: &Path, dir: &Path, first: u64) -> Result<Opened, PdfProblem
     let count = pages.len() as u64;
     for (k, page) in pages.into_iter().enumerate() {
         let id = first + k as u64;
-        let asset = store::asset(dir, id);
-        if fs::rename(&page, &asset).is_err() {
+        let Some(bitmap) = store::decode_png(&page) else {
             remove_prefix(&prefix);
-            return Err(PdfProblem::Keep);
-        }
-        let Some(bitmap) = store::picture(dir, id) else {
-            remove_prefix(&prefix);
+            for j in 0..k {
+                store::discard_picture(dir, first + j as u64);
+            }
             return Err(PdfProblem::Keep);
         };
-        if store::save_picture(dir, id, &store::on_page(&bitmap)).is_err() {
+        let _ = fs::remove_file(&page);
+        if store::save_picture_nosync_dir(dir, id, &store::on_page(&bitmap)).is_err() {
             remove_prefix(&prefix);
+            for j in 0..=k {
+                store::discard_picture(dir, first + j as u64);
+            }
             return Err(PdfProblem::Keep);
         }
     }
+    store::sync_dir(dir);
     remove_prefix(&prefix);
     // The born-digital text layer, extracted from the file itself. This
     // runs on the files thread; a file too large to hold simply offers

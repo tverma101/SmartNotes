@@ -639,15 +639,23 @@ impl Session {
 /// file, when the directory holds one, is parsed here; core refuses it
 /// unless its recognizer identity matches this bundle.
 pub fn open_reader(bundle_dir: &Path, library: Option<&Path>) -> Result<OnnxReader<Session>, String> {
-    let bundle = Bundle::load(bundle_dir).map_err(|e| format!("bundle refused: {e:?}"))?;
-    let session = Session::open(library, &bundle_dir.join(smartnotes::reader_onnx::ENCODER_FILE), &bundle_dir.join(smartnotes::reader_onnx::DECODER_FILE))?;
-    let mut reader = OnnxReader::new(bundle, session);
-    let calib_path = bundle_dir.join("tablet-reading-calibration.json");
-    if calib_path.is_file() {
-        let text = std::fs::read_to_string(&calib_path).map_err(|_| "calibration unreadable".to_string())?;
-        reader.calibration = Some(Calibration::parse(&text).ok_or_else(|| "calibration malformed".to_string())?);
-    }
-    Ok(reader)
+    Bundle::load_with(bundle_dir, |bundle| {
+        let session = Session::open(
+            library,
+            &bundle_dir.join(smartnotes::reader_onnx::ENCODER_FILE),
+            &bundle_dir.join(smartnotes::reader_onnx::DECODER_FILE),
+        )?;
+        let mut reader = OnnxReader::new(bundle, session);
+        let calib_path = bundle_dir.join("tablet-reading-calibration.json");
+        if calib_path.is_file() {
+            let text = std::fs::read_to_string(&calib_path)
+                .map_err(|_| "calibration unreadable".to_string())?;
+            reader.calibration = Some(
+                Calibration::parse(&text).ok_or_else(|| "calibration malformed".to_string())?,
+            );
+        }
+        Ok(reader)
+    })
 }
 
 impl Drop for Session {

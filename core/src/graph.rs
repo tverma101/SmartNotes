@@ -616,6 +616,16 @@ impl App {
         }
     }
 
+    /// Cancels an active plot interaction only when `id` participated in it.
+    pub(crate) fn drop_plot_pointer(&mut self, id: i32) {
+        if self.aid.fingers.iter().any(|f| f.0 == id)
+            || self.aid.lift.is_some_and(|l| l.0 == id)
+            || self.aid.carry.as_ref().is_some_and(|c| c.id == id)
+        {
+            self.drop_plot();
+        }
+    }
+
     // ---- touching ----
 
     /// Something came down on the page. True if that's all there is to it.

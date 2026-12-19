@@ -8,6 +8,9 @@ use crate::store::Bitmap;
 const CELL: f32 = PAGE_W / 1504.0;
 /// Room left around print.
 const EDGE: f32 = 14.0;
+/// Local-paper tile grid dimensions for strict luminance thresholds.
+const TILES_X: usize = 6;
+const TILES_Y: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 struct Blob {
@@ -58,70 +61,29 @@ fn percentile(seen: &[u32; 256]) -> u32 {
     255
 }
 
-/// The paper's own luminance: the level nine pixels in ten sit at or below.
-fn paper_level(page: &Bitmap) -> u32 {
-    let (w, h) = (page.w as usize, page.h as usize);
-    let mut seen = [0u32; 256];
-    (0..w * h).step_by(7).for_each(|i| seen[luminance(page, i) as usize] += 1);
-    percentile(&seen)
-}
-
-/// Where the page is darker than `limit`, one cell at a time.
-fn grid(page: &Bitmap, limit: u32) -> (Vec<bool>, usize, usize) {
-    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
-    let (w, h) = (page.w as usize, page.h as usize);
-    let mut out = vec![false; gw * gh];
-    for y in 0..h {
-        let gy = y * gh / h;
-        for x in 0..w {
-            if luminance(page, y * w + x) < limit {
-                out[gy * gw + x * gw / w] = true;
-            }
-        }
-    }
-    (out, gw, gh)
-}
-
-/// Where the print is, one cell at a time. Photos are greyer than white, so
-/// print is anything well below the paper.
-fn ink(page: &Bitmap) -> (Vec<bool>, usize, usize) {
-    grid(page, paper_level(page) * 6 / 10)
-}
-
-/// Tiles across and down the page for the strict test's local paper
-/// level. A tile is well under a fifth of the page across, so paper that
-/// darkens across a photographed page stays near its own tile's level,
-/// while a figure smaller than a few tiles still stands out against the
-/// paper in and around its tile.
-const TILES_X: usize = 6;
-const TILES_Y: usize = 8;
-
-/// Where anything that is not near-paper sits, one cell at a time.
-/// Cutting a picture needs this stricter test: a light figure the print
-/// finder cannot see must still block a cut through it. "Near paper" is
-/// judged locally, against a rolling tile estimate with the tiles around
-/// it, not one level for the whole page: uneven light, a shadow or a
-/// grey scan darkens blank paper in one place, and a single global level
-/// would call that paper ink everywhere and stop every cut. A cell is
-/// not near paper when it is well below its own tile's paper level, or
-/// well below the brightest paper level in the tiles touching it (kept
-/// looser, so a plain gradient, whose neighbouring tiles are only a
-/// little brighter, cannot trip it, but a light figure filling its tile
-/// still can). A figure larger than the whole neighbourhood reads as
-/// paper, which is the limit of any local test.
-fn strict(page: &Bitmap) -> (Vec<bool>, usize, usize) {
-    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
+/// Computes both the global 90th-percentile paper level and the 48 local tile
+/// strict luminance thresholds in one sampled pass over `page`.
+fn strict_limits(page: &Bitmap) -> (u32, [u32; TILES_X * TILES_Y]) {
     let (w, h) = (page.w as usize, page.h as usize);
     if w == 0 || h == 0 {
-        return (vec![false; gw * gh], gw, gh);
+        return (255, [255; TILES_X * TILES_Y]);
     }
-    let tile = |x: usize, y: usize| (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X + (x * TILES_X / w).min(TILES_X - 1);
-    let global = paper_level(page);
-    let mut hist = vec![[0u32; 256]; TILES_X * TILES_Y];
+    let mut hist = [[0u32; 256]; TILES_X * TILES_Y];
+    let mut global_hist = [0u32; 256];
     for i in (0..w * h).step_by(7) {
-        hist[tile(i % w, i / w)][luminance(page, i) as usize] += 1;
+        let (x, y) = (i % w, i / w);
+        let lum = luminance(page, i) as usize;
+        let t = (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X + (x * TILES_X / w).min(TILES_X - 1);
+        hist[t][lum] += 1;
+        global_hist[lum] += 1;
     }
-    let levels: Vec<u32> = hist.iter().map(|seen| if seen.iter().sum::<u32>() == 0 { global } else { percentile(seen) }).collect();
+    let global = percentile(&global_hist);
+    let mut levels = [global; TILES_X * TILES_Y];
+    for (t, seen) in hist.iter().enumerate() {
+        if seen.iter().any(|&c| c != 0) {
+            levels[t] = percentile(seen);
+        }
+    }
     let mut limits = [0u32; TILES_X * TILES_Y];
     for ty in 0..TILES_Y {
         for tx in 0..TILES_X {
@@ -135,16 +97,94 @@ fn strict(page: &Bitmap) -> (Vec<bool>, usize, usize) {
             limits[ty * TILES_X + tx] = (own * 85 / 100).max(near * 78 / 100);
         }
     }
-    let mut out = vec![false; gw * gh];
+    (global, limits)
+}
+
+/// Reusable strict-ink mask and row occupancy for one worksheet page, built in
+/// a single pass over the bitmap so room checks and pinch targeting never
+/// rescan 3M pixels per question.
+pub struct StrictMask {
+    grid: Vec<bool>,
+    gw: usize,
+    gh: usize,
+    occ: Vec<bool>,
+}
+
+impl StrictMask {
+    pub fn of(page: &Bitmap) -> Self {
+        let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
+        let (w, h) = (page.w as usize, page.h as usize);
+        let mut grid = vec![false; gw * gh];
+        let mut occ = vec![false; gh];
+        if w == 0 || h == 0 {
+            return StrictMask { grid, gw, gh, occ };
+        }
+        let (_, limits) = strict_limits(page);
+        let tx_of: Vec<usize> = (0..w).map(|x| (x * TILES_X / w).min(TILES_X - 1)).collect();
+        let gx_of: Vec<usize> = (0..w).map(|x| x * gw / w).collect();
+        for y in 0..h {
+            let gy = y * gh / h;
+            let ty_base = (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X;
+            let row_off = gy * gw;
+            let px_row = y * w;
+            let mut row_dark = occ[gy];
+            for x in 0..w {
+                if luminance(page, px_row + x) < limits[ty_base + tx_of[x]] {
+                    grid[row_off + gx_of[x]] = true;
+                    row_dark = true;
+                }
+            }
+            occ[gy] = row_dark;
+        }
+        StrictMask { grid, gw, gh, occ }
+    }
+
+    pub fn blank_at(&self, y: f32) -> bool {
+        blank_rows(&self.occ, y - 6.0, y + 6.0)
+    }
+
+    pub fn print_bottom_in(&self, x0: f32, x1: f32, y0: f32, y1: f32) -> Option<f32> {
+        let (c0, c1) = (cell(x0, self.gw), cell(x1, self.gw));
+        let (r0, r1) = (cell(y0, self.gh), cell(y1, self.gh));
+        (r0..r1)
+            .rev()
+            .find(|&r| self.grid[r * self.gw + c0..r * self.gw + c1].iter().any(|d| *d))
+            .map(|r| (r + 1) as f32 * CELL)
+    }
+}
+
+/// One pass computing both the print grid (`ink`) and strict row occupancy
+/// (`occ`) without allocating a second 3M-byte grid.
+fn ink_and_occ(page: &Bitmap) -> (Vec<bool>, Vec<bool>, usize, usize) {
+    let (gw, gh) = ((PAGE_W / CELL).round() as usize, (PAGE_H / CELL).round() as usize);
+    let (w, h) = (page.w as usize, page.h as usize);
+    let mut grid = vec![false; gw * gh];
+    let mut occ = vec![false; gh];
+    if w == 0 || h == 0 {
+        return (grid, occ, gw, gh);
+    }
+    let (global, limits) = strict_limits(page);
+    let ink_limit = global * 6 / 10;
+    let tx_of: Vec<usize> = (0..w).map(|x| (x * TILES_X / w).min(TILES_X - 1)).collect();
+    let gx_of: Vec<usize> = (0..w).map(|x| x * gw / w).collect();
     for y in 0..h {
         let gy = y * gh / h;
+        let ty_base = (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X;
+        let row_off = gy * gw;
+        let px_row = y * w;
+        let mut row_dark = occ[gy];
         for x in 0..w {
-            if luminance(page, y * w + x) < limits[tile(x, y)] {
-                out[gy * gw + x * gw / w] = true;
+            let lum = luminance(page, px_row + x);
+            if lum < ink_limit {
+                grid[row_off + gx_of[x]] = true;
+            }
+            if !row_dark && lum < limits[ty_base + tx_of[x]] {
+                row_dark = true;
             }
         }
+        occ[gy] = row_dark;
     }
-    (out, gw, gh)
+    (grid, occ, gw, gh)
 }
 
 /// Each patch of touching print.
@@ -269,9 +309,7 @@ pub fn found(page: &Bitmap, first: bool) -> Vec<Found> {
 /// twice; the row test is the strict one, because a cut may only pass
 /// through blank paper, never through a light figure.
 pub fn survey(page: &Bitmap, first: bool) -> (Vec<Found>, Vec<bool>) {
-    let (grid, gw, gh) = ink(page);
-    let (strict_grid, _, _) = strict(page);
-    let occ: Vec<bool> = (0..gh).map(|r| strict_grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect();
+    let (grid, occ, gw, gh) = ink_and_occ(page);
     let runs = runs(blobs(&grid, gw, gh));
     if runs.is_empty() {
         return (Vec::new(), occ);
@@ -361,20 +399,35 @@ fn cell(v: f32, n: usize) -> usize {
 /// Whether each row of grid cells, across the whole width, holds anything
 /// that is not near-paper white. This strict test is the one cuts use.
 pub fn occupancy(page: &Bitmap) -> Vec<bool> {
-    let (grid, gw, gh) = strict(page);
-    (0..gh).map(|r| grid[r * gw..(r + 1) * gw].iter().any(|d| *d)).collect()
+    let gh = (PAGE_H / CELL).round() as usize;
+    let (w, h) = (page.w as usize, page.h as usize);
+    let mut occ = vec![false; gh];
+    if w == 0 || h == 0 {
+        return occ;
+    }
+    let (_, limits) = strict_limits(page);
+    let tx_of: Vec<usize> = (0..w).map(|x| (x * TILES_X / w).min(TILES_X - 1)).collect();
+    for y in 0..h {
+        let gy = y * gh / h;
+        if occ[gy] {
+            continue;
+        }
+        let ty_base = (y * TILES_Y / h).min(TILES_Y - 1) * TILES_X;
+        let px_row = y * w;
+        for x in 0..w {
+            if luminance(page, px_row + x) < limits[ty_base + tx_of[x]] {
+                occ[gy] = true;
+                break;
+            }
+        }
+    }
+    occ
 }
 
 /// The bottom of what is not near-paper white inside x0..x1, y0..y1 (page
 /// units, page-relative), or None when that span holds only blank paper.
 pub fn print_bottom_in(page: &Bitmap, x0: f32, x1: f32, y0: f32, y1: f32) -> Option<f32> {
-    let (grid, gw, gh) = strict(page);
-    let (c0, c1) = (cell(x0, gw), cell(x1, gw));
-    let (r0, r1) = (cell(y0, gh), cell(y1, gh));
-    (r0..r1)
-        .rev()
-        .find(|&r| grid[r * gw + c0..r * gw + c1].iter().any(|d| *d))
-        .map(|r| (r + 1) as f32 * CELL)
+    StrictMask::of(page).print_bottom_in(x0, x1, y0, y1)
 }
 
 /// Whether the paper just around `y` (page units) is blank across the
@@ -507,5 +560,27 @@ mod tests {
         );
         assert_eq!(questions(&page, true).len(), 2, "the first page's top row is a title");
         assert_eq!(questions(&page, false).len(), 3, "a later page keeps every row");
+    }
+
+    #[test]
+    fn strict_mask_matches_standalone_helpers_and_survey() {
+        let page = crate::print::page(
+            &[
+                crate::print::print(65., 180., 24., "1. Solve 2x = 8"),
+                crate::print::print(65., 460., 24., "2. Solve 3x = 9"),
+            ],
+            &[],
+        );
+        let mask = StrictMask::of(&page);
+        let (found, occ) = survey(&page, false);
+        assert_eq!(occ, occupancy(&page), "single-pass survey occupancy matches occupancy()");
+        assert!(!found.is_empty());
+        for y in [100.0f32, 190.0, 320.0, 470.0, 650.0] {
+            assert_eq!(mask.blank_at(y), blank_at(&page, y), "blank_at mismatch at y={y}");
+        }
+        assert_eq!(
+            mask.print_bottom_in(40.0, 540.0, 140.0, 260.0),
+            print_bottom_in(&page, 40.0, 540.0, 140.0, 260.0),
+        );
     }
 }

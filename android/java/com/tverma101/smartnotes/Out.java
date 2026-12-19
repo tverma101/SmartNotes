@@ -22,6 +22,16 @@ public final class Out extends ContentProvider {
         return d;
     }
 
+    /** Clears temporary shared/printed PDFs left from earlier launches. */
+    static void prune(Context c) {
+        File d = new File(c.getCacheDir(), "out");
+        File[] files = d.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f.isFile()) f.delete();
+        }
+    }
+
     static Uri uri(Context c, String name) {
         return new Uri.Builder().scheme("content").authority(c.getPackageName() + ".out").appendPath(name).build();
     }

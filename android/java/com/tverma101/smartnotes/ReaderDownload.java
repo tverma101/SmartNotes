@@ -1,8 +1,7 @@
 package com.tverma101.smartnotes;
 
 import android.content.Context;
-import android.system.ErrnoException;
-import android.system.Os;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.File;
@@ -29,6 +28,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class ReaderDownload {
     private static final String TAG = "ReaderDownload";
 
+    /** Serializes reader provisioning, download install, and deletion so they never race on disk. */
+    static final Object OP_LOCK = new Object();
+
     /** The bundle files, in download order. The calibration is optional. */
     private static final String[] FILES = {
             "config.json",
@@ -44,40 +46,83 @@ final class ReaderDownload {
     private static final long READ_MS = 30_000;
     private static final long BUDGET_MS = 15 * 60_000;
 
-    private static final AtomicBoolean running = new AtomicBoolean(false);
+    private static final Object RUN_LOCK = new Object();
+    private static boolean running;
     private static final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private static volatile HttpURLConnection activeConn;
 
     private ReaderDownload() {
     }
 
     static void start(Context c) {
-        if (!running.compareAndSet(false, true)) return;
-        cancelled.set(false);
-        File files = c.getFilesDir();
-        new Thread(() -> run(files), "reader-download").start();
+        File files = c.getApplicationContext().getFilesDir();
+        synchronized (RUN_LOCK) {
+            if (!running) {
+                running = true;
+                cancelled.set(false);
+                new Thread(() -> run(files), "reader-download").start();
+                return;
+            }
+        }
+        // A prior download may still be winding down right after cancel().
+        // Wait briefly for it to exit rather than silently dropping the tap
+        // and stranding Core in Downloading(0).
+        new Thread(() -> {
+            long limit = SystemClock.elapsedRealtime() + 5_000;
+            synchronized (RUN_LOCK) {
+                while (running) {
+                    long left = limit - SystemClock.elapsedRealtime();
+                    if (left <= 0) {
+                        finish(1, "Still stopping the previous download. Try again.");
+                        return;
+                    }
+                    try {
+                        RUN_LOCK.wait(left);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        finish(1, "The reader download could not start. Try again.");
+                        return;
+                    }
+                }
+                running = true;
+                cancelled.set(false);
+            }
+            run(files);
+        }, "reader-download").start();
     }
 
     static void cancel() {
         cancelled.set(true);
+        HttpURLConnection conn = activeConn;
+        if (conn != null) {
+            new Thread(conn::disconnect, "reader-cancel").start();
+        }
     }
 
     /** Reader off, session released, files gone. Notes are never touched. */
     static void deleteReader(Context c) {
-        File files = c.getFilesDir();
+        cancel();
+        File files = c.getApplicationContext().getFilesDir();
         // The external reader folder is the manual provisioning source
         // (push-reader.sh); deleting only the installed copy would let
         // the next launch silently bring the reader back.
-        File external = c.getExternalFilesDir(null);
+        File external = c.getApplicationContext().getExternalFilesDir(null);
         new Thread(() -> {
-            try {
-                Pad.setReaderEnabled(false);
-            } catch (Exception e) {
-                Log.w(TAG, "releasing the reader failed");
+            synchronized (OP_LOCK) {
+                try {
+                    Pad.dropReader();
+                } catch (Exception e) {
+                    Log.w(TAG, "releasing the reader failed");
+                }
+                deleteTree(new File(files, "reader"));
+                deleteTree(new File(files, "reader.old"));
+                deleteTree(new File(files, "reader.tmp"));
+                deleteTree(staging(files));
+                deleteTree(new File(files, "reader-packed"));
+                if (external != null) deleteTree(new File(external, "reader"));
+                Pad.loadReader();
+                Log.i(TAG, "reader files deleted");
             }
-            deleteTree(new File(files, "reader"));
-            deleteTree(staging(files));
-            if (external != null) deleteTree(new File(external, "reader"));
-            Log.i(TAG, "reader files deleted");
         }, "reader-delete").start();
     }
 
@@ -93,92 +138,96 @@ final class ReaderDownload {
             String base = ReaderUrl.BASE_URL;
             if (base.isEmpty()) {
                 message = "This build has no reader download address. Nothing was changed.";
-                finish(1, message);
-                return;
-            }
-            while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-            if (!allowed(base)) {
-                finish(1, "The reader download address must use https. Nothing was changed.");
-                return;
-            }
-            deleteTree(stage);
-            if (!stage.mkdirs() && !stage.isDirectory()) {
-                finish(1, message);
-                return;
-            }
-            long deadline = System.currentTimeMillis() + BUDGET_MS;
-            // Best-effort lengths first, so progress can count bytes. A
-            // server without them falls back to counting whole files.
-            long[] lengths = new long[FILES.length];
-            long totalKnown = 0;
-            boolean allKnown = true;
-            for (int i = 0; i < FILES.length; i++) {
-                if (cancelled.get()) {
-                    finish(2, "");
-                    return;
-                }
-                lengths[i] = headLength(base + "/" + FILES[i]);
-                if (lengths[i] < 0) {
-                    allKnown = false;
+            } else {
+                while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+                if (!allowed(base)) {
+                    message = "The reader download address must use https. Nothing was changed.";
                 } else {
-                    totalKnown += lengths[i];
-                }
-            }
-            long total = allKnown && totalKnown > 0 ? totalKnown : 0;
-            long doneBytes = 0;
-            int percent = -1;
-            for (int i = 0; i < FILES.length; i++) {
-                String name = FILES[i];
-                if (cancelled.get()) {
-                    finish(2, "");
-                    return;
-                }
-                Progress progress = new Progress(doneBytes, total, percent);
-                long length = fetch(base + "/" + name, name, stage, deadline, progress);
-                percent = progress.percent;
-                if (length == SKIPPED) {
-                    if (OPTIONAL.equals(name)) continue;
-                    finish(1, message);
-                    return;
-                }
-                if (length < 0) {
-                    finish(cancelled.get() ? 2 : 1, cancelled.get() ? "" : message);
-                    return;
-                }
-                doneBytes += length;
-                if (total == 0) {
-                    int at = (int) Math.min(99, (i + 1) * 100L / FILES.length);
-                    if (at > percent) {
-                        percent = at;
-                        Pad.readerProgress(percent);
+                    deleteTree(stage);
+                    if (stage.mkdirs() || stage.isDirectory()) {
+                        long[] out = downloadAll(base, stage, files);
+                        code = (int) out[0];
+                        if (code == 0) {
+                            message = "";
+                        } else if (code == 2) {
+                            message = "";
+                        } else if (out[1] == 2) {
+                            message = "The downloaded reader did not match its pinned checks. Nothing was changed.";
+                        }
                     }
                 }
             }
-            if (cancelled.get()) {
-                finish(2, "");
-                return;
-            }
-            try {
-                Os.setenv("SMARTNOTES_READER_SRC_DIR", stage.getPath(), true);
-            } catch (ErrnoException e) {
-                finish(1, message);
-                return;
-            }
-            int installed = Pad.provisionReader();
-            if (installed == 0) {
-                Pad.loadReader();
-                code = 0;
-                message = "";
-            } else if (installed == 2) {
-                message = "The downloaded reader did not match its pinned checks. Nothing was changed.";
-            }
-            finish(code, message);
         } catch (Exception e) {
             Log.w(TAG, "the reader download could not be made");
-            finish(cancelled.get() ? 2 : 1, cancelled.get() ? "" : message);
+            if (cancelled.get()) {
+                code = 2;
+                message = "";
+            }
         } finally {
+            activeConn = null;
             deleteTree(stage);
-            running.set(false);
+            synchronized (RUN_LOCK) {
+                running = false;
+                RUN_LOCK.notifyAll();
+            }
+        }
+        // Notify Core only AFTER staging is cleaned and `running` is false,
+        // so an immediate Retry/Download tap can never be dropped.
+        finish(code, message);
+    }
+
+    /** Returns `[code, provisionStatus]` where code is 0 ok, 1 failed, 2 cancelled. */
+    private static long[] downloadAll(String base, File stage, File files) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + BUDGET_MS;
+        // Best-effort lengths first, so progress can count bytes. A
+        // server without them falls back to counting whole files.
+        long[] lengths = new long[FILES.length];
+        long totalKnown = 0;
+        boolean allKnown = true;
+        for (int i = 0; i < FILES.length; i++) {
+            if (cancelled.get()) return new long[] {2, 0};
+            boolean optional = OPTIONAL.equals(FILES[i]);
+            lengths[i] = headLength(base + "/" + FILES[i], optional);
+            if (lengths[i] < 0) {
+                allKnown = false;
+            } else {
+                totalKnown += lengths[i];
+            }
+        }
+        long total = allKnown && totalKnown > 0 ? totalKnown : 0;
+        long doneBytes = 0;
+        int percent = -1;
+        for (int i = 0; i < FILES.length; i++) {
+            String name = FILES[i];
+            if (cancelled.get()) return new long[] {2, 0};
+            Progress progress = new Progress(doneBytes, total, percent);
+            long length = fetch(base + "/" + name, name, stage, deadline, progress);
+            percent = progress.percent;
+            if (length == SKIPPED) {
+                if (OPTIONAL.equals(name)) continue;
+                return new long[] {1, 0};
+            }
+            if (length < 0) {
+                return new long[] {cancelled.get() ? 2 : 1, 0};
+            }
+            doneBytes += length;
+            if (total == 0) {
+                int at = (int) Math.min(99, (i + 1) * 100L / FILES.length);
+                if (at > percent) {
+                    percent = at;
+                    Pad.readerProgress(percent);
+                }
+            }
+        }
+        synchronized (OP_LOCK) {
+            if (cancelled.get()) return new long[] {2, 0};
+            File dst = new File(files, "reader");
+            int installed = Pad.provisionReader(stage.getPath(), dst.getPath());
+            if (installed == 0) {
+                Pad.loadReader();
+                return new long[] {0, 0};
+            }
+            return new long[] {1, installed};
         }
     }
 
@@ -206,20 +255,24 @@ final class ReaderDownload {
         }
     }
 
-    /** Content-Length by HEAD, or -1 when the server will not say. */
-    private static long headLength(String address) {
+    /** Content-Length by HEAD, 0 for an absent optional file, or -1 when unknown. */
+    private static long headLength(String address, boolean optional) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(address).openConnection();
+            activeConn = conn;
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout((int) CONNECT_MS);
             conn.setReadTimeout((int) READ_MS);
             conn.setRequestMethod("HEAD");
-            if (conn.getResponseCode() != 200) return -1;
+            int status = conn.getResponseCode();
+            if (status == 404 && optional) return 0;
+            if (status != 200) return -1;
             return conn.getContentLengthLong();
         } catch (Exception e) {
             return -1;
         } finally {
+            activeConn = null;
             if (conn != null) conn.disconnect();
         }
     }
@@ -231,6 +284,7 @@ final class ReaderDownload {
      */
     private static long fetch(String address, String name, File stage, long deadline, Progress progress) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection();
+        activeConn = conn;
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout((int) CONNECT_MS);
         conn.setReadTimeout((int) READ_MS);
@@ -253,7 +307,7 @@ final class ReaderDownload {
                 byte[] buf = new byte[8192];
                 int n;
                 while ((n = in.read(buf)) >= 0) {
-                    if (cancelled.get() || System.currentTimeMillis() > deadline) {
+                    if (cancelled.get() || SystemClock.elapsedRealtime() > deadline) {
                         part.delete();
                         return -1;
                     }
@@ -272,6 +326,7 @@ final class ReaderDownload {
             }
             return total;
         } finally {
+            activeConn = null;
             conn.disconnect();
         }
     }
