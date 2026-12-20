@@ -5389,7 +5389,6 @@ impl App {
             // The key was typed for another address than the one saved now:
             // it is never stored for (or sent to) this one. The address and
             // model still save; the key has to be typed again here.
-            self.explain_key.clear();
             dropped_key = true;
             None
         } else {
@@ -5413,9 +5412,10 @@ impl App {
         let origin_changed = self.explainer.origin() != Some(endpoint.origin());
         let remove_key = origin_changed && self.explainer.key_saved;
         // Moving to a new address takes the saved key out of the store. With
-        // the typed key dropped, that would leave no key anywhere, so the
-        // save waits until the key is typed for the new address.
-        if dropped_key && remove_key {
+        // the typed key dropped, that would leave no key anywhere for an
+        // address that needs one, so the save waits, keeping everything as
+        // it was, until the key is typed for the new address.
+        if dropped_key && remove_key && !explainer::key_optional_for_url(&endpoint_raw) {
             let message = "The key you typed was for another address. Type it again for this one.".to_string();
             self.explainer_error = message.clone();
             self.say(&message);

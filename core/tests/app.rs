@@ -15394,6 +15394,24 @@ fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
     assert_eq!(save.base_url, "https://b.example.com/v1");
     assert_eq!(save.key.as_deref(), Some("key-for-b"));
 
+    // With a key saved for b.example.com, a key typed for it never goes
+    // to c.example.com, and Save waits rather than leave no key at all,
+    // however often it is tapped.
+    d.app.explainer_saved(true);
+    d.app.tap(Hit::ExplainerKey);
+    d.write("another-key-for-b");
+    d.app.key('\n');
+    address(&mut d, "https://c.example.com/v1");
+    let _ = std::mem::take(&mut d.app.asks);
+    for _ in 0..2 {
+        d.app.tap(Hit::ExplainerSaveSettings);
+        assert!(
+            !d.app.asks.iter().any(|a| matches!(a, smartnotes::app::Ask::ExplainerSave(_))),
+            "nothing is saved and b.example.com keeps its key"
+        );
+    }
+    assert!(d.app.explainer_settings().key_saved);
+
     // A key typed before any address is set belongs to the first one given.
     let fresh = folder("explainer-key-first-address");
     let mut e = Desk::of(App::load(1200.0, 750.0, 2.0, &fresh), |_| {});
