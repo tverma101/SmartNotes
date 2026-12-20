@@ -5273,6 +5273,11 @@ impl App {
                     format!("{count} models · grouped by provider")
                 };
             }
+            // A list for a provider that is not the saved one went out with
+            // no key, so a refusal says nothing about the key typed here.
+            Err(explainer::ExplainerError::Unauthorized) if !self.explainer_key_follows() => {
+                self.explain_models_note = "This provider lists its models only with a key. Save its key, then load them.".into();
+            }
             Err(err) => {
                 self.explain_models_note = err.message();
             }

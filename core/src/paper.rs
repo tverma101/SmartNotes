@@ -1463,6 +1463,9 @@ impl App {
         let revealed = h.reveal >= TipReveal::Equation || answer_a >= 1.0;
         let text = match (&h.answer, revealed, ghost_lay.is_some() || answer_lay.is_some()) {
             (Some(answer), true, false) if quiet => format!("Try {answer}."),
+            // Shown, but the fix could not be set as maths: say what is
+            // wrong rather than leave an empty tip.
+            (None, true, false) if quiet => shown_message.to_string(),
             _ if quiet => String::new(),
             (Some(answer), true, false) => format!("{shown_message} Try {answer}."),
             _ => shown_message.to_string(),
