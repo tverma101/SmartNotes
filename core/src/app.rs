@@ -17,7 +17,7 @@ use crate::explainer::{
 };
 use crate::math::{
     ApplicationEvidence, Continuity, Counterexample, DerivativeDomain, DerivativeEvidence, ExtremumKind,
-    LimitValue, SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
+    LimitValue, PrecalcEvidence, SeriesResult, SeriesVerdict, TrigEvidence, TrigProof,
 };
 use crate::store::{self, Folder, Shelf, Sort, View};
 use crate::theme::*;
@@ -5576,6 +5576,8 @@ impl App {
         };
         let limit = |value: LimitValue| match value {
             LimitValue::Finite(value) => number(value),
+            LimitValue::Constant(value) => value.text(),
+            LimitValue::Symbolic(value) => value.as_str().to_string(),
             LimitValue::PositiveInfinity => "+∞".to_string(),
             LimitValue::NegativeInfinity => "-∞".to_string(),
             LimitValue::DoesNotExist => "DNE".to_string(),
@@ -5634,6 +5636,7 @@ impl App {
                 ),
                 _ => format!("the written domains differ at {name} = {}", at.display()),
             },
+            TrigEvidence::Undefined { at } => format!("the written derivative is undefined at x = {at}"),
             TrigEvidence::IdentityPair(pair) => format!(
                 "at x = {}, y = {}, the sides are {} and {}",
                 pair.at_x.display(),
@@ -5711,10 +5714,47 @@ impl App {
                     pair.at_y.display()
                 )
             }
+            TrigEvidence::Undefined { at } => {
+                format!("True wherever both sides are defined, but one of them is undefined at x = {at}.")
+            }
             _ => "True wherever both sides are defined.".to_string(),
         };
         let witness = |c: &crate::math::Counterexample| {
             let name = c.written_name().unwrap_or('x');
+            if let Some(evidence) = c.precalc_evidence() {
+                use crate::math::PrecalcEvidence::*;
+                return match evidence {
+                    ConicPoint { at, premise, claimed } => format!(
+                        "the point {at} is on one conic but not the other ({premise} against {claimed})"
+                    ),
+                    ConicValue { kind, actual, claimed } => {
+                        format!("the {kind} is {actual}, not {claimed}")
+                    }
+                    PolarPoint { at, premise, claimed } => format!(
+                        "the point {at} is on one curve but not the other ({premise} against {claimed})"
+                    ),
+                    PolarValue { actual, claimed } => {
+                        format!("the exact value is {actual}, not {claimed}")
+                    }
+                    ParametricPoint { at, premise, claimed } => format!(
+                        "the point {at} comes from the parametric curve ({premise}), but the claimed equation gives {claimed}"
+                    ),
+                    TriangleValue { name, actual, claimed } => {
+                        format!("{name} is {actual}, not {claimed}")
+                    }
+                    SignSample { at, actual, claimed } => format!(
+                        "at x = {}, the expression is {actual}, not {claimed}",
+                        number(*at)
+                    ),
+                    SignEndpoint { at, actual, claimed } => format!(
+                        "x = {} is {actual}, not {claimed}",
+                        number(*at)
+                    ),
+                    RationalClaim { kind, actual, claimed } => {
+                        format!("the {kind} is {actual}, not {claimed}")
+                    }
+                };
+            }
             if let Some(evidence) = c.unit_evidence() {
                 return match evidence {
                     crate::math::UnitEvidence::Values { actual, claimed } => {
@@ -5824,6 +5864,12 @@ impl App {
                     },
                     crate::math::IntegralEvidence::Value { actual, claimed } => {
                         format!("the integral is {}, not {}", number(*actual), number(*claimed))
+                    }
+                    crate::math::IntegralEvidence::ValueConst { actual, claimed } => {
+                        format!("the integral is {actual}, not {claimed}")
+                    }
+                    crate::math::IntegralEvidence::Unbounded { at } => {
+                        format!("the function shoots off to infinity at x = {at}, so this integral has no value")
                     }
                     crate::math::IntegralEvidence::Area { actual, claimed } => {
                         format!("the area is {}, not {}", number(*actual), number(*claimed))
@@ -5976,8 +6022,26 @@ impl App {
                             }
                             crate::math::ImproperClaim::Converges => "converges".to_string(),
                             crate::math::ImproperClaim::Diverges => "diverges".to_string(),
+                            crate::math::ImproperClaim::PositiveInfinity => "+inf".to_string(),
+                            crate::math::ImproperClaim::NegativeInfinity => "-inf".to_string(),
                         };
                         format!("the improper integral {actual}, not {claimed}")
+                    }
+                    crate::math::IntegralEvidence::Precalc(_) => {
+                        "the exact precalculus value differs".to_string()
+                    }
+                    crate::math::IntegralEvidence::Implicit(evidence) => {
+                        let at = evidence
+                            .at
+                            .iter()
+                            .map(|(v, x)| format!("{v} = {}", number(*x)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if at.is_empty() {
+                            format!("{}, not {}", evidence.expected, evidence.claimed)
+                        } else {
+                            format!("at {at}, {}, not {}", evidence.expected, evidence.claimed)
+                        }
                     }
                 };
             }
@@ -6159,6 +6223,19 @@ impl App {
                         "the derivative does not change sign at x = {}",
                         number(*at)
                     ),
+                    ApplicationEvidence::ConcaveExtra { at, up } => format!(
+                        "the function is not concave {} at x = {}",
+                        if *up { "up" } else { "down" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::NoInflection { at } => format!(
+                        "the second derivative does not change sign at x = {}",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::CriticalExtra { at } => format!(
+                        "x = {} is not a critical point",
+                        number(*at)
+                    ),
                     ApplicationEvidence::ExtremumValue { kind, value } => format!(
                         "the {} is {}",
                         match kind {
@@ -6174,6 +6251,16 @@ impl App {
                     ),
                     ApplicationEvidence::ExtremumOutside { at } => format!(
                         "x = {} is outside the stated interval",
+                        number(*at)
+                    ),
+                    ApplicationEvidence::Continuity { at, continuous } => format!(
+                        "the function is{} continuous at x = {}",
+                        if *continuous { "" } else { " not" },
+                        number(*at)
+                    ),
+                    ApplicationEvidence::Differentiability { at, differentiable } => format!(
+                        "the function is{} differentiable at x = {}",
+                        if *differentiable { "" } else { " not" },
                         number(*at)
                     ),
                 };
@@ -6290,6 +6377,7 @@ impl App {
                     crate::math::AlgebraicEvidence::Point { at, missing: false } => {
                         format!("{name} = {} does not solve the line above", at.written())
                     }
+                    crate::math::AlgebraicEvidence::Root { at } => format!("{} = {at} does not solve the line above", c.letter()),
                 };
             }
             if c.is_identity() {
@@ -6413,6 +6501,12 @@ impl App {
                         LimitValue::Finite(value) => {
                             format!("The sequence converges to {}.", number(*value))
                         }
+                        LimitValue::Constant(value) => {
+                            format!("The sequence converges to {}.", value.text())
+                        }
+                        LimitValue::Symbolic(value) => {
+                            format!("The sequence converges to {}.", value.as_str())
+                        }
                         LimitValue::PositiveInfinity => "The sequence diverges to +∞.".into(),
                         LimitValue::NegativeInfinity => "The sequence diverges to −∞.".into(),
                         LimitValue::DoesNotExist => "The sequence has no limit.".into(),
@@ -6443,6 +6537,8 @@ impl App {
             LineState::Stats => ("The descriptive statistic is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
+                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None),
+                    crate::math::StepError::Rounded => "Grey: right to the places written, but not equal. Write ≈ for a rounded value.",
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
@@ -6526,6 +6622,10 @@ impl App {
                     crate::math::StepError::StatsForm => "Grey: write a descriptive statistic as `mean = value` or `mean of [1, 2, 3] = value` with exact values.",
                     crate::math::StepError::StatsContext => "Grey: this box needs one readable `data = [...]` list for that statistic.",
                     crate::math::StepError::UnsupportedStats => "Grey: the data do not determine that statistic exactly.",
+                    crate::math::StepError::UnsupportedConic => "Grey: this conic claim is outside the exact forms (an ellipse, hyperbola or parabola with no xy term).",
+                    crate::math::StepError::UnsupportedPolar => "Grey: this polar or parametric claim is outside the exact forms at special angles.",
+                    crate::math::StepError::UnsupportedTriangle => "Grey: these triangle givens do not determine that value exactly at special angles.",
+                    crate::math::StepError::UnsupportedSignChart => "Grey: this sign chart or domain claim is outside the exact rational forms.",
                     _ => "Grey: this step is outside the checker's math.",
                 };
                 (text.into(), None)
@@ -6544,6 +6644,7 @@ impl App {
                 let discrete_claim = counterexample.discrete_evidence().is_some();
                 let probability_claim = counterexample.probability_evidence().is_some();
                 let stats_claim = counterexample.stats_evidence().is_some();
+                let precalc_claim = counterexample.precalc_evidence().is_some();
                 let trig_identity = counterexample
                     .trig_evidence()
                     .is_some_and(TrigEvidence::is_identity);
@@ -6628,6 +6729,15 @@ impl App {
                         Some(ApplicationEvidence::MonotonicExtra { .. }) => {
                             "Wrong interval"
                         }
+                        Some(ApplicationEvidence::ConcaveExtra { .. }) => {
+                            "Not the concavity"
+                        }
+                        Some(ApplicationEvidence::NoInflection { .. }) => {
+                            "Not the inflection point"
+                        }
+                        Some(ApplicationEvidence::CriticalExtra { .. }) => {
+                            "Not the critical points"
+                        }
                         _ => "Not the extremum",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
@@ -6637,6 +6747,21 @@ impl App {
                     format!("Different solutions: {}.", witness(counterexample))
                 } else if trig_claim {
                     format!("Wrong trig value: {}.", witness(counterexample))
+                } else if precalc_claim {
+                    let prefix = match counterexample.precalc_evidence() {
+                        Some(PrecalcEvidence::ConicPoint { .. } | PrecalcEvidence::ConicValue { .. }) => {
+                            "Not this conic claim"
+                        }
+                        Some(
+                            PrecalcEvidence::PolarPoint { .. }
+                            | PrecalcEvidence::PolarValue { .. }
+                            | PrecalcEvidence::ParametricPoint { .. },
+                        ) => "Not this polar claim",
+                        Some(PrecalcEvidence::TriangleValue { .. }) => "Not this triangle claim",
+                        Some(PrecalcEvidence::RationalClaim { .. }) => "Not this domain claim",
+                        _ => "Not this sign chart",
+                    };
+                    format!("{prefix}: {}.", witness(counterexample))
                 } else if discrete_claim {
                     format!("Not so: {}.", witness(counterexample))
                 } else if stats_claim {
@@ -6645,6 +6770,9 @@ impl App {
                     format!("Not identical: {}.", witness(counterexample))
                 } else if numeric {
                     format!("Not equal: {}.", witness(counterexample))
+                } else if counterexample.algebraic().is_none() && counterexample.number_pair().is_none() {
+                    // One point where exactly one of the two lines holds.
+                    format!("{} fits one line but not the other.", witness(counterexample))
                 } else {
                     format!("Doesn't match for {}.", witness(counterexample))
                 };
@@ -6652,7 +6780,7 @@ impl App {
                 // A claim is judged on its own, so the checker's exact answer
                 // can be written back even when no single-edit repair exists.
                 let corrected = current_text.and_then(|c| self.correction(c, counterexample));
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim || precalc_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current_text.and_then(|c| repair.apply(c));
