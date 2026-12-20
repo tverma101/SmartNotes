@@ -97,10 +97,14 @@ pub(in crate::math) use self::derivative::{
     expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
 pub(crate) use self::definite::{no_value_at, rounds_to};
+// Used by the worked steps, which come over in a later PR.
+#[allow(unused_imports)]
 pub(crate) use self::exp_solve::{closed_roots, one_root, solves, solves_alone};
 pub(crate) use self::subscripts::is_subscript_name;
 pub(crate) use self::derivative::{flatten_mul, rebuild_mul, subst_x};
 pub(in crate::math) use self::integrals::{ftc_text_parts, plain_bounds};
+// Used by the worked steps, which come over in a later PR.
+#[allow(unused_imports)]
 pub(crate) use self::definite::{antiderivative as definite_antiderivative, definite_expr};
 pub(crate) use self::limit::limit_page_step;
 pub(crate) use self::integrals::{antiderivative_candidate, const_value};

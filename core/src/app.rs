@@ -6448,7 +6448,7 @@ impl App {
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
                     crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::IncompleteSolutions => "Grey: those solutions are correct, but the full set is not there yet.",
-                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None),
+                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None, None),
                     crate::math::StepError::Rounded => "Grey: right to the places written, but not equal. Write ≈ for a rounded value.",
                     crate::math::StepError::ExtraSolutions => "Grey: this also has an answer the equation above does not. Try each answer in the equation you started from.",
                     crate::math::StepError::UnsupportedConic => "Grey: this conic claim is outside the exact forms (an ellipse, hyperbola or parabola with no xy term).",
