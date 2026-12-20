@@ -360,15 +360,25 @@ pub fn check_freeform_with_cache_and_deps(
     check_inner_with_deps(lines, Some(cache), None, true)
 }
 
-/// The side and angle names of a box that gives a triangle. Those lines
-/// belong to the triangle lane, not to the quantity lane.
-pub(crate) fn triangle_names(lines: &[&str]) -> std::collections::HashSet<char> {
+/// Whether a box gives a triangle: a given line that names three of its
+/// sides and angles. Such a box belongs to the triangle lane, which the
+/// checker runs ahead of quantities, so the typed path skips quantities.
+pub(crate) fn gives_triangle(lines: &[&str]) -> bool {
     let triangles = TriangleScope::new(lines);
-    if (0..lines.len()).any(|at| triangles.is_given_line(at)) {
-        ['a', 'b', 'c', 'A', 'B', 'C'].into_iter().collect()
-    } else {
-        std::collections::HashSet::new()
-    }
+    (0..lines.len()).any(|at| {
+        triangles.is_given_line(at) && {
+            let text: String = lines[at].chars().filter(|c| !c.is_whitespace()).collect();
+            ['a', 'b', 'c', 'A', 'B', 'C']
+                .iter()
+                .filter(|name| {
+                    text.match_indices(&format!("{name}=")).any(|(at, _)| {
+                        !text[..at].ends_with(|c: char| c.is_alphanumeric())
+                    })
+                })
+                .count()
+                >= 3
+        }
+    })
 }
 
 /// The quantity and trig scope for a box, with names owned by the other
@@ -381,7 +391,6 @@ fn quantity_scope(lines: &[&str]) -> QuantityScope {
     let mut reserved = givens.names();
     reserved.extend(discrete.names());
     reserved.extend(probs.names());
-    reserved.extend(triangle_names(lines));
     QuantityScope::with_reserved(lines, &reserved)
 }
 
@@ -538,7 +547,6 @@ fn check_exact_with_deps(
             let mut reserved = givens.names();
             reserved.extend(discrete_scope.names());
             reserved.extend(probs.names());
-            reserved.extend(triangle_names(lines));
             QuantityScope::with_reserved(lines, &reserved)
         }
     };
