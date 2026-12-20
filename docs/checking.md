@@ -23,8 +23,9 @@ function definitions and their exact claims; `inequality.rs`,
 `rational_abs.rs`, `trig.rs`, `trig_solutions.rs`, `trig_two.rs`, `limit.rs`, `derivative.rs`,
 `mixed_trig.rs`,
 `exp_log.rs`, `applications.rs`, `integrals.rs`, `improper.rs`, `series.rs`,
-`taylor.rs`, `discrete.rs`, `units.rs`, `probability.rs`, `stats.rs`, `coord.rs`
-and `complex.rs` are the lane rules; `relation.rs` parses a written
+`taylor.rs`, `discrete.rs`, `units.rs`, `quantities.rs`, `proportion.rs`, `percent.rs`,
+`probability.rs`, `stats.rs`, `coord.rs` and `complex.rs` are the lane rules;
+`relation.rs` parses a written
 relation into an equation or inequality; `evidence.rs` holds the reported reasons;
 `check.rs` classifies a line into one lane and routes it there; and `tests.rs`
 keeps the behavior tests next to the math they cover. A new checker family
@@ -42,6 +43,18 @@ it may be requested about a step the checker has already proved wrong, it
 is labelled as the model's words, and it can never set or change a verdict,
 rewrite a step, or mark a question solved. Recognition and checking never
 depend on it.
+
+A box may write its unknown with any one free letter, or `theta`, instead
+of `x`: when every line in the box names exactly one free name and that
+name is not reserved (`x`, `y`, `e`, `i`, `C`, `P` or their uppercase
+forms), the checker reads it
+as `x` for proof and reports a counterexample under the written name. Two
+or more free names keep the existing rules; so do structured claims such
+as givens, units, series, sequences, statistics, probability, discrete
+sets, coordinates and calculus with a written differential. The stored
+and rendered line is never renamed. `theta` and `θ` are the same unknown,
+and the one-root or one-angle rules do not change: a single root or angle
+is still incomplete (grey), exactly as in `x`.
 
 ## States
 
@@ -192,25 +205,43 @@ budget; only a line past it can lose a verdict, and it loses it toward grey,
 never toward green or red without proof. A hint over a line past the budget
 stays silent for the same reason.
 
-Exact unit checking covers a small metric allowlist: `m`, `cm`, `mm`, `km`,
-`s`, `min`, `h`, `g`, `kg`, `L` and `mL`. Unit powers and compound units are
-written with `^`, `*` and `/`, so `m^2`, `cm^3`, `km/h`, `m/s` and `kg/m^3` are
-read as exact products of the allowlisted units. Every quantity is reduced to
-exact base units (`m`, `kg`, `s`) with a rational coefficient; no unit value is
-a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`, `1 L = 1000 cm^3`,
-`36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2` and `10 m / 2 s = 5 m/s` are green.
-Exact decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+Exact unit checking covers a small unit allowlist: `m`, `cm`, `mm`, `km`,
+`s`, `min`, `h`, `g`, `kg`, `L` and `mL`, and US-customary length, mass and
+liquid volume: `in`, `ft`, `yd`, `mi`, `lb`, `oz`, `gal`, `qt`, `pt`, `cup`
+and `fl oz`, with the usual spellings (`inches`, `feet`, `miles`, `pounds`,
+`ounces`, `gallons`, `quarts`, `pints`, `cups`, `fluid ounces`). Customary
+factors are exact rationals from their definitions: 1 in = 2.54 cm,
+1 ft = 12 in, 1 yd = 3 ft, 1 mi = 5280 ft, 1 lb = 0.45359237 kg,
+1 oz = 1/16 lb, 1 gal = 231 in^3, 1 qt = 1/4 gal, 1 pt = 1/8 gal,
+1 cup = 1/16 gal and 1 fl oz = 1/128 gal = 29.5735295625 mL. Unit powers and
+compound units are written with `^`, `*` and `/`, so `m^2`, `cm^3`, `km/h`,
+`m/s` and `kg/m^3` are read as exact products of the allowlisted units. Every
+quantity is reduced to exact base units (`m`, `kg`, `s`) with a rational
+coefficient; no unit value is a float. `100 cm = 1 m`, `1 m^2 = 10000 cm^2`,
+`1 L = 1000 cm^3`, `36 km/h = 10 m/s`, `2 m * 3 m = 6 m^2`,
+`10 m / 2 s = 5 m/s`, `5 ft = 60 in`, `1 lb = 16 oz`,
+`1 gal = 128 fl oz` and `1 fl oz = 29.5735295625 mL` are green. Exact
+decimals are rationals (`3.6 = 18/5`), never rounded measurements.
+
+Temperatures are affine, so `°C`, `°F` and `K` are a separate exact case,
+not a scale factor: K = °C + 273.15 and K = (°F + 459.67) × 5/9. Each side
+must be one number and one temperature unit. `100 °C = 212 °F`,
+`100°C = 212°F`, `32 °F = 0 °C`, `0 °C = 273.15 K` and
+`-40 °C = -40 °F` are green, and a wrong conversion is red. A product such
+as `2 °C * 3 = 6 °C` stays grey.
 
 Addition and subtraction require equal dimensions. A mismatch between
 understood quantities is red with both exact sides, as in `1 m = 1 s` or
 `1 m + 1 s = 2 m`; a wrong coefficient in a conversion is also red. A unit
 claim is self-contained, like a limit or trig claim: it neither supplies nor
 breaks algebra context. Unknown or ambiguous units, non-integer unit powers,
-affine conversions such as `°C`/`°F`, named givens, drawings and bare unit
-expressions stay grey. Write a space between a number and its unit: `2m = 10`
-is ambiguous with `2*m = 10`, and `1 m = 1` could be a variable equation, so
-both stay grey instead of becoming a false dimensional mismatch. `m = 2` is
-likewise not classified as a unit claim.
+named givens, drawings, bare unit expressions and a mass-to-volume conversion
+stay grey: mass and volume differ by a density that the claim does not state.
+Write a space between a number and its unit: `2m = 10` is ambiguous with
+`2*m = 10`, and `1 m = 1` could be a variable equation, so both stay grey
+instead of becoming a false dimensional mismatch. A degree sign cannot start
+a variable, so `100°C` is read as one quantity. `m = 2` is likewise not
+classified as a unit claim.
 
 Exact equation checking covers one variable. It compares capped real
 polynomial and rational solution sets, including written exclusions that
@@ -340,8 +371,87 @@ as a definition; only a line beginning with `given` declares one. Claims are
 checked on the fully expanded text, so an expansion past the parser's node
 or depth caps stays grey even when each written line is short.
 
+Exact named-quantity checking covers scalar definitions in one typed box or
+handwritten question. A
+line `name = expression` with one letter on the left defines a quantity. A body
+with no other quantity name is a written value, as in `r = 3`; a body with
+another name states a formula, as in `A = pi*r^2`. A value written
+`given r = 3` counts the same way. A `given` is always a definition, never a
+proposed answer; a second, different definition for one name is a conflict,
+not a red claim. Earlier lines only: a definition written below a claim is
+not used by it. A name owned by another lane (a given function, a set, a
+probability variable or a coordinate point) is not a quantity here.
+
+A name that is fully resolved from earlier lines is replaced by its exact
+value. A later claim is green only when at most one name remains without a
+value. If one remains, its earlier formula is substituted once, and the result
+must be a plain constant equality, including an exact polynomial in `pi`. For
+example, `A = pi*r^2`, then `r = 3`, then `A = 9*pi` is green, while
+`A = 18*pi` is red with both exact values. `C = 2*pi*r`, `V = l*w*h`,
+`P = 2*pi*r` and a scalar `given` value follow the same rule. A claim must
+use at least one name from an earlier line; a constant claim on its own never
+starts this lane. A second written value is a conflict even when this slice
+cannot read it exactly, so a name is never proved from one value while
+another meaning is on the page.
+
+A single-name definition with a unit (`r = 3 m`, `r = 3 m/s`), an algebra or
+function body (`A = 2x+1`, `A = (x+1)^2`, `A = exp(2)`, `A = log(2)`,
+`A = sqrt(2)`) or any other unreadable body blocks the name. Every later
+formula or claim that needs the name is grey, and the formula's own name is
+blocked too, so `A = 36*pi` cannot fall back to an earlier value. Explicit
+multiplication keeps the scalar reading: `r = 3*m` is a product, while
+`r = 3 m` and `2 m = 10` are left to the unit lane. A single unresolved name
+with no earlier formula also stays grey; this lane never solves an unknown.
+
+Two or more names without a value stay grey, as does a name written with two
+different values, and a cycle. A call, a unit, a coordinate point, a system, a
+statistic, a discrete set or counting claim, a matrix, a division claim and
+calculus with a written differential keep their own lanes. A name is one
+letter other than `x` and `y` in either case, and lowercase `e` and `i`;
+uppercase `E` and `I` are ordinary physics names. `C` and `P` are
+quantity names when an earlier line gives them a value or formula, while
+`C(5,2)` and `P(A)` remain calls in their own lanes. `C` and `P` can be the
+single name without a value, but this lane never solves that name: a claim
+such as `A=C*r^2` with no earlier definition for `C` stays grey, and the
+one-free-unknown reservation from #272 is unchanged. A sequence box still reads its own context lines, and its nth-term verdict
+is unchanged. A single bare `r = 3` can be a ratio parameter; when a quantity
+formula uses `r`, the line is a quantity definition instead. Two different
+values for the same name are the grey conflict above. A box with definitions
+but no quantity claim keeps its old verdicts.
+
+A trigonometric line is another definition kind in the same box or
+handwritten question scope. The left side is one function of one named
+angle: `sin`, `cos`, `tan`, `sec`, `csc` or `cot`, with the angle in
+parentheses or not. The angle is one letter other than `x` and `y` in either
+case, and lowercase `e` and `i`, or `theta`/`θ`; uppercase `E` and `I` are
+ordinary names. Other letters compare without case, so `sin A = 3/5` and
+`cos(a) = 4/5` describe the same angle.
+The written case is reserved from scalar quantities, so `sin(a)` does not
+take an unrelated `A = pi*r^2`; a scalar `a = 3` or an unreadable
+`a = sqrt(2)` in the same box does block the angle. The first trig line for
+an angle is its given, and a line beginning with `given` is always a
+definition. A second, different definition for the same angle blocks the
+whole angle, so no claim is guessed from one of two meanings.
+
+The given value must be exact: a rational, or a rational times an exact
+square root. The lane proves the magnitudes of the other five functions
+exactly from `sin² + cos² = 1` and the reciprocal and quotient identities. A
+later claim of the right magnitude is green; a claim of a different magnitude
+is red with both exact values. The quadrant is not known from one magnitude, so a claim of the right
+magnitude whose sign depends on the quadrant is grey, never green: from
+`sin(a) = 3/5`, `cos(a) = 4/5`, `cos(a) = -4/5`, `tan(a) = 3/4` and
+`tan(a) = -3/4` are grey; `cos(a) = 3/5` is red as a wrong magnitude. The
+function the given fixes keeps its written sign: `csc(a) = 5/3` is green
+after `sin(a) = 3/5`, while `csc(a) = -5/3` is red. A wrong magnitude stays
+red whatever its sign. Exact radical values are
+written `sqrt(...)`; `√3/2` is grey. A decimal
+claim against an irrational exact value stays grey as an approximation, and
+a function undefined at the angle (for example `tan` when `cos` is zero)
+stays grey. A given written alone keeps its old lane, and `sin(x) = ...`
+remains a trigonometric equation, not a named-angle given.
+
 Exact Bernoulli and binomial checking covers explicitly stated models in a
-typed box. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
+typed box or handwritten question. A model line is `X ~ Bernoulli(p)` or `X ~ Binomial(n, p)`, where
 `X` is one letter, `p` is an exact rational in `[0, 1]` (a fraction, an exact
 decimal or a percent), and `n` is an integer from 0 through 64. Like a
 `given`, a model applies only inside its own box, may be written before or
@@ -1159,8 +1269,12 @@ of them, and these forms are read: `[1, 2] = [1, 2]`, `[1, 2] + [3, 4]`,
 `[1, 2, 3] x [4, 5, 6]` (also written with `×`) in three dimensions, and the magnitude `|[3, 4]|` or
 `|[3, 4]|^2`. Square brackets always mean a vector here and never a set; a
 set is written with braces. Spacing around an operator is free, so
-`[1,2]+[3,4]` reads the same as `[1, 2] + [3, 4]`. Subtraction is outside
-this slice, so `[1, 2] - [3, 4]` stays grey. A wrong component is red with
+`[1,2]+[3,4]` reads the same as `[1, 2] + [3, 4]`. A parenthesised
+coordinate vector is read too: `(1, 2) = (1, 2)`,
+`(3, 4) - (1, 1) = (2, 3)`, `(1, 2)*3 = (3, 6)` and
+`3*(1, 2) = (3, 6)`. Both sides of one claim must use the same spelling;
+bracket subtraction stays grey, as do mixed brackets and parentheses and
+named vectors such as `AB`. A wrong component is red with
 its 1-based index and both exact values, two vectors of different dimensions
 are red with both dimensions,
 and a dot product written as a componentwise product is red with the exact
@@ -1453,7 +1567,12 @@ rational values.
 Decimals are exact rationals (`0.1` is `1/10`), never floating-point
 measurements, so no tolerance is ever applied. A list may be written
 inline in the claim, `mean of [2, 3, 3, 7, 10] = (2+3+3+7+10)/5 = 5`, or
-declared once per typed box or handwritten question, `data = [2, 3, 3, 7,
+written `mean(2, 3, 3, 7, 10) = 3` and `median(2, 3, 3, 7, 10) = 3`; only
+mean and median use the parenthesised form. A mean list with one missing
+value, such as `mean(3, 5, 7, x) = 6`, is an equation for that value:
+`x = 9` is green, `x = 8` is red, and a different letter stays grey. A
+median list with a missing value stays grey. A list may also be declared
+once per typed box or handwritten question, `data = [2, 3, 3, 7,
 10]` followed by `mean = 5`; then the declaration may sit before or after
 its claims, and is itself unmarked context. Repeating the same exact
 list is one context, but a missing, malformed, conflicting, empty or
@@ -1501,6 +1620,23 @@ malformed, conflicting or different-length weights list, an empty data
 list, a zero total weight and any exact overflow stay grey. Weights never
 change a statistic that does not use them. Inferential statistics and any
 data not written explicitly are outside this slice.
+
+A proportion with exactly one unknown is solved as an exact equation:
+`2:3 = x:6` is read as `2/3 = x/6`, so `x = 4` is green and `x = 5` is
+red. The unknown may be in any one of the four slots, and each side may be
+a colon pair or a fraction, so `2:3 = x/6`, `x/6 = 2:3` and `2/3 = 4:x`
+all work. It may be any one free letter (`a:3 = 4:6` with `a = 2` is
+green), or `theta`/`θ`; reserved names such as `y`, `e`, `i`, `C` and `P`
+stay grey. Two names, or an unknown on both sides (`2:x = x:8`), stay grey.
+The same normalisation applies when a colon proportion sits beside a
+fraction line, such as `2:3 = x:6` then `2/3 = x/6`.
+
+Exact percent claims are self-contained and rational: `a% of b = c` is
+green when `a/100 * b` equals `c` and red with both exact values otherwise.
+Percent change is written `percent change from a to b = c%` (or
+`percentage change`), with a negative `c` for a decrease; a zero starting
+value stays grey. A bare `a% of b` has no claimed value and stays grey, as
+does `increase`/`decrease` wording, which this lane does not parse.
 
 ## Context and corrections
 
@@ -1708,9 +1844,11 @@ becomes `/`, `\le`/`\leq` and `\ge`/`\geq` become `<=`/`>=`,
 `\ne`/`\neq` become `≠` (judged as not-equal over the supported
 polynomial relations, grey where the boundary is not rational),
 `\approx` becomes `≈`, `\to` becomes `->`, `\infty` becomes `inf`, `\pi`
-becomes `pi`, other Greek letters and `\pm`, `\partial`, `\prod`,
-`\binom` and `\iint` keep spellings no lane judges yet, so they stay
-grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
+becomes `pi`, `\pm` becomes `±` and is judged on both signed readings
+(both must hold for green); `\sqrt[3]{8}` becomes `sqrt[3](8)` and gets
+the same exact verdict as `8^(1/3)`; other Greek letters and `\partial`,
+`\prod`, `\binom` and `\iint` keep spellings no lane judges yet, so they
+stay grey; `\left`/`\right` brackets keep their bracket (including `[...]` and
 absolute-value bars, also `\lvert`/`\rvert`), `^\circ` and `\degree`
 become `°`, primes pass through, spacing commands become one space,
 and `\mathrm`/`\operatorname`/`\text` wrappers spell word-only
@@ -1719,23 +1857,25 @@ contents bare (letters, digits, spaces, and plain punctuation, with
 spacing between digits is only formatting and is joined, by plain
 spaces or a spacing command, so `1\,000` reads as `1 000`, except a
 spaced digit run ending at a fraction slash, which is a mixed number
-and refuses (`2 1/2` never reads as `21/2`); spacing
+and keeps its spacing (`2 1/2` reads as `5/2`, never `21/2`); spacing
 anywhere else is kept (inside a wrapper it is meaning), so separate
 tokens are never merged. An unknown command, a stray or unbalanced
 brace, an unbalanced `array` environment, a third script after
 `\int`/`\sum` bounds, a wrapper holding checker syntax, a line over
 4096 bytes, nesting over 64 groups deep, an argument that is not
 explicit, a bare argument the next token would extend (`\sin x^2`,
-`\sin 2x`), an integer written against a fraction in braces or after
-a slash, or a command where
+`\sin 2x`), an integer written against a braced `\frac`, or a command where
 a token boundary is not guaranteed refuses the whole line. Implicit
 multiplication before `\sqrt` (`3\sqrt{2}`) and a limit approaching through
 a variable other than `x` (`\lim_{y\to2}`) stay grey, as the typed spellings
 do. A sum over an index other than `n` (`\sum_{k=1}^{5}`) is translated and
 judged exactly as the typed spelling is.
 That line and every line after it in the chain stay grey, never
-guessed. The typed-input grammar is unchanged except that a unit
-exponent may be parenthesized (`m^(2)`), as transcripts spell it.
+guessed. The typed-input grammar also reads a plain mixed number
+(`2 1/2` is `5/2`), a square root written `sqrt(...)` or `√(...)`, and an
+indexed root (`sqrt[3](8)` or `√[3](8)` is the exact cube root of a
+perfect power), and a unit exponent may be parenthesized (`m^(2)`), as
+transcripts spell it.
 
 ## Long division (CHK-10)
 
@@ -1789,6 +1929,17 @@ division is the typed claim above).
 | `sin(x) = cos(x)` | Red at `x = 0`, an exact differing angle |
 | `sin(x) = 1/2` | Grey: an equation, not an identity claim |
 | `given f(x) = x^2 + 1`, then `f(2) = 5` | Green: exact function value |
+| `A = pi*r^2`, then `r = 3`, then `A = 9*pi` | Green: exact substitution |
+| `A = pi*r^2`, then `r = 3`, then `A = 18*pi` | Red: `9pi`, not `18pi` |
+| `C = 2*pi*r`, then `r = 3`, then `C = 6*pi` | Green: `C` is a quantity here |
+| `V = l*w*h`, then `l = 2`, `w = 3`, `h = 4`, then `V = 24` | Green: exact volume |
+| `V = l*w*h`, then `l = 2`, then `V = 24` | Grey: two names have no value |
+| `r = 3`, then `r = 4` | Grey: the two values disagree |
+| `r = 3 m`, then `m = 2`, `A = pi*r^2`, then `A = 36*pi` | Grey: a unit body blocks `r` |
+| `A = 2x+1`, then `A = pi*r^2`, `r = 3`, then `A = 9*pi` | Grey: an algebra body blocks `A` |
+| `A = sqrt(2)`, then `A = pi*r^2`, `r = 3`, then `A = 9*pi` | Grey: a function body blocks `A` |
+| `m = 2`, then `2 m = 10` | Grey: a unit line, not a red quantity claim |
+| `A = pi*r^2`, `r = 3`, then `A = C*r^2` | Grey: one unknown and no earlier formula for `C` |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = 3` | Green: the branch makes the inverse unique |

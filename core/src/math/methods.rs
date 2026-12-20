@@ -101,6 +101,39 @@ fn witness(poly: &Polynomial) -> Result<Rational, StepError> {
     Err(StepError::NoCounterexample)
 }
 
+/// An exact point where a nonzero polynomial is not zero and both rational
+/// functions are defined (avoiding poles of either side).
+fn witness_defined(
+    poly: &Polynomial,
+    left: &RationalFunction,
+    right: &RationalFunction,
+) -> Result<Rational, StepError> {
+    for n in 0..=96i128 {
+        let at = if n == 0 {
+            Rational::ZERO
+        } else if n % 2 == 1 {
+            Rational::from_int((n + 1) / 2)
+        } else {
+            Rational::from_int(-(n / 2))
+        };
+        let value = poly.evaluate(at).ok_or(StepError::Overflow)?;
+        if !value.is_zero()
+            && exact_value(left, at).is_some()
+            && exact_value(right, at).is_some()
+        {
+            return Ok(at);
+        }
+    }
+    Err(StepError::NoCounterexample)
+}
+
+/// The exact value of a rational integrand at a point.
+fn value_at(f: &RationalFunction, at: Rational) -> Result<Rational, StepError> {
+    let num = f.numerator.evaluate(at).ok_or(StepError::Overflow)?;
+    let den = f.denominator.evaluate(at).ok_or(StepError::Overflow)?;
+    num.over(den).ok_or(StepError::Undefined)
+}
+
 /// `p(a*x + b)` by Horner, exactly.
 fn compose_linear(poly: &Polynomial, a: Rational, b: Rational) -> Result<Polynomial, StepError> {
     let line = Polynomial::trimmed(vec![b, a]);
@@ -257,7 +290,7 @@ fn partial_fractions(input: &str) -> Result<MethodCheck, StepError> {
         )
         .map_err(StepError::Canon)?;
     if !cross.is_zero() {
-        let at = witness(&cross)?;
+        let at = witness_defined(&cross, &left, &right)?;
         // The written decomposition is what the step claims; the fraction is
         // what it should be.
         let actual = exact_value(&right, at).ok_or(StepError::Undefined)?;
@@ -291,12 +324,16 @@ fn substitution(input: &str) -> Result<MethodCheck, StepError> {
     if function.denominator.degree().unwrap_or(0) > 0 || !function.exclusions.is_empty() {
         return Err(StepError::UnsupportedIntegral);
     }
+    let den = function.denominator.coeff(0);
+    if den.is_zero() {
+        return Err(StepError::Undefined);
+    }
     let linear = &function.numerator;
     if linear.degree() != Some(1) {
         return Err(StepError::UnsupportedIntegral);
     }
-    let a = linear.coeff(1);
-    let b = linear.coeff(0);
+    let a = linear.coeff(1).over(den).ok_or(StepError::Overflow)?;
+    let b = linear.coeff(0).over(den).ok_or(StepError::Overflow)?;
     if a.is_zero() {
         return Err(StepError::UnsupportedIntegral);
     }
@@ -312,27 +349,36 @@ fn substitution(input: &str) -> Result<MethodCheck, StepError> {
     // This slice reads `u` as the single variable the parser knows.
     let read_u = transformed.replace('u', "x");
     let target = rational_of(&read_u)?;
-    if original.denominator.degree().unwrap_or(0) > 0
-        || target.denominator.degree().unwrap_or(0) > 0
+    if original.denominator.degree() != Some(0)
+        || target.denominator.degree() != Some(0)
         || !original.exclusions.is_empty()
         || !target.exclusions.is_empty()
     {
         return Err(StepError::UnsupportedIntegral);
     }
     let composed = compose_linear(&target.numerator, a, b)?;
+    // `u = a*x + b` makes `du = a dx`, so the two integrands agree when
+    // `h(g(x)) * a * den(f) = num(f) * den(h)` as polynomials. Both
+    // denominators are constants here, and dropping them would prove a
+    // step with the wrong scale.
     let scaled = composed
         .mul(&Polynomial::constant(a))
         .map_err(StepError::Canon)?;
-    let difference = scaled
-        .sub(&original.numerator)
+    let left = scaled
+        .mul(&original.denominator)
         .map_err(StepError::Canon)?;
+    let right = original
+        .numerator
+        .mul(&target.denominator)
+        .map_err(StepError::Canon)?;
+    let difference = left.sub(&right).map_err(StepError::Canon)?;
     if !difference.is_zero() {
         let at = witness(&difference)?;
-        let claimed = original
-            .numerator
+        let claimed = value_at(&original, at)?;
+        let actual = scaled
             .evaluate(at)
+            .and_then(|value| value.over(target.denominator.evaluate(at)?))
             .ok_or(StepError::Overflow)?;
-        let actual = scaled.evaluate(at).ok_or(StepError::Overflow)?;
         return Ok(MethodCheck::Wrong {
             evidence: IntegralEvidence::Method { at, actual, claimed },
         });

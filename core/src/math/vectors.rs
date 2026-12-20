@@ -8,10 +8,17 @@
 //! Forms, each documented in `docs/checking.md`:
 //!
 //! - `[1, 2] = [1, 2]` and `[1, 2] + [3, 4] = [4, 6]`
-//! - `3*[1, 2] = [3, 6]`
+//! - `(1, 2) = (1, 2)` and `(3, 4) - (1, 1) = (2, 3)`
+//! - `3*[1, 2] = [3, 6]`, `(1, 2)*3 = (3, 6)` and `[1, 2]*2 = [2, 4]`
 //! - `[1, 2] . [3, 4] = 11`
 //! - `[1, 2, 3] x [4, 5, 6] = [-3, 6, -3]`
 //! - `|[3, 4]| = 5` and `|[3, 4]|^2 = 25`
+//!
+//! Parenthesised vectors are the coordinate spelling a student writes. A
+//! subtraction is read only when both vectors use that spelling; bracket
+//! subtraction stays outside this slice. Both sides of a line must use the
+//! same spelling. Named vectors such as `AB` need a definition scope this
+//! self-contained lane does not have, so they stay grey.
 //!
 //! Everything outside that slice stays grey: a variable component, more than
 //! five components, a dot or cross product across mismatched dimensions, a
@@ -27,12 +34,15 @@ pub(super) const MAX_COMPONENTS: usize = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Vector {
     parts: Vec<Rational>,
+    /// Written with parentheses rather than square brackets.
+    paren: bool,
 }
 
 impl Vector {
     pub(super) fn render(&self) -> String {
         let parts: Vec<String> = self.parts.iter().map(|value| rational_text(*value)).collect();
-        format!("[{}]", parts.join(", "))
+        let (open, close) = if self.paren { ('(', ')') } else { ('[', ']') };
+        format!("{open}{}{close}", parts.join(", "))
     }
 
     fn add(&self, other: &Self) -> Result<Self, StepError> {
@@ -42,7 +52,17 @@ impl Vector {
             .zip(other.parts.iter())
             .map(|(a, b)| a.plus(*b).ok_or(StepError::Overflow))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Vector { parts })
+        Ok(Vector { parts, paren: self.paren })
+    }
+
+    fn sub(&self, other: &Self) -> Result<Self, StepError> {
+        let parts = self
+            .parts
+            .iter()
+            .zip(other.parts.iter())
+            .map(|(a, b)| a.minus(*b).ok_or(StepError::Overflow))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Vector { parts, paren: self.paren })
     }
 
     fn scale(&self, by: Rational) -> Result<Self, StepError> {
@@ -51,7 +71,7 @@ impl Vector {
             .iter()
             .map(|value| value.times(by).ok_or(StepError::Overflow))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Vector { parts })
+        Ok(Vector { parts, paren: self.paren })
     }
 
     fn dot(&self, other: &Self) -> Result<Rational, StepError> {
@@ -77,6 +97,7 @@ impl Vector {
         let third = minus(term(0, 1)?, term(1, 0)?)?;
         Ok(Vector {
             parts: vec![first, second, third],
+            paren: self.paren,
         })
     }
 
@@ -118,13 +139,17 @@ pub(super) fn component(text: &str) -> Result<Rational, StepError> {
     }
 }
 
-/// One written vector, or a refusal.
+/// One written vector, or a refusal. Square brackets and parentheses are
+/// both read; parentheses are the coordinate spelling a student writes.
 pub(super) fn vector(text: &str) -> Result<Vector, StepError> {
-    let inner = text
-        .trim()
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .ok_or(StepError::UnsupportedVector)?;
+    let text = text.trim();
+    let (inner, paren) = if let Some(rest) = text.strip_prefix('[') {
+        (rest.strip_suffix(']').ok_or(StepError::UnsupportedVector)?, false)
+    } else if let Some(rest) = text.strip_prefix('(') {
+        (rest.strip_suffix(')').ok_or(StepError::UnsupportedVector)?, true)
+    } else {
+        return Err(StepError::UnsupportedVector);
+    };
     if inner.trim().is_empty() {
         return Err(StepError::UnsupportedVector);
     }
@@ -135,7 +160,7 @@ pub(super) fn vector(text: &str) -> Result<Vector, StepError> {
     if parts.len() > MAX_COMPONENTS {
         return Err(StepError::UnsupportedVector);
     }
-    Ok(Vector { parts })
+    Ok(Vector { parts, paren })
 }
 
 /// Whether a paragraph is a bracket-vector claim, valid or not. A malformed
@@ -145,7 +170,18 @@ pub(super) fn vector(text: &str) -> Result<Vector, StepError> {
 /// keeps its own lane.
 pub fn is_claim(input: &str) -> bool {
     let text = input.trim();
-    if !text.contains(']') || !text.contains('=') {
+    if !text.contains(']') {
+        // A parenthesised vector starts with `(`, a magnitude bar, or one
+        // scalar factor. Most lines start with a letter and leave after the
+        // branch; the prefix check below does the one exact-factor parse.
+        let first = text.as_bytes().first().copied();
+        let may = matches!(first, Some(b'(' | b'|' | b'+' | b'-' | b'0'..=b'9'));
+        if !may || !text.contains('(') || !text.contains('=') {
+            return false;
+        }
+        return parenthesised_claim(text);
+    }
+    if !text.contains('=') {
         return false;
     }
     let Some(open) = text.find('[') else {
@@ -164,6 +200,51 @@ pub fn is_claim(input: &str) -> bool {
     }
 }
 
+/// A parenthesised vector claim. The first parenthesised group must read as
+/// an exact vector and be followed by an operator or `=`. This strict check
+/// keeps coordinate formulas such as `((1+5)/2, (2+6)/2) = (3,4)` in their
+/// own lane.
+fn parenthesised_claim(text: &str) -> bool {
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let prefix = text[..open].trim_end();
+    let prefixed = prefix.is_empty()
+        || prefix == "|"
+        || prefix
+            .strip_suffix('*')
+            .is_some_and(|factor| component(factor).is_ok());
+    if !prefixed {
+        return false;
+    }
+    let Some(close) = text[open..].find(')').map(|at| open + at) else {
+        return false;
+    };
+    let after = text[close + 1..].trim_start();
+    let Some(next) = after.chars().next() else {
+        return false;
+    };
+    if !matches!(
+        next,
+        '=' | '+' | '-' | '*' | '.' | 'x' | '×' | '−' | '–' | '^' | '|'
+    ) {
+        return false;
+    }
+    let inner = &text[open..=close];
+    if !inner.contains(',') || vector(inner).is_err() {
+        return false;
+    }
+    // A bare parenthesised tuple on the left of `=` with no vector operator
+    // belongs to the vector lane only when the right side also parses as a
+    // vector (e.g. `(1, 2) = (3, 4)`), so reversed coordinate claims such as
+    // `(3, 4) = midpoint((1, 2), (5, 6))` or `(3/2, 2) = (1.5, 2)` reach the
+    // coordinate lane instead of failing here.
+    if next == '=' && prefix.is_empty() && right_side(&after[1..]).is_err() {
+        return false;
+    }
+    true
+}
+
 fn wrong_component(index: usize, actual: Rational, claimed: Rational) -> MethodCheck {
     MethodCheck::Wrong {
         evidence: IntegralEvidence::Vector(VectorEvidence::Component {
@@ -176,6 +257,11 @@ fn wrong_component(index: usize, actual: Rational, claimed: Rational) -> MethodC
 
 /// Compares two vectors: a different dimension, then the first different
 /// component.
+fn check_vector_claim(actual: &Vector, claimed: &Vector) -> Result<MethodCheck, StepError> {
+    same_shape(actual, claimed)?;
+    Ok(check_vectors(actual, claimed))
+}
+
 fn check_vectors(actual: &Vector, claimed: &Vector) -> MethodCheck {
     if actual.parts.len() != claimed.parts.len() {
         return MethodCheck::Wrong {
@@ -207,7 +293,7 @@ enum Result_ {
 
 fn right_side(text: &str) -> Result<Result_, StepError> {
     let text = text.trim();
-    if text.starts_with('[') {
+    if text.starts_with('[') || text.starts_with('(') {
         return Ok(Result_::Vector(vector(text)?));
     }
     Ok(Result_::Value(component(text)?))
@@ -248,16 +334,20 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
             wrong_value(root, written)
         });
     }
-    // A scaled vector reads its exact factor first, as in `3*[1, 2]`.
-    let (first, operator, second) = match left.split_once('*') {
-        Some((factor, rest)) => {
-            let (base, _op, tail) = first_vector(rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) {
+    // A leading scalar is read only when the left side does not start with
+    // a vector. A trailing scalar, as in `(1, 2)*3`, is the operator arm.
+    let (first, operator, second) = match first_vector(left) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let (factor, rest) = left
+                .split_once('*')
+                .ok_or(StepError::UnsupportedVector)?;
+            let (base, op, tail) = first_vector(rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) {
                 return Err(StepError::UnsupportedVector);
             }
             (base.scale(component(factor)?)?, None, None)
         }
-        None => first_vector(left)?,
     };
     match operator {
         None => {
@@ -265,41 +355,77 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
                 Result_::Vector(written) => written,
                 Result_::Value(_) => return Err(StepError::UnsupportedVector),
             };
-            Ok(check_vectors(&first, &written))
+            check_vector_claim(&first, &written)
         }
         Some('+') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) {
                 return Err(StepError::UnsupportedVector);
             }
             if first.parts.len() != other.parts.len() {
                 // The sum itself is undefined, so no mark is shown.
                 return Err(StepError::UnsupportedVector);
             }
+            same_shape(&first, &other)?;
             let Result_::Vector(written) = right else {
                 return Err(StepError::UnsupportedVector);
             };
-            Ok(check_vectors(&first.add(&other)?, &written))
+            let sum = first.add(&other)?;
+            check_vector_claim(&sum, &written)
+        }
+        Some('-' | '−' | '–') => {
+            // The student's coordinate spelling. A bracket subtraction stays
+            // outside this slice, as the existing reader documents and tests.
+            if !first.paren {
+                return Err(StepError::UnsupportedVector);
+            }
+            let rest = second.ok_or(StepError::UnsupportedVector)?;
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) || !other.paren {
+                return Err(StepError::UnsupportedVector);
+            }
+            if first.parts.len() != other.parts.len() {
+                return Err(StepError::UnsupportedVector);
+            }
+            let Result_::Vector(written) = right else {
+                return Err(StepError::UnsupportedVector);
+            };
+            let difference = first.sub(&other)?;
+            check_vector_claim(&difference, &written)
+        }
+        Some('*') => {
+            let rest = second.ok_or(StepError::UnsupportedVector)?;
+            if rest.starts_with('[') || rest.starts_with('(') {
+                return Err(StepError::UnsupportedVector);
+            }
+            let factor = component(&rest)?;
+            let Result_::Vector(written) = right else {
+                return Err(StepError::UnsupportedVector);
+            };
+            let scaled = first.scale(factor)?;
+            check_vector_claim(&scaled, &written)
         }
         Some('.') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != other.parts.len() {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != other.parts.len() {
                 return Err(StepError::UnsupportedVector);
             }
+            same_shape(&first, &other)?;
             let actual = first.dot(&other)?;
             // A dot product is one value. A written vector here is a
             // componentwise product, and it is red with both exact forms.
             let written = match right {
                 Result_::Value(written) => written,
                 Result_::Vector(written) => {
+                    same_shape(&first, &written)?;
                     return Ok(MethodCheck::Wrong {
                         evidence: IntegralEvidence::Vector(VectorEvidence::Vector {
                             actual: rational_text(actual),
                             claimed: written.render(),
                         }),
-                    })
+                    });
                 }
             };
             Ok(if actual == written {
@@ -310,17 +436,27 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
         }
         Some('x') | Some('\u{d7}') => {
             let rest = second.ok_or(StepError::UnsupportedVector)?;
-            let (other, _op, tail) = first_vector(&rest)?;
-            if tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != 3 || other.parts.len() != 3 {
+            let (other, op, tail) = first_vector(&rest)?;
+            if op.is_some() || tail.is_some_and(|rest| !rest.is_empty()) || first.parts.len() != 3 || other.parts.len() != 3 {
                 return Err(StepError::UnsupportedVector);
             }
+            same_shape(&first, &other)?;
             let Result_::Vector(written) = right else {
                 return Err(StepError::UnsupportedVector);
             };
-            Ok(check_vectors(&first.cross(&other)?, &written))
+            let crossed = first.cross(&other)?;
+            check_vector_claim(&crossed, &written)
         }
-        // A subtraction or any other operator is outside this slice.
+        // Any other operator is outside this slice.
         Some(_) => Err(StepError::UnsupportedVector),
+    }
+}
+
+fn same_shape(a: &Vector, b: &Vector) -> Result<(), StepError> {
+    if a.paren == b.paren {
+        Ok(())
+    } else {
+        Err(StepError::UnsupportedVector)
     }
 }
 
@@ -328,7 +464,12 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
 /// its first character is the operator, or the rest is empty.
 fn first_vector(text: &str) -> Result<(Vector, Option<char>, Option<String>), StepError> {
     let text = text.trim();
-    let close = text.find(']').ok_or(StepError::UnsupportedVector)?;
+    let close = match text.chars().next() {
+        Some('[') => text.find(']'),
+        Some('(') => text.find(')'),
+        _ => None,
+    }
+    .ok_or(StepError::UnsupportedVector)?;
     let parsed = vector(&text[..=close])?;
     let rest = text[close + 1..].trim();
     let Some(operator) = rest.chars().next() else {

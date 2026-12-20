@@ -225,6 +225,12 @@ pub struct Question {
     /// record; a worksheet (script) question never carries one.
     #[serde(default)]
     pub division: Option<crate::scaffold::DivScaffold>,
+    /// Invisible freeform region created automatically on a blank note page
+    /// so handwritten math is read and checked without manual boxing.
+    /// Draws no box frame or number tab, and only displays marks once the
+    /// checker detects math.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 /// One verified printed row on a page: exact text-layer text and its
@@ -423,9 +429,17 @@ impl Rows {
     /// Groups `ids` against `items`. Only the strokes named by `ids` are
     /// read, so a caller can fill `ids` in its own walk over the page.
     pub fn group(&mut self, items: &[Item]) {
+        self.group_with(items, false);
+    }
+
+    pub(crate) fn group_with(&mut self, items: &[Item], freeform: bool) {
         self.measure(items);
         let refs: Vec<&Item> = self.ids.iter().map(|&k| &items[k]).collect();
-        self.groups = crate::lines::group(&refs);
+        self.groups = if freeform {
+            crate::lines::group_freeform(&refs)
+        } else {
+            crate::lines::group(&refs)
+        };
         self.grouped = true;
     }
 }
@@ -496,6 +510,11 @@ pub struct Content {
     pages: Vec<Page>,
     items: Vec<Item>,
     questions: Vec<Question>,
+    /// Reader verdicts and the ink they were made for, so undoing a page
+    /// move or a boxing restores the marks with the ink.
+    line_states: HashMap<usize, Vec<LineState>>,
+    line_texts: HashMap<usize, Vec<String>>,
+    line_sigs: HashMap<usize, crate::read::Sig>,
 }
 
 /// One undo step. Doing it twice puts things back, so redo is the same step.
@@ -512,6 +531,14 @@ pub enum Undo {
     Completed(usize),
     /// One question's typeset-or-ink choice.
     Formatted(usize),
+    /// One question's premise and its cached verdicts (avoids cloning the whole note).
+    Premise {
+        question: usize,
+        premise: Option<Premise>,
+        line_states: Option<Vec<LineState>>,
+        line_texts: Option<Vec<String>>,
+        line_sigs: Option<crate::read::Sig>,
+    },
     All(Box<Content>),
 }
 
@@ -546,6 +573,13 @@ pub struct Note {
     rev: u32,
     #[serde(skip)]
     pub unsaved: bool,
+    /// Goes up when typed text may have changed. The wide `items_mut` door
+    /// bumps it, as does an undo step that can touch a typed box. An edit
+    /// that cannot touch typed text uses `items_ink_mut` and leaves it, so
+    /// a search keeps its lowered text. A `u64` cannot wrap in a note's
+    /// life; if it is forced to, `bump_text_rev` drops the cache key.
+    #[serde(skip)]
+    text_rev: u64,
     /// Reader results for the open note, per question. Never saved. Read it
     /// through `line_states()`; every change goes through a method that
     /// bumps the page-copy generation.
@@ -566,8 +600,16 @@ pub struct Note {
     /// Never saved. An ink edit bumps `rev`, so a stale row can never be seen.
     #[serde(skip)]
     pub rows: RefCell<RowCache>,
+    /// The lowered typed text a search scans, for the revision it was built.
+    /// Boxed and built lazily, so a note no search has touched pays one
+    /// pointer, not the whole cache.
     #[serde(skip)]
-    search: RefCell<SearchCache>,
+    search: RefCell<Option<Box<SearchCache>>>,
+    /// The sum of live ink points plus a share per stroke, with the ink
+    /// revision it was counted for. The Blocks view reads it for every
+    /// note on every frame; it changes only when the ink does.
+    #[serde(skip)]
+    mass: RefCell<Option<(u32, f32)>>,
 }
 
 /// Every question's ids and box for one revision, with the rows a caller
@@ -578,14 +620,23 @@ pub struct RowCache {
     rows: Vec<Arc<Rows>>,
 }
 
+/// The lowered text of a note's live typed boxes, built for one text
+/// revision. A search reads it instead of walking the note's ink. A rename
+/// keeps it, and an ink-only edit does not raise the text revision.
 #[derive(Clone, Debug, Default)]
 struct SearchCache {
-    rev: Option<u32>,
+    text_rev: Option<u64>,
     texts: Vec<Box<str>>,
+    #[cfg(test)]
+    builds: usize,
 }
 pub fn page_at(y: f32) -> usize {
     ((y + PAGE_GAP / 2.0) / STRIDE).max(0.0) as usize
 }
+
+/// The most pages a note grows to on its own. A damaged or hand-made
+/// coordinate must not make opening it run forever.
+const MAX_PAGES: usize = 1000;
 
 pub fn page_rect(i: usize) -> Rect {
     rect(0.0, i as f32 * STRIDE, PAGE_W, PAGE_H)
@@ -596,7 +647,7 @@ fn contains_ink(f: Rect, start: [f32; 2], b: Rect) -> bool {
 }
 
 /// What a reader verdict means for the line it was made on.
-fn verdict(state: &LineState) -> State {
+pub(crate) fn verdict(state: &LineState) -> State {
     match state {
         LineState::Proven
         | LineState::Recovered
@@ -634,9 +685,24 @@ impl Note {
     pub fn live_items(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|i| i.alive)
     }
-    /// 1-based number shown on the tab.
+
+    /// How much ink the note carries, for the Blocks view. Counted once
+    /// per ink revision: a still library recomputes nothing.
+    pub fn ink_mass(&self) -> f32 {
+        let mut cache = self.mass.borrow_mut();
+        if let Some((rev, value)) = *cache {
+            if rev == self.rev {
+                return value;
+            }
+        }
+        let value = self.live_items().map(|i| i.points().len() as f32 + 60.0).sum();
+        *cache = Some((self.rev, value));
+        value
+    }
+
+    /// 1-based number shown on the tab (ignoring invisible freeform regions).
     pub fn number(&self, q: usize) -> usize {
-        self.alive().position(|i| i == q).map_or(0, |n| n + 1)
+        self.alive().filter(|&i| !self.questions[i].auto).position(|i| i == q).map_or(0, |n| n + 1)
     }
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
         self.alive().find(|&q| self.questions[q].frame.has(x, y))
@@ -669,7 +735,8 @@ impl Note {
         let mut cache = self.fill_rows();
         let Some(rows) = cache.rows.get_mut(q) else { return Arc::default() };
         if !rows.grouped() {
-            Arc::make_mut(rows).group(&self.items);
+            let freeform = self.questions.get(q).is_some_and(|qq| qq.auto);
+            Arc::make_mut(rows).group_with(&self.items, freeform);
         }
         Arc::clone(rows)
     }
@@ -767,9 +834,30 @@ impl Note {
         self.states_changed();
     }
 
-    /// The note's ink, ready to change. Bumps `rev` in the same call, so
-    /// every cache keyed on it (the rows and the drawn ink) sees the edit.
+    /// The note's ink, ready to change. Bumps both revisions in the same
+    /// call: typed text can change through this door, so every cache keyed
+    /// on `rev` or the text revision sees the edit. An edit that cannot
+    /// touch typed text uses `items_ink_mut`.
     pub fn items_mut(&mut self) -> &mut Vec<Item> {
+        self.bump_text_rev();
+        self.items.edit(&mut self.rev)
+    }
+
+    /// Moves the text revision and never lets a wrapped value validate an
+    /// old cache: at the (practically unreachable) wrap, the key is dropped.
+    fn bump_text_rev(&mut self) {
+        self.text_rev = self.text_rev.wrapping_add(1);
+        if self.text_rev == 0 {
+            if let Some(cache) = self.search.borrow_mut().as_mut() {
+                cache.text_rev = None;
+                cache.texts.clear();
+            }
+        }
+    }
+
+    /// The note's ink, ready for an edit that cannot change typed text.
+    /// Bumps only `rev`, so the lowered search text stays warm.
+    pub(crate) fn items_ink_mut(&mut self) -> &mut Vec<Item> {
         self.items.edit(&mut self.rev)
     }
 
@@ -858,8 +946,60 @@ impl Note {
     // ---- changes ----
 
     pub fn record(&mut self, u: Undo) {
+        const MAX_UNDO: usize = 200;
+        const MAX_UNDO_ALL: usize = 16;
         self.done.push(u);
         self.undone.clear();
+        // Dropping from the oldest end of `done` preserves every newer undo
+        // step's item indices while bounding session RAM growth.
+        let all_count = self.done.iter().filter(|e| matches!(e, Undo::All(_))).count();
+        if all_count > MAX_UNDO_ALL {
+            if let Some(first_all) = self.done.iter().position(|e| matches!(e, Undo::All(_))) {
+                self.done.drain(0..=first_all);
+            }
+        }
+        if self.done.len() > MAX_UNDO {
+            let extra = self.done.len() - MAX_UNDO;
+            self.done.drain(0..extra);
+        }
+    }
+
+    /// Picture asset IDs referenced only inside this note's in-memory undo/redo
+    /// stacks, so deleting another note sharing those assets cannot yank them
+    /// out from under a pending Undo.
+    pub(crate) fn undo_pictures(&self) -> Vec<Id> {
+        let mut out = Vec::new();
+        for u in self.done.iter().chain(self.undone.iter()) {
+            match u {
+                Undo::All(c) => {
+                    for p in &c.pages {
+                        if let Some(id) = p.back {
+                            if id < crate::demo::BUILT_IN {
+                                out.push(id);
+                            }
+                        }
+                    }
+                    for i in &c.items {
+                        if let Body::Picture(id) = i.body {
+                            if id < crate::demo::BUILT_IN {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                Undo::Swap(pairs) => {
+                    for (_, item) in pairs {
+                        if let Body::Picture(id) = item.body {
+                            if id < crate::demo::BUILT_IN {
+                                out.push(id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Puts an item on the page without an undo step.
@@ -883,7 +1023,11 @@ impl Note {
             }
         }
         let (q, bottom) = (s.question, s.bounds.bottom());
+        let words = matches!(s.body, Body::Words { .. });
         self.items.edit(&mut self.rev).push(s);
+        if words {
+            self.bump_text_rev();
+        }
         if let Some(q) = q {
             if !self.pages.get(page_at(self.questions[q].frame.y)).is_some_and(|p| p.back.is_some()) {
                 self.make_room(q, bottom + ROOM);
@@ -918,7 +1062,7 @@ impl Note {
         let bottom = s.bounds.bottom();
         self.items.edit(&mut self.rev).push(s);
         self.cover();
-        while bottom > page_rect(self.pages.len()).y {
+        while bottom.is_finite() && self.pages.len() <= MAX_PAGES && bottom > page_rect(self.pages.len()).y {
             self.pages.push(Page::default());
         }
         if let (Some(question), Some(next)) = (question, resized) {
@@ -968,14 +1112,18 @@ impl Note {
         let right = f.right().max(b.right() + 12.0).min(page.right());
         let limit = self
             .alive()
-            .filter(|&other| other != q)
+            .filter(|&other| other != q && !self.questions[other].auto)
             .map(|other| self.questions[other].frame)
             .filter(|g| g.y >= f.bottom() && g.x < right && left < g.right())
             .map(|g| g.y - 8.0)
             .fold(page.bottom(), f32::min);
         let bottom = f.bottom().max(b.bottom() + ROOM).min(limit).max(required.bottom());
         let preferred = rect(left, f.y, right - left, bottom - f.y);
-        let fits = |candidate: &Rect| self.alive().filter(|&other| other != q).all(|other| !candidate.overlaps(&self.questions[other].frame));
+        let fits = |candidate: &Rect| {
+            self.alive()
+                .filter(|&other| other != q && !self.questions[other].auto)
+                .all(|other| !candidate.overlaps(&self.questions[other].frame))
+        };
         if fits(&preferred) {
             return Some(preferred);
         }
@@ -1075,12 +1223,14 @@ impl Note {
             }
             let mid = s.middle()[1];
             if page_at(mid) == page && mid >= cut {
-                let over = page_at(mid + extra).saturating_sub(page) as i64;
-                slots = slots.max(over);
+                let flows = mid - pr.y + extra >= PAGE_H;
+                if flows {
+                    slots = slots.max(1);
+                }
                 // Crossing onto the next page lands by the same offset as
                 // a flowed box, so loose ink stays over the print it sits
                 // on; staying moves by plain extra.
-                loose_dy[k] = if over == 0 { extra } else { extra + PAGE_GAP };
+                loose_dy[k] = if flows { extra + PAGE_GAP } else { extra };
             }
         }
         let inserted = (slots.max(0) as usize).max(if force_page { 1 } else { 0 });
@@ -1130,7 +1280,18 @@ impl Note {
             self.questions[q].frame.h += extra;
         }
         for (i, q) in self.questions.iter_mut().enumerate() {
+            let old_page = page_at(q.frame.y);
             q.frame.y += frame_dy[i];
+            if inserted > 0 && q.alive && old_page > page {
+                if let Some(p) = q.premise.as_mut() {
+                    if p.page == old_page {
+                        p.page += inserted;
+                        p.region.y += later;
+                        p.fingerprint =
+                            premise_hash(p.page, p.back, p.layer, p.region, &p.text);
+                    }
+                }
+            }
             if clamped[i] {
                 let max_bottom = page_rect(page_at(q.frame.y)).bottom() - 4.0;
                 if q.frame.bottom() > max_bottom {
@@ -1158,16 +1319,44 @@ impl Note {
     /// Enough pages for everything on them.
     fn cover(&mut self) {
         let items = self.live_items().map(|i| i.middle()[1]);
-        let low = self.alive().map(|q| self.questions[q].frame.bottom() - PAGE_GAP).chain(items).fold(0.0, f32::max);
-        while self.pages.len() <= page_at(low) {
+        let low = self
+            .alive()
+            .map(|q| self.questions[q].frame.bottom() - PAGE_GAP)
+            .chain(items)
+            .filter(|y| y.is_finite())
+            .fold(0.0, f32::max);
+        while self.pages.len() <= page_at(low).min(MAX_PAGES) {
             self.pages.push(Page::default());
         }
+    }
+
+    /// Lightweight copy holding only what `export::clean_copy_question` reads
+    /// (the target question, its page background id, and its checked lines),
+    /// avoiding cloning items, undo history, or PDF text layers on the UI thread.
+    pub(crate) fn for_clean_copy(&self, q: usize) -> Note {
+        let mut copy = Note {
+            id: self.id,
+            name: self.name.clone(),
+            pages: self.pages.iter().map(|p| Page { back: p.back, starred: p.starred, text: None }).collect(),
+            questions: self.questions.clone(),
+            ..Note::default()
+        };
+        if let Some(states) = self.line_states.get(&q) {
+            copy.line_states.insert(q, states.clone());
+        }
+        if let Some(texts) = self.line_texts.get(&q) {
+            copy.line_texts.insert(q, texts.clone());
+        }
+        copy
     }
 
     /// Frames grow as you write towards the bottom, and push what is below.
     /// On a printed page the print can't move, so a frame only grows into
     /// free space and pushes nothing.
     fn make_room(&mut self, q: usize, bottom: f32) {
+        if self.questions[q].auto {
+            return;
+        }
         let f = self.questions[q].frame;
         if f.bottom() >= bottom {
             return;
@@ -1175,7 +1364,12 @@ impl Note {
         let page = page_at(f.y);
         if self.pages.get(page).is_some_and(|p| p.back.is_some()) {
             let wide = |g: &Rect| g.x < f.right() && f.x < g.right();
-            let next = self.alive().map(|o| self.questions[o].frame).filter(|g| g.y >= f.bottom() && wide(g)).map(|g| g.y - 8.0);
+            let next = self
+                .alive()
+                .filter(|&o| !self.questions[o].auto)
+                .map(|o| self.questions[o].frame)
+                .filter(|g| g.y >= f.bottom() && wide(g))
+                .map(|g| g.y - 8.0);
             let end = next.fold(page_rect(page).bottom() - 12.0, f32::min);
             self.questions[q].frame.h = (bottom.min(end) - f.y).max(f.h);
             return;
@@ -1183,7 +1377,10 @@ impl Note {
         let f = &mut self.questions[q].frame;
         f.h = bottom - f.y;
         let f = *f;
-        let below: Vec<usize> = self.alive().filter(|&o| o != q && self.questions[o].frame.y > f.y).collect();
+        let below: Vec<usize> = self
+            .alive()
+            .filter(|&o| o != q && !self.questions[o].auto && self.questions[o].frame.y > f.y)
+            .collect();
         for o in below {
             let g = self.questions[o].frame;
             let dy = f.bottom() + GAP - g.y;
@@ -1197,12 +1394,20 @@ impl Note {
         }
     }
 
-    /// Frames a question. Returns None if it would cover another one.
+    /// Frames a question. Returns None if it would cover another manual one.
+    /// Placing a manual box on a page retires any invisible freeform (`auto`)
+    /// region on that page so the user's explicit boxes govern checking there.
     pub fn frame(&mut self, r: Rect) -> Option<usize> {
-        if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
+        if self.alive().any(|q| !self.questions[q].auto && self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        let page = page_at(r.y);
+        for q in &mut self.questions {
+            if q.alive && q.auto && page_at(q.frame.y) == page {
+                q.alive = false;
+            }
+        }
+        self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
@@ -1210,20 +1415,120 @@ impl Note {
         Some(q)
     }
 
+    /// True when `page` has a user-created (or worksheet) question box.
+    pub fn has_manual_question_on(&self, page: usize) -> bool {
+        self.alive().any(|q| !self.questions[q].auto && page_at(self.questions[q].frame.y) == page)
+    }
+
+    /// Returns the invisible freeform math region for blank `page`, creating
+    /// one covering the page interior when absent. Does not push an undo
+    /// entry so undoing the first stroke simply removes the stroke.
+    /// Returns `(question_index, created_new)`.
+    pub(crate) fn ensure_auto_region(&mut self, page: usize) -> (usize, bool) {
+        if let Some(q) = self.alive().find(|&q| self.questions[q].auto && page_at(self.questions[q].frame.y) == page) {
+            return (q, false);
+        }
+        let frame = rect(24.0, page as f32 * STRIDE + 24.0, PAGE_W - 48.0, PAGE_H - 48.0);
+        self.questions.push(Question {
+            frame,
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: true,
+        });
+        let q = self.questions.len() - 1;
+        self.adopt();
+        (q, true)
+    }
+
+    /// Creates invisible freeform math regions for blank pages that already
+    /// hold unassigned writing strokes and have no manual box, so ink drawn
+    /// before the reader finished starting (or in an older note) is checked
+    /// automatically. Does not push undo entries.
+    pub(crate) fn adopt_blank_pages(&mut self) -> bool {
+        let mut need: Vec<usize> = Vec::new();
+        let mut adopt_existing = false;
+        for s in self.items.iter() {
+            if !s.alive || !s.is_writing() || s.question.is_some() {
+                continue;
+            }
+            let [_, y] = s.middle();
+            let page = page_at(y);
+            if self.pages.get(page).is_some_and(|p| p.back.is_some()) || self.has_manual_question_on(page) {
+                continue;
+            }
+            if self.alive().any(|q| self.questions[q].auto && page_at(self.questions[q].frame.y) == page) {
+                adopt_existing = true;
+                continue;
+            }
+            if !need.contains(&page) {
+                need.push(page);
+            }
+        }
+        if need.is_empty() && !adopt_existing {
+            return false;
+        }
+        for page in &need {
+            let frame = rect(24.0, *page as f32 * STRIDE + 24.0, PAGE_W - 48.0, PAGE_H - 48.0);
+            self.questions.push(Question {
+                frame,
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+                auto: true,
+            });
+        }
+        self.adopt();
+        // Keep ink drawn slightly into a page margin with its page's auto region.
+        let mut auto_by_page: Vec<(usize, usize)> = self
+            .alive()
+            .filter(|&q| self.questions[q].auto)
+            .map(|q| (page_at(self.questions[q].frame.y), q))
+            .collect();
+        auto_by_page.sort_unstable();
+        if !auto_by_page.is_empty() {
+            let pages = &self.pages;
+            for s in self.items.edit(&mut self.rev).iter_mut() {
+                if !s.alive || !s.is_writing() || s.question.is_some() {
+                    continue;
+                }
+                let page = page_at(s.middle()[1]);
+                if pages.get(page).is_some_and(|p| p.back.is_some()) {
+                    continue;
+                }
+                if let Ok(idx) = auto_by_page.binary_search_by_key(&page, |&(p, _)| p) {
+                    s.question = Some(auto_by_page[idx].1);
+                }
+            }
+        }
+        true
+    }
+
     /// Boxes questions found on a page, in the page's own units, leaving out
-    /// any that would cover a box already there. Makes no undo step.
+    /// any that would cover a manual box already there. Makes no undo step.
     pub fn box_found(&mut self, page: usize, found: &[Rect]) -> usize {
         let top = page_rect(page).y;
         let mut made = 0;
         for r in found {
             let r = rect(r.x, r.y + top, r.w, r.h);
-            if self.alive().any(|q| self.questions[q].frame.overlaps(&r)) {
+            if self.alive().any(|q| !self.questions[q].auto && self.questions[q].frame.overlaps(&r)) {
                 continue;
             }
-            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
             made += 1;
         }
         if made > 0 {
+            for q in &mut self.questions {
+                if q.alive && q.auto && page_at(q.frame.y) == page {
+                    q.alive = false;
+                }
+            }
             self.in_order();
         }
         made
@@ -1251,9 +1556,17 @@ impl Note {
         self.adopt();
     }
 
-    /// Everything on the pages, to hand back to `changed_since` as one undo step.
+    /// Everything on the pages, with the verdicts on them, to hand back to
+    /// `changed_since` as one undo step.
     pub fn keep(&self) -> Content {
-        Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() }
+        Content {
+            pages: self.pages.clone(),
+            items: self.items.to_vec(),
+            questions: self.questions.clone(),
+            line_states: self.line_states.clone(),
+            line_texts: self.line_texts.clone(),
+            line_sigs: self.line_sigs.clone(),
+        }
     }
 
     pub fn changed_since(&mut self, old: Content) {
@@ -1272,19 +1585,24 @@ impl Note {
     }
 
     pub fn completed_count(&self) -> usize {
-        self.alive().filter(|&q| self.questions[q].completed).count()
+        self.alive().filter(|&q| !self.questions[q].auto && self.questions[q].completed).count()
     }
 
-    /// A real worksheet: at least one box, none of them a scripted demo.
+    /// A real worksheet: at least one manual box, none of them a scripted demo.
     pub fn worksheet(&self) -> bool {
-        self.alive().next().is_some() && self.alive().all(|q| self.questions[q].script.is_none())
+        let mut manual = self.alive().filter(|&q| !self.questions[q].auto);
+        manual.next().is_some()
+            && self
+                .alive()
+                .filter(|&q| !self.questions[q].auto)
+                .all(|q| self.questions[q].script.is_none())
     }
 
     /// Sets the writer's own completion mark. Real worksheets only: a scripted
     /// demo question is not something the writer answered.
     pub fn set_completed(&mut self, q: usize, done: bool) -> bool {
         let Some(question) = self.questions.get_mut(q) else { return false };
-        if !question.alive || question.script.is_some() || question.completed == done {
+        if !question.alive || question.auto || question.script.is_some() || question.completed == done {
             return false;
         }
         question.completed = done;
@@ -1453,15 +1771,13 @@ impl Note {
         };
         let text = row.text.clone();
         let fingerprint = premise_hash(page_no, back, fingerprint_layer, region, &text);
-        let before = Content {
-            pages: self.pages.clone(),
-            items: self.items.to_vec(),
-            questions: self.questions.clone(),
-        };
-        if let Some(question) = self.questions.get_mut(q) {
-            question.premise = Some(Premise { page: page_no, back, layer: fingerprint_layer, region, text, fingerprint });
-        }
-        self.record(Undo::All(Box::new(before)));
+        let old_premise = self.questions.get_mut(q).and_then(|question| {
+            question.premise.replace(Premise { page: page_no, back, layer: fingerprint_layer, region, text, fingerprint })
+        });
+        let line_states = self.line_states.get(&q).cloned();
+        let line_texts = self.line_texts.get(&q).cloned();
+        let line_sigs = self.line_sigs.get(&q).cloned();
+        self.record(Undo::Premise { question: q, premise: old_premise, line_states, line_texts, line_sigs });
         Ok(())
     }
 
@@ -1474,15 +1790,11 @@ impl Note {
         {
             return false;
         }
-        let before = Content {
-            pages: self.pages.clone(),
-            items: self.items.to_vec(),
-            questions: self.questions.clone(),
-        };
-        if let Some(question) = self.questions.get_mut(q) {
-            question.premise = None;
-        }
-        self.record(Undo::All(Box::new(before)));
+        let old_premise = self.questions.get_mut(q).and_then(|question| question.premise.take());
+        let line_states = self.line_states.get(&q).cloned();
+        let line_texts = self.line_texts.get(&q).cloned();
+        let line_sigs = self.line_sigs.get(&q).cloned();
+        self.record(Undo::Premise { question: q, premise: old_premise, line_states, line_texts, line_sigs });
         true
     }
 
@@ -1497,7 +1809,9 @@ impl Note {
 
     /// Works out again which question each stroke belongs to.
     pub fn adopt(&mut self) {
-        let frames: Vec<(usize, Rect)> = self.alive().map(|q| (q, self.questions[q].frame)).collect();
+        let mut frames: Vec<(usize, Rect, bool)> = self.alive().map(|q| (q, self.questions[q].frame, self.questions[q].auto)).collect();
+        // Manual/worksheet boxes always win over invisible freeform regions.
+        frames.sort_by_key(|&(_, _, auto)| auto);
         let pages = &self.pages;
         for s in self.items.edit(&mut self.rev).iter_mut() {
             let [x, y] = s.middle();
@@ -1508,10 +1822,11 @@ impl Note {
             let by_middle = || {
                 frames
                     .iter()
-                    .find(|(_, f)| {
+                    .find(|(_, f, auto)| {
                         f.has(x, y)
                             && !(has_first && !first_on_printed
                                 && pages.get(page_at(f.y)).is_some_and(|pg| pg.back.is_some()))
+                            && (!*auto || page_at(f.y) == page_at(y))
                     })
                     .map(|f| f.0)
             };
@@ -1521,7 +1836,7 @@ impl Note {
                 let (fx, fy, b) = (first.x, first.y, s.bounds);
                 let page = page_at(fy);
                 if pages.get(page).is_some_and(|p| p.back.is_some()) {
-                    frames.iter().find(|(_, f)| page_at(f.y) == page && contains_ink(*f, [fx, fy], b)).map(|f| f.0)
+                    frames.iter().find(|(_, f, auto)| !*auto && page_at(f.y) == page && contains_ink(*f, [fx, fy], b)).map(|f| f.0)
                 } else {
                     by_middle()
                 }
@@ -1532,6 +1847,16 @@ impl Note {
     }
 
     fn toggle(&mut self, u: &mut Undo) {
+        let words = |i: &Item| matches!(i.body, Body::Words { .. });
+        let touches_text = match u {
+            Undo::Flip(ids) => ids.iter().any(|&i| words(&self.items()[i])),
+            Undo::Swap(old) => old.iter().any(|(i, o)| words(&self.items()[*i]) || words(o)),
+            Undo::All(c) => self.items().iter().any(words) || c.items.iter().any(words),
+            _ => false,
+        };
+        if touches_text {
+            self.bump_text_rev();
+        }
         match u {
             Undo::Flip(ids) => {
                 let items = self.items.edit(&mut self.rev);
@@ -1563,10 +1888,30 @@ impl Note {
                     question.formatted ^= true;
                 }
             }
+            Undo::Premise { question: q, premise, line_states, line_texts, line_sigs } => {
+                if let Some(question) = self.questions.get_mut(*q) {
+                    fn swap_map<V>(map: &mut HashMap<usize, V>, key: usize, slot: &mut Option<V>) {
+                        let prev = map.remove(&key);
+                        if let Some(val) = slot.take() {
+                            map.insert(key, val);
+                        }
+                        *slot = prev;
+                    }
+                    std::mem::swap(&mut question.premise, premise);
+                    swap_map(&mut self.line_states, *q, line_states);
+                    swap_map(&mut self.line_texts, *q, line_texts);
+                    swap_map(&mut self.line_sigs, *q, line_sigs);
+                    self.states_changed();
+                }
+            }
             Undo::All(c) => {
                 std::mem::swap(&mut self.pages, &mut c.pages);
                 std::mem::swap(&mut *self.items.edit(&mut self.rev), &mut c.items);
                 std::mem::swap(&mut self.questions, &mut c.questions);
+                std::mem::swap(&mut self.line_states, &mut c.line_states);
+                std::mem::swap(&mut self.line_texts, &mut c.line_texts);
+                std::mem::swap(&mut self.line_sigs, &mut c.line_sigs);
+                self.states_changed();
             }
         }
     }
@@ -1588,18 +1933,25 @@ impl Note {
     /// Rebuilds the note from a new order of its pages. None is a blank page,
     /// a page named twice is copied, and one left out is removed.
     pub fn arrange(&mut self, order: &[Option<usize>]) {
-        let old = Content { pages: self.pages.clone(), items: self.items.to_vec(), questions: self.questions.clone() };
+        self.bump_text_rev();
+        let old = self.keep();
         self.pages.clear();
         self.items.edit(&mut self.rev).clear();
         self.questions.clear();
+        // The old question each new question was made from, in new order,
+        // so its verdicts can follow its ink.
+        let mut origin: Vec<usize> = Vec::new();
+        let mut moved_by_to: Vec<Vec<Option<usize>>> = Vec::with_capacity(order.len());
+        let mut question_moves: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); old.questions.len()];
         for (to, from) in order.iter().enumerate() {
+            let mut moved = vec![None; old.questions.len()];
             let Some(from) = *from else {
                 self.pages.push(Page::default());
+                moved_by_to.push(moved);
                 continue;
             };
             self.pages.push(old.pages[from].clone());
             let dy = (to as f32 - from as f32) * STRIDE;
-            let mut moved = vec![None; old.questions.len()];
             for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && page_at(q.frame.y) == from) {
                 let mut q = q.clone();
                 q.frame.y += dy;
@@ -1616,15 +1968,59 @@ impl Note {
                         q.premise = None;
                     }
                 }
-                moved[k] = Some(self.questions.len());
+                let new_q = self.questions.len();
+                moved[k] = Some(new_q);
+                question_moves[k].push((from, to, new_q));
+                origin.push(k);
                 self.questions.push(q);
             }
+            moved_by_to.push(moved);
+        }
+        for (to, from) in order.iter().enumerate() {
+            let Some(from) = *from else { continue };
+            let dy = (to as f32 - from as f32) * STRIDE;
+            let shift = to as isize - from as isize;
+            let moved = &moved_by_to[to];
             for i in old.items.iter().filter(|i| i.alive && page_at(i.middle()[1]) == from) {
                 let mut i = i.clone();
                 i.shift(0.0, dy);
-                i.question = i.question.and_then(|q| moved[q]);
+                i.question = i.question.and_then(|q| {
+                    moved[q].or_else(|| {
+                        // A stroke on a following page belonging to a cross-page
+                        // question stays attached when both pages moved together.
+                        question_moves
+                            .get(q)?
+                            .iter()
+                            .find(|&&(qf, qt, _)| qt as isize - qf as isize == shift)
+                            .map(|&(_, _, new_q)| new_q)
+                    })
+                });
                 self.items.edit(&mut self.rev).push(i);
             }
+        }
+        // A verdict belongs to the ink it judged. Carry every map to the
+        // question now holding that ink, so a page move or copy keeps the
+        // marks. A copied page gets its own copy of them, and a question
+        // left out of the new order takes its verdicts with it.
+        let (states, texts, old_sigs) = (
+            std::mem::take(&mut self.line_states),
+            std::mem::take(&mut self.line_texts),
+            std::mem::take(&mut self.line_sigs),
+        );
+        for (new_q, &old_q) in origin.iter().enumerate() {
+            if let Some(state) = states.get(&old_q) {
+                self.line_states.insert(new_q, state.clone());
+            }
+            if let Some(text) = texts.get(&old_q) {
+                self.line_texts.insert(new_q, text.clone());
+            }
+            if old_sigs.contains_key(&old_q) {
+                let sig = crate::read::signature(self, new_q);
+                self.line_sigs.insert(new_q, sig);
+            }
+        }
+        if !states.is_empty() || !texts.is_empty() || !old_sigs.is_empty() {
+            self.states_changed();
         }
         self.record(Undo::All(Box::new(old)));
     }
@@ -1673,6 +2069,11 @@ impl Note {
         self.states_changed();
     }
 
+    #[cfg(test)]
+    fn cache_builds(&self) -> usize {
+        self.search.borrow().as_ref().map_or(0, |c| c.builds)
+    }
+
     /// Whether a search finds it. A locked note keeps what's in it to itself.
     /// A caller that scans the library lowers the word once and passes it
     /// here; a raw word is lowered here, so both give the same answer.
@@ -1693,19 +2094,25 @@ impl Note {
         if self.locked {
             return false;
         }
-        if self.search.borrow().rev != Some(self.rev) {
-            let text = self
+        let cached = self.search.borrow().as_ref().is_some_and(|c| c.text_rev == Some(self.text_rev));
+        if !cached {
+            let texts = self
                 .live_items()
                 .filter_map(|i| match &i.body {
                     Body::Words { text, .. } => Some(text.to_lowercase().into_boxed_str()),
                     _ => None,
                 })
                 .collect();
-            let mut cache = self.search.borrow_mut();
-            cache.texts = text;
-            cache.rev = Some(self.rev);
+            let mut search = self.search.borrow_mut();
+            let cache = search.get_or_insert_with(|| Box::new(SearchCache::default()));
+            cache.texts = texts;
+            cache.text_rev = Some(self.text_rev);
+            #[cfg(test)]
+            {
+                cache.builds += 1;
+            }
         }
-        self.search.borrow().texts.iter().any(|text| text.contains(word.as_ref()))
+        self.search.borrow().as_ref().is_some_and(|c| c.texts.iter().any(|text| text.contains(word.as_ref())))
     }
 }
 
@@ -1722,10 +2129,185 @@ fn contains(s: &str, word: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn words(text: &str) -> Item {
+        Item::new(
+            Body::Words { text: text.into(), size: 24.0, color: crate::theme::INK, look: Look::default(), ticks: 0 },
+            crate::draw::rect(40.0, 40.0, 400.0, 40.0),
+        )
+    }
+
+    #[test]
+    fn a_search_keeps_the_lowered_text_until_the_text_changes() {
+        let mut n = Note::blank(1, "cache", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        assert!(n.mentions("ZEBRA"));
+        assert_eq!(n.cache_builds(), 1, "a second search reads the kept text");
+        n.name = "renamed".into();
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1, "a rename keeps the text");
+        // A drawn stroke is an ink edit: the text stays.
+        n.add(Item::ink(
+            vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1, "a drawn stroke keeps the text");
+        let Body::Words { text, .. } = &mut n.items_mut()[0].body else { unreachable!() };
+        *text = "Quokka".into();
+        assert!(!n.mentions("zebra"));
+        assert!(n.mentions("QUOKKA"));
+        assert_eq!(n.cache_builds(), 2, "a text edit is seen");
+        // A locked note keeps its text to itself, but its name still matches.
+        n.locked = true;
+        n.name = "locked".into();
+        assert!(n.mentions("locked"));
+        assert!(!n.mentions("quokka"));
+        n.locked = false;
+        assert!(n.mentions("quokka"));
+    }
+
+    #[test]
+    fn a_hand_drawn_stroke_keeps_the_text_warm() {
+        let mut n = Note::blank(6, "hand", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        let (_, crowded) = n.add_drawn_ink(
+            Item::ink(
+                vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+                Nib::Ball,
+                crate::theme::INK,
+            ),
+            [1.0, 1.0],
+        );
+        assert!(!crowded);
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1, "a hand-drawn stroke keeps the text");
+    }
+
+    #[test]
+    fn a_forced_text_revision_wrap_drops_the_stale_cache() {
+        let mut n = Note::blank(5, "wrap", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        // Force the one case a counter can reuse a key: an old cache key 0,
+        // then a wrap back to 0. The bump must drop the key.
+        n.text_rev = u64::MAX;
+        n.search.borrow_mut().as_mut().unwrap().text_rev = Some(0);
+        let Body::Words { text, .. } = &mut n.items_mut()[0].body else { unreachable!() };
+        *text = "WALRUS".into();
+        assert_eq!(n.search.borrow().as_ref().and_then(|c| c.text_rev), None, "a wrap drops the key");
+        assert!(!n.mentions("zebra"), "the old word must not match");
+        assert!(n.mentions("walrus"));
+        assert_eq!(n.cache_builds(), 2, "the wrapped note is rebuilt");
+    }
+
+    #[test]
+    fn undo_and_redo_raise_the_text_revision() {
+        let mut n = Note::blank(2, "undo", crate::theme::INK);
+        n.add(words("zebra"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        assert!(n.undo());
+        assert!(!n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 2, "undo sees the removed text");
+        assert!(n.redo());
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 3, "redo sees it again");
+    }
+
+    #[test]
+    fn a_damaged_coordinate_does_not_grow_a_note_forever() {
+        let mut n = Note::blank(9, "damaged", crate::theme::INK);
+        n.place(Item::ink(
+            vec![Point { x: 20.0, y: 1e30, r: 1.0 }, Point { x: 120.0, y: 1e30, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.pages.len() <= MAX_PAGES + 1, "{} pages", n.pages.len());
+        let pages = n.pages.len();
+        n.place(Item::ink(
+            vec![Point { x: 30.0, y: f32::INFINITY, r: 1.0 }, Point { x: 130.0, y: f32::INFINITY, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert_eq!(n.pages.len(), pages, "asking again adds nothing more");
+    }
+
+    #[test]
+    fn ink_mass_is_counted_once_but_follows_the_ink() {
+        let mut n = Note::blank(1, "mass", crate::theme::INK);
+        assert_eq!(n.ink_mass(), 0.0);
+        n.items_mut().push(Item::ink(
+            vec![Point { x: 0.0, y: 0.0, r: 1.0 }, Point { x: 40.0, y: 0.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert_eq!(n.ink_mass(), 62.0);
+        *n.mass.borrow_mut() = Some((n.rev, 999.0));
+        assert_eq!(n.ink_mass(), 999.0, "a warm cache is read, not recounted");
+        n.items_mut()[0].alive = false;
+        assert_eq!(n.ink_mass(), 0.0, "hiding a stroke changes the mass");
+        n.items_mut()[0].alive = true;
+        assert_eq!(n.ink_mass(), 62.0, "showing it again changes the mass back");
+        n.items_mut()[0].retrace(vec![
+            Point { x: 0.0, y: 0.0, r: 1.0 },
+            Point { x: 40.0, y: 0.0, r: 1.0 },
+            Point { x: 80.0, y: 0.0, r: 1.0 },
+        ]);
+        assert_eq!(n.ink_mass(), 63.0, "a longer stroke counts its new points");
+    }
+
+    #[test]
+    fn undoing_a_stroke_keeps_the_text_warm() {
+        let mut n = Note::blank(4, "ink undo", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1);
+        n.add(Item::ink(
+            vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.undo());
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1, "undoing a stroke keeps the text");
+        assert!(n.redo());
+        assert!(n.mentions("zebra"));
+        assert_eq!(n.cache_builds(), 1, "redoing a stroke keeps the text");
+    }
+
+    #[test]
+    fn typed_boxes_added_by_the_note_door_and_a_rearrange_are_seen() {
+        let mut n = Note::blank(3, "doors", crate::theme::INK);
+        n.items_mut().push(words("ZEBRA"));
+        assert!(n.mentions("zebra"));
+        // A typed box arrives through the note's own door, not items_mut.
+        n.add(words("WALRUS"));
+        assert!(n.mentions("walrus"));
+        assert_eq!(n.cache_builds(), 2, "a typed box added through the note is seen");
+        // An ink-only edit through the narrow door keeps the text.
+        n.items_ink_mut().push(Item::ink(
+            vec![Point { x: 1.0, y: 1.0, r: 1.0 }, Point { x: 9.0, y: 9.0, r: 1.0 }],
+            Nib::Ball,
+            crate::theme::INK,
+        ));
+        assert!(n.mentions("walrus"));
+        assert_eq!(n.cache_builds(), 2, "an ink-only edit keeps the text");
+        // A page rearrange drops the page's typed box; the search must see it.
+        n.arrange(&[None]);
+        assert!(!n.mentions("walrus"));
+        assert_eq!(n.cache_builds(), 3, "a page rearrange sees the dropped text");
+    }
+
     #[test]
     fn changing_verdicts_bumps_the_page_copy_generation() {
         let mut n = Note::blank(1, "verdicts", crate::theme::INK);
-        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         item.question = Some(0);
         n.items_mut().push(item);
@@ -1743,7 +2325,7 @@ mod tests {
     #[test]
     fn a_short_verdict_does_not_mark_a_box_green() {
         let mut n = Note::blank(2, "short verdict", crate::theme::INK);
-        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         for y in [80.0, 180.0] {
             let mut item = Item::ink(vec![Point { x: 40.0, y, r: 2.0 }, Point { x: 140.0, y, r: 2.0 }], Nib::Ball, crate::theme::INK);
             item.question = Some(0);
@@ -1758,7 +2340,7 @@ mod tests {
     #[test]
     fn a_domain_only_verdict_reports_the_yellow_state() {
         let mut n = Note::blank(3, "domain", crate::theme::INK);
-        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         item.question = Some(0);
         n.items_mut().push(item);
@@ -1780,6 +2362,7 @@ mod tests {
                 formatted: false,
                 premise: None,
                 division: None,
+                auto: false,
             })
             .collect();
         let ink = |x: f32, nib: Nib| Item::ink(vec![Point { x, y: 10.0, r: 2.0 }, Point { x: x + 1.0, y: 12.0, r: 2.0 }], nib, crate::theme::INK);
@@ -1800,7 +2383,7 @@ mod tests {
     #[test]
     fn a_notes_rows_all_come_from_one_pass() {
         let mut n = Note::blank(1, "sheet", crate::theme::INK);
-        n.questions = (0..3).map(|k| Question { frame: crate::draw::rect(0.0, k as f32 * 400.0, 500.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None }).collect();
+        n.questions = (0..3).map(|k| Question { frame: crate::draw::rect(0.0, k as f32 * 400.0, 500.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false }).collect();
         let ink = |x: f32, y: f32| Item::ink(vec![Point { x, y, r: 2.0 }, Point { x: x + 1.0, y: y + 2.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
         // Strokes of three questions, interleaved, with one dead stroke and
         // one that answers no question.
@@ -1849,5 +2432,52 @@ mod tests {
         let n = Note::blank(1, "ÉCOLE", crate::theme::INK);
         assert!(n.mentions("École"), "a raw word is lowered by mentions itself");
         assert!(n.mentions("ÉCOLE"));
+    }
+
+    #[test]
+    fn undo_stack_is_bounded_and_premise_round_trips_without_full_snapshot() {
+        let mut n = Note::blank(1, "bounded", crate::theme::INK);
+        n.pages[0].back = Some(42);
+        n.pages[0].text = Some(PageText {
+            spans: vec![SpanText {
+                text: "2x = 8".into(),
+                region: crate::draw::rect(10.0, 10.0, 100.0, 24.0),
+            }],
+            fingerprint: 99,
+        });
+        n.questions.push(Question {
+            frame: crate::draw::rect(0.0, 0.0, 400.0, 200.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        n.set_premise(0, 0).expect("set premise");
+        assert!(matches!(n.done.last(), Some(Undo::Premise { .. })), "set_premise uses lightweight Undo::Premise");
+        assert!(n.valid_premise(0).is_some());
+        assert!(n.undo());
+        assert!(n.valid_premise(0).is_none(), "undo removes premise");
+        assert!(n.redo());
+        assert!(n.valid_premise(0).is_some(), "redo restores premise");
+
+        // Record >200 steps and >16 full-note Undo::All snapshots; verify caps hold.
+        for _ in 0..25 {
+            n.arrange(&[Some(0)]);
+        }
+        let all_count = n.done.iter().filter(|u| matches!(u, Undo::All(_))).count();
+        assert!(all_count <= 16, "Undo::All count must stay capped, got {all_count}");
+
+        for k in 0..260 {
+            let item = Item::ink(
+                vec![Point { x: k as f32, y: 10.0, r: 2.0 }, Point { x: k as f32 + 2.0, y: 12.0, r: 2.0 }],
+                Nib::Ball,
+                crate::theme::INK,
+            );
+            n.place(item);
+        }
+        assert!(n.done.len() <= 200, "Undo stack depth must stay capped, got {}", n.done.len());
     }
 }

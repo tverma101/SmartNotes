@@ -165,12 +165,10 @@ impl App {
         };
         let Some(live) = live else { return };
         self.aid.starting();
-        let grab = matches!(live, Live::Grab { .. } | Live::Words { .. } | Live::Grow { .. });
+        self.live_ribbon = None;
         self.live = Some((p.id, live));
-        if !grab && self.shelf.prefs.hide {
-            self.chrome_at = None;
-            self.chrome.go(0.0, self.now, 0.16);
-        }
+        // Never hide the top bar during drawing; when hiding is enabled,
+        // only tuck the bottom dock if the stroke moves under it.
         if tool == Tool::Eraser {
             self.extend(p);
         }
@@ -241,6 +239,7 @@ impl App {
                 let pressure = if p.kind == Kind::Mouse { 0.5 } else { p.pressure };
                 let r = width(*nib, size, pressure, d);
                 if *nib == Nib::Marker && kit.straight {
+                    self.live_ribbon = None;
                     points.truncate(1);
                     // Nearly level is level.
                     let y = if (y - points[0].y).abs() < (x - points[0].x).abs() * 0.12 { points[0].y } else { y };
@@ -283,8 +282,12 @@ impl App {
                 if let Some(n) = self.note_mut() {
                     // The rows are grouped by revision, so a moved stroke
                     // must move its row too, or the marks lag the drag.
-                    let items = n.items_mut();
-                    moved.into_iter().for_each(|(i, item)| items[i] = item);
+                    let items = n.items_ink_mut();
+                    moved.into_iter().for_each(|(i, item)| {
+                        if let Some(slot) = items.get_mut(i) {
+                            *slot = item;
+                        }
+                    });
                     n.unsaved = true;
                 }
                 self.ink_stale = true;
@@ -332,7 +335,7 @@ impl App {
             } else {
                 Vec::new()
             };
-            n.items_mut()[k].alive = false;
+            n.items_ink_mut()[k].alive = false;
             hit = true;
             match made.iter().position(|&m| m == k) {
                 Some(at) => {
@@ -342,7 +345,7 @@ impl App {
             }
             for piece in pieces {
                 made.push(n.items().len());
-                n.items_mut().push(piece);
+                n.items_ink_mut().push(piece);
             }
         }
         hit
@@ -356,6 +359,7 @@ impl App {
                 if let Some(s) = shapes::tidy(points) {
                     *points = s;
                     *held = true;
+                    self.live_ribbon = None;
                 } else {
                     still.2 = f64::INFINITY;
                 }
@@ -367,15 +371,28 @@ impl App {
     /// Drops whatever the pen was doing.
     pub(crate) fn cancel(&mut self) {
         let Some((_, live)) = self.live.take() else { return };
+        self.live_ribbon = None;
         self.chrome_at = Some(self.now);
         if let Some(n) = self.note_mut() {
-            let items = n.items_mut();
+            let items = n.items_ink_mut();
             match live {
                 Live::Erase { gone, made, .. } => {
-                    gone.iter().for_each(|&i| items[i].alive = true);
-                    made.iter().for_each(|&i| items[i].alive = false);
+                    gone.iter().for_each(|&i| {
+                        if let Some(it) = items.get_mut(i) {
+                            it.alive = true;
+                        }
+                    });
+                    made.iter().for_each(|&i| {
+                        if let Some(it) = items.get_mut(i) {
+                            it.alive = false;
+                        }
+                    });
                 }
-                Live::Grab { before, .. } => before.into_iter().for_each(|(i, b)| items[i] = b),
+                Live::Grab { before, .. } => before.into_iter().for_each(|(i, b)| {
+                    if let Some(it) = items.get_mut(i) {
+                        *it = b;
+                    }
+                }),
                 _ => {}
             }
         }
@@ -385,9 +402,10 @@ impl App {
 
     pub(crate) fn end(&mut self) {
         let Some((_, live)) = self.live.take() else { return };
+        self.live_ribbon = None;
         self.chrome_at = Some(self.now + CHROME_BACK);
-        let (kit, tool) = (self.shelf.kit, self.tool);
-        let heard = self.recording.map(|(id, since)| (id, (self.now - since) as f32));
+        let (kit, tool, neaten) = (self.shelf.kit, self.tool, self.shelf.prefs.neaten);
+        let heard = self.recording.and_then(|(id, since)| since.map(|since| (id, (self.now - since) as f32)));
         if let Live::Grow { q, from, to } = &live {
             let extra = (to[1] - from[1]).clamp(0.0, crate::room::ROOM_MAX);
             if extra >= 8.0 {
@@ -400,17 +418,34 @@ impl App {
             return;
         }
         let div_kind = self.div_kind;
+        let reader_on = self.reader_active();
         let Some(n) = self.note_mut() else { return };
         let mut drag_note: Option<String> = None;
         let mut drag_question: Option<usize> = None;
         match live {
-            Live::Draw { mut points, start, nib, color, dy, .. } => {
+            Live::Draw { mut points, start, nib, color, dy, held, .. } => {
                 if tool == Tool::Shape && nib != Nib::Marker {
                     points = shapes::tidy(&points).unwrap_or(points);
+                } else if tool == Tool::Pen && nib != Nib::Marker && !held {
+                    // A shape held into place is already as neat as it gets.
+                    points = crate::neaten::neaten(&points, neaten);
                 }
                 let mut s = Item { heard, ..Item::ink(points, nib, color) };
                 s.shift(0.0, -dy);
                 let (id, cramped) = n.add_drawn_ink(s, start);
+                if reader_on && tool == Tool::Pen && nib != Nib::Marker {
+                    let page = page_at(start[1]);
+                    let blank_page = !n.pages.get(page).is_some_and(|p| p.back.is_some());
+                    if blank_page && n.items()[id].question.is_none() && !n.has_manual_question_on(page) {
+                        let (q, created) = n.ensure_auto_region(page);
+                        if n.items()[id].question.is_none() {
+                            n.items_mut()[id].question = Some(q);
+                        }
+                        if created {
+                            drag_question = Some(q);
+                        }
+                    }
+                }
                 self.ink_changed();
                 if cramped {
                     self.say("No room in this question. Undo or move your ink.");
@@ -436,7 +471,9 @@ impl App {
                 }
             }
             Live::Grab { before, .. } => {
-                if before.iter().any(|(i, b)| n.items()[*i] != *b) {
+                if before.iter().all(|(i, _)| *i < n.items().len())
+                    && before.iter().any(|(i, b)| n.items()[*i] != *b)
+                {
                     n.record(Undo::Swap(before));
                     n.adopt();
                     self.ink_changed();
@@ -461,7 +498,11 @@ impl App {
                 let drag = crate::draw::rect(from[0].min(to[0]), from[1].min(to[1]), (from[0] - to[0]).abs(), (from[1] - to[1]).abs());
                 let host = n.alive().find(|&q| {
                     let f = n.questions[q].frame;
-                    f.x <= drag.x && f.y <= drag.y && drag.right() <= f.right() && drag.bottom() <= f.bottom()
+                    !n.questions[q].auto
+                        && f.x <= drag.x
+                        && f.y <= drag.y
+                        && drag.right() <= f.right()
+                        && drag.bottom() <= f.bottom()
                 });
                 match host {
                     Some(q) => {
@@ -593,7 +634,7 @@ impl App {
         let ids = s.ids.clone();
         if let Some(n) = self.note_mut() {
             let before = ids.iter().map(|&i| (i, n.items()[i].clone())).collect();
-            let items = n.items_mut();
+            let items = n.items_ink_mut();
             ids.iter().for_each(|&i| items[i].recolor(c));
             n.record(Undo::Swap(before));
         }
@@ -617,7 +658,7 @@ impl App {
         }
         let n = &mut self.notes[i];
         let before = moves.iter().map(|(k, _)| (*k, n.items()[*k].clone())).collect();
-        let items = n.items_mut();
+        let items = n.items_ink_mut();
         for (k, points) in moves {
             items[k].retrace(points);
         }
@@ -692,7 +733,7 @@ impl App {
 
     pub(crate) fn set_words(&mut self, k: usize, new: String) {
         let Screen::Note(i) = self.screen else { return };
-        let item = &mut self.notes[i].items_mut()[k];
+        let Some(item) = self.notes[i].items_mut().get_mut(k) else { return };
         if let Body::Words { text, size, look, ticks, .. } = &mut item.body {
             *text = new;
             let lines = text.split('\n').count() as u32;
@@ -734,7 +775,7 @@ impl App {
         });
         let Some((k, line)) = found else { return false };
         let was = n.items()[k].clone();
-        if let Body::Words { ticks, .. } = &mut n.items_mut()[k].body {
+        if let Body::Words { ticks, .. } = &mut n.items_ink_mut()[k].body {
             *ticks ^= 1 << line;
         }
         n.record(Undo::Swap(vec![(k, was)]));
@@ -747,7 +788,7 @@ impl App {
         let kit = self.shelf.kit;
         let Some(Typing { field: Field::Words(k, _), text, .. }) = &self.typing else { return };
         let (k, text) = (*k, text.clone());
-        if let Some(Body::Words { size, color, look, .. }) = self.note_mut().map(|n| &mut n.items_mut()[k].body) {
+        if let Some(Body::Words { size, color, look, .. }) = self.note_mut().and_then(|n| n.items_mut().get_mut(k)).map(|i| &mut i.body) {
             (*size, *color, *look) = (WORD_SIZES[kit.words as usize], kit.color, kit.look);
         }
         self.set_words(k, text);
@@ -755,12 +796,17 @@ impl App {
 
     pub(crate) fn finish_words(&mut self, k: usize, was: Option<Box<Item>>, empty: bool) {
         let Some(n) = self.note_mut() else { return };
+        if k >= n.items().len() {
+            return;
+        }
         match was {
             None if empty => n.items_mut()[k].alive = false,
             None => n.record(Undo::Flip(vec![k])),
-            Some(_) if empty => {
+            Some(w) if empty => {
+                // Keep the original item in the Swap entry so Undo restores the
+                // text that was cleared rather than reviving an empty box.
                 n.items_mut()[k].alive = false;
-                n.record(Undo::Flip(vec![k]));
+                n.record(Undo::Swap(vec![(k, *w)]));
             }
             Some(w) if *w != n.items()[k] => {
                 let mut swap = vec![(k, *w)];

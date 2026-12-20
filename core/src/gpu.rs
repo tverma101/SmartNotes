@@ -215,6 +215,9 @@ impl Gpu {
     /// or rescaled twice while it is kept.
     fn fetch(&mut self, scene: &mut Scene) {
         self.clock += 1;
+        if scene.pictures.is_empty() && scene.ui_pictures.is_empty() {
+            return;
+        }
         let dir = scene.assets.clone();
         let wanted: Vec<Id> = scene.pictures.iter().chain(scene.ui_pictures.iter().map(|p| &p.1)).map(|(id, ..)| *id).collect();
         for id in wanted {
@@ -324,6 +327,13 @@ impl Gpu {
         };
         self.frame.send(&self.dev, &self.queue, &self.scratch);
 
+        let clear = if scene.night {
+            // Match dim(BASE) (#171717) in Rgba8Unorm so dark frames and resizes never flash white.
+            let c = 23.0 / 255.0;
+            Color { r: c, g: c, b: c, a: 1.0 }
+        } else {
+            Color::WHITE
+        };
         let mut enc = self.dev.create_command_encoder(&Default::default());
         {
             let mut p = enc.begin_render_pass(&RenderPassDescriptor {
@@ -331,7 +341,7 @@ impl Gpu {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: Operations { load: LoadOp::Clear(Color::WHITE), store: StoreOp::Store },
+                    ops: Operations { load: LoadOp::Clear(clear), store: StoreOp::Store },
                 })],
                 ..Default::default()
             });

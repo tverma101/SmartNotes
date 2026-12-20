@@ -1,0 +1,20 @@
+<!-- Dev / lane variant of the SmartNotes mark: distinct blue badge so test builds cannot be confused with the main app. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Solved-question mark shifted inside the adaptive-icon circle safe zone. -->
+    <path android:fillColor="#0F172A" android:strokeColor="#0F172A" android:strokeWidth="2.5" android:pathData="M47,36h20v20h-20z" />
+    <path android:fillColor="#FFFFFF" android:strokeColor="#0F172A" android:strokeWidth="2.5" android:pathData="M41,30h20v20h-20z" />
+    <path android:fillColor="#93C5FD" android:pathData="M41,30h10v8h-10z" />
+    <!-- DEV pill badge. -->
+    <path android:fillColor="#0F172A" android:strokeColor="#FFFFFF" android:strokeWidth="1.5"
+        android:pathData="M37.5,60h33a4.5,4.5 0 0 1 4.5,4.5v7a4.5,4.5 0 0 1 -4.5,4.5h-33a4.5,4.5 0 0 1 -4.5,-4.5v-7a4.5,4.5 0 0 1 4.5,-4.5z" />
+    <!-- D -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="2.2" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M41.5,64h2.2a3.5,4 0 0 1 0,8h-2.2z" />
+    <!-- E -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="2.2" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M56.5,64h-5.5v8h5.5M51,68h4.5" />
+    <!-- V -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="2.2" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M60.5,64L63.5,72L66.5,64" />
+</vector>

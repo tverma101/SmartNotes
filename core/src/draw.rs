@@ -58,6 +58,10 @@ impl Rect {
 pub enum Face {
     Regular,
     SemiBold,
+    /// KaTeX Main upright serif (digits, operators, delimiters, function names).
+    Math,
+    /// KaTeX Math italic serif (variables and Greek math symbols).
+    MathItalic,
 }
 
 /// How thick outlines are, and how far blocks peek out.
@@ -72,6 +76,9 @@ pub struct Layer {
     pub scale: f32,
     /// Land rectangles and text on whole pixels.
     pub snap: bool,
+    /// How many times centered text measured its own width, for tests.
+    #[cfg(test)]
+    pub(crate) measured: usize,
 }
 
 impl Layer {
@@ -201,7 +208,16 @@ impl Layer {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn text_mid(&mut self, t: &mut Text, face: Face, size: f32, cx: f32, y: f32, c: Rgba, s: &str) {
+        #[cfg(test)]
+        {
+            self.measured += 1;
+        }
         let w = t.width(face, size, s);
+        self.text_mid_at(t, face, size, cx, y, c, s, w);
+    }
+    /// Centered text whose width the caller already measured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn text_mid_at(&mut self, t: &mut Text, face: Face, size: f32, cx: f32, y: f32, c: Rgba, s: &str, w: f32) {
         self.text(t, face, size, cx - w / 2.0, y, c, s);
     }
 }
@@ -228,6 +244,8 @@ struct Glyph {
 
 const REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-Regular.ttf");
 const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf");
+const MATH_BYTES: &[u8] = include_bytes!("../../assets/fonts/KaTeX_Main-Regular.ttf");
+const MATH_ITALIC_BYTES: &[u8] = include_bytes!("../../assets/fonts/KaTeX_Math-Italic.ttf");
 
 /// The bundled faces, parsed once per process instead of once per scene.
 /// Tests and the snapshot tool make a scene per screen; parsing the same
@@ -235,14 +253,17 @@ const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"
 fn font_of(face: Face) -> &'static fontdue::Font {
     static REGULAR: OnceLock<fontdue::Font> = OnceLock::new();
     static SEMI: OnceLock<fontdue::Font> = OnceLock::new();
+    static MATH: OnceLock<fontdue::Font> = OnceLock::new();
+    static MATH_ITALIC: OnceLock<fontdue::Font> = OnceLock::new();
     match face {
         Face::Regular => REGULAR.get_or_init(|| fontdue::Font::from_bytes(REGULAR_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
         Face::SemiBold => SEMI.get_or_init(|| fontdue::Font::from_bytes(SEMI_BYTES, fontdue::FontSettings::default()).expect("bundled font")),
+        Face::Math => MATH.get_or_init(|| fontdue::Font::from_bytes(MATH_BYTES, fontdue::FontSettings::default()).expect("bundled KaTeX main font")),
+        Face::MathItalic => MATH_ITALIC.get_or_init(|| fontdue::Font::from_bytes(MATH_ITALIC_BYTES, fontdue::FontSettings::default()).expect("bundled KaTeX math italic font")),
     }
 }
 
-/// A fitted string, keyed by face, size, room and a hash of the text.
-type FitKey = (Face, u32, u32, u64);
+type Fit = (Face, u32, u32, String, std::sync::Arc<str>, f32);
 
 #[derive(Clone)]
 pub struct Text {
@@ -250,10 +271,11 @@ pub struct Text {
     /// the same strings at the same sizes on every frame.
     advances: RefCell<HashMap<(Face, char, u32), f32>>,
     kerns: RefCell<HashMap<(Face, char, char, u32), f32>>,
-    /// Fitted text, keyed by the text, the size and the room, so a name is
-    /// measured once, not once per frame. The text is kept beside the fit,
-    /// so a hash collision cannot return another name's fit.
-    fits: RefCell<HashMap<FitKey, (String, String)>>,
+    /// Fitted text and its width, keyed by the text, face, size and room, so
+    /// a name is measured once, not once per frame. The text and the key's
+    /// parts are kept beside the fit, so a hash collision cannot return
+    /// another name's or room's fit.
+    fits: RefCell<HashMap<u64, Fit>>,
     glyphs: HashMap<(Face, char, u16), Glyph>,
     pub pixels: Vec<u8>,
     pub changed: bool,
@@ -274,6 +296,8 @@ impl Default for Text {
         // scenes reuse them through `font_of`.
         font_of(Face::Regular);
         font_of(Face::SemiBold);
+        font_of(Face::Math);
+        font_of(Face::MathItalic);
         Text {
             advances: RefCell::new(HashMap::new()),
             kerns: RefCell::new(HashMap::new()),
@@ -292,6 +316,34 @@ impl Default for Text {
 }
 
 impl Text {
+    /// Metrics-only text helper (no 1 MiB raster atlas) for off-thread layout
+    /// such as clean-copy PDF generation.
+    pub(crate) fn metrics_only() -> Self {
+        font_of(Face::Regular);
+        font_of(Face::SemiBold);
+        font_of(Face::Math);
+        font_of(Face::MathItalic);
+        Text {
+            advances: RefCell::new(HashMap::new()),
+            kerns: RefCell::new(HashMap::new()),
+            fits: RefCell::new(HashMap::new()),
+            glyphs: HashMap::new(),
+            pixels: Vec::new(),
+            changed: false,
+            spilled: false,
+            drawn: Vec::new(),
+            record: false,
+            x: 0,
+            y: 0,
+            row: 0,
+        }
+    }
+
+    /// Whether `face` contains a real glyph (not `.notdef`) for `ch`.
+    pub(crate) fn has_glyph(&self, face: Face, ch: char) -> bool {
+        font_of(face).lookup_glyph_index(ch) != 0
+    }
+
     /// Advance width, ink above the baseline and ink below it for one glyph,
     /// in em units (one unit is the font size). None when the font has no
     /// such glyph, so callers can refuse instead of drawing a stand-in.
@@ -349,24 +401,34 @@ impl Text {
             })
             .sum()
     }
-    /// Shortens text to fit, with a trailing "…".
-    pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (face, size.to_bits(), room.to_bits(), s).hash(&mut h);
-        let key = (face, size.to_bits(), room.to_bits(), h.finish());
-        if let Some((text, fitted)) = self.fits.borrow().get(&key) {
-            if text == s {
-                return fitted.clone();
+    /// Shortens text to fit, with a trailing "…". The result is shared with
+    /// the cache, so a warm frame does not copy it.
+    pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> std::sync::Arc<str> {
+        self.fit_width(face, size, s, room).0
+    }
+
+    /// The fitted text and its width, from one cache lookup.
+    pub(crate) fn fit_width(&self, face: Face, size: f32, s: &str, room: f32) -> (std::sync::Arc<str>, f32) {
+        // FNV-1a over the bytes; every key part and the text are kept and
+        // checked below, so a collision costs a miss, not a wrong fit.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in s.bytes() { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
+        let key = h ^ (face as u64).rotate_left(17) ^ (size.to_bits() as u64).rotate_left(31) ^ (room.to_bits() as u64).rotate_left(47);
+        if let Some((f, z, r, text, fitted, w)) = self.fits.borrow().get(&key) {
+            // The key only says where to look; every part of the fit is checked,
+            // so a collision cannot return another name's or room's fit.
+            if *f == face && *z == size.to_bits() && *r == room.to_bits() && text == s {
+                return (std::sync::Arc::clone(fitted), *w);
             }
         }
-        let fitted = self.cut(face, size, s, room);
+        let fitted: std::sync::Arc<str> = self.cut(face, size, s, room).into();
+        let w = self.width(face, size, &fitted);
         let mut cache = self.fits.borrow_mut();
         if cache.len() >= 8192 {
             cache.clear();
         }
-        cache.insert(key, (s.to_string(), fitted.clone()));
-        fitted
+        cache.insert(key, (face, size.to_bits(), room.to_bits(), s.to_string(), std::sync::Arc::clone(&fitted), w));
+        (fitted, w)
     }
 
     fn cut(&self, face: Face, size: f32, s: &str, room: f32) -> String {
@@ -550,6 +612,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_warm_fit_shares_the_text_and_its_width() {
+        let t = Text::default();
+        let (once, width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 60.0);
+        assert!(once.ends_with('…') && width > 0.0, "a cut name has a width: {once:?} {width}");
+        let (again, again_width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 60.0);
+        assert_eq!(again_width, width, "the cached width is the same");
+        assert_eq!(width, t.width(Face::SemiBold, 15.0, &once), "the cached width is the text's width");
+        assert!(std::sync::Arc::ptr_eq(&once, &again), "a warm fit shares its text, it does not copy it");
+        // A wider room keeps more text, so the room must be part of the fit.
+        let (wide, wide_width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 300.0);
+        assert_ne!(&*wide, &*once, "a wider room keeps more of the name");
+        assert!(wide_width > width, "a wider fit is wider: {wide_width} > {width}");
+        let (wide_again, wide_again_width) = t.fit_width(Face::SemiBold, 15.0, "A very long note name that cannot fit", 300.0);
+        assert_eq!(wide_again_width, wide_width, "the wide fit keeps its own width");
+        assert!(std::sync::Arc::ptr_eq(&wide, &wide_again), "a warm wide fit shares its text");
+    }
+
+    #[test]
     fn fitting_a_name_twice_gives_the_same_text() {
         let t = Text::default();
         let long = "A very long note name that cannot fit";
@@ -560,6 +640,27 @@ mod tests {
         let wider = t.fit(Face::SemiBold, 15.0, long, 200.0);
         assert!(wider.len() > once.len(), "a wider room keeps more: {wider}");
         // A short name is returned as it is.
-        assert_eq!(t.fit(Face::SemiBold, 15.0, "short", 200.0), "short");
+        assert_eq!(&*t.fit(Face::SemiBold, 15.0, "short", 200.0), "short");
+    }
+
+    #[test]
+    fn centered_text_at_a_known_width_does_not_measure_again() {
+        let mut t = Text::default();
+        for (name, room) in [("…", 60.0), ("A very long note name that cannot fit", 60.0), ("Note 0042", 90.0)] {
+            let s = t.fit(Face::SemiBold, 15.0, name, room);
+            let w = t.width(Face::SemiBold, 15.0, &s);
+            let card = w + 24.0;
+            let mut expected = Layer::default();
+            expected.text(&mut t, Face::SemiBold, 15.0, 100.0 - w / 2.0, 20.0, TEXT, &s);
+            assert!(!expected.shapes.is_empty(), "the text is drawn: {s}");
+            t.advances.borrow_mut().clear();
+            let mut given = Layer::default();
+            given.text_mid_at(&mut t, Face::SemiBold, 15.0, 100.0, 20.0, TEXT, &s, card - 24.0);
+            assert!(t.advances.borrow().is_empty(), "a known width is not measured again: {s}");
+            assert_eq!(given.shapes.len(), expected.shapes.len());
+            for (a, b) in expected.shapes.iter().zip(&given.shapes) {
+                assert!(a.a == b.a && a.b == b.b && a.kind == b.kind && a.fill == b.fill && a.edge == b.edge, "the same pixels: {s}");
+            }
+        }
     }
 }

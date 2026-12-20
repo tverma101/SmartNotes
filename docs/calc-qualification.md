@@ -39,7 +39,11 @@ conclusion is drawn here.
   derivative, product, and double integral have no hand glyph (the pi
   glyph is a different symbol from the product sign) and no checker lane.
 - Scoring: `bench::score_calc()` counts raw-exact, canonical-exact
-  (after the reader's declared LaTeX translation), abstentions by
+  (after the reader's declared LaTeX translation; readers have no space
+  token, so a read that differs from the expected text only in spaces,
+  such as `xdx` for `x dx`, counts as exact when the checker gives both
+  spellings the same state, and a space the checker reads as meaning,
+  such as the one around a joining `or`, keeps them apart), abstentions by
   reason, confident-wrong (accepted but not exact) overall and on hard
   negatives, symbol edits, per-category results, and latency
   mean/p50/p95/max. The runner also runs the exact checker on each
@@ -191,9 +195,35 @@ change.
 - **Near-bound correct abstentions.** `alg-frac-slash` (0.89) and
   `pre-log2` (0.89) read essentially correct text just under the raw
   0.90 bound, and `alg-square` (0.69), `pre-ln` (0.83) read correct
-  text further under it. Note `alg-frac-slash` would still miss
+  text further under it. Note `alg-frac-slash` would still have missed
   canonical-exact if accepted: it reads a slash spelling (`x/2=3`)
-  against the expected fraction form.
+  against the expected fraction form. That case now expects `x/2=3`,
+  the slash its ink draws (see "Scoring contract" below).
+
+## Scoring contract
+
+The figures above were scored under the first contract. Three fixes
+since then stop a right read from counting as a misread; none of them
+changes a gate bar or the confidence bound:
+
+- `alg-frac-slash` draws `x/2=3` with a slash, so it now expects
+  `x/2=3`, not the stacked-fraction spelling `\frac{x}{2}=3`.
+- A read that differs only in spaces is exact when the checker gives
+  both spellings the same state (see Method). Under the first contract
+  `int_0^1 xdx=1` counted as a confident-wrong read of a hard negative
+  even though the checker judged it exactly as it judges `int_0^1 x dx=1`.
+- Translation now spells a raised prime (`f^{\prime}(x)`) as `f'(x)`,
+  which is how `der-prime` expects it. It was `f^(')(x)` before.
+
+Re-scored on 2026-12-15 with the same cases, the pinned v2.1 bundle is
+still **NO-GO** on coverage. Its `int_0^1 xdx=1` read of the hard
+negative now counts as exact. Its one remaining confident-wrong read is
+a real misread: the integral sign read as `5`. Two retrained
+candidates had failed only on these spellings, and both now pass every
+gate: 25/26 and 26/26 exact, with 0 confident-wrong reads on the 14
+hard negatives. That result covers generated ink only. On real
+handwriting, the 26/26 candidate accepts more misreads than the 25/26
+one, so this result alone does not adopt either.
 
 ## Blockers, in order
 
@@ -269,10 +299,12 @@ Set `SMARTNOTES_ONNX_BUNDLE` to a verified local bundle directory and
 the loader cannot find it, then:
 
 ```sh
-cargo run --release -p smartnotes-onnx-reader --bin calcqual -- /tmp/calcqual-report.json
+cargo run --release -p smartnotes-onnx-reader --bin calcqual -- /tmp/calcqual-report.json [NEATEN]
 ```
 
-Write the report outside the repository. The JSON report carries
+Pass an optional `NEATEN` level (`0` to `3`, default `0`) to neaten each
+generated stroke before reading, matching the Writing setting ("Neaten
+handwriting", Medium by default). Write the report outside the repository. The JSON report carries
 per-case raw and canonical text, reasons, probabilities, checker
 states, and latencies; the stdout summary prints the aggregates and
 the gate verdict. No network, credentials, device, or training data

@@ -16,9 +16,16 @@
 //! checker already reads. Wrappers never carry checker syntax: a wrapper
 //! holding a relation, a script, a bracket, or a nested command refuses,
 //! so an annotation cannot be judged as a math assertion. A command
-//! with no checker spelling yet (`\prod`, `\binom`, `\pm`, `\alpha`,
-//! `\sqrt[3]{}`) becomes that honest spelling, which the checker refuses,
-//! so the line stays grey rather than landing on a guessed meaning.
+//! with no checker spelling yet (`\prod`, `\binom`, `\alpha`) becomes
+//! that honest spelling, which the checker refuses, so the line stays grey
+//! rather than landing on a guessed meaning. An indexed root
+//! (`\sqrt[3]{8}`) spells `sqrt[3](8)`, which the checker reads as the
+//! exact root when the radicand is a perfect power, and `\pm` spells `±`,
+//! which the checker judges on both signed readings. Readers have no space
+//! token, so their spellings are read as they mean: a raised prime
+//! (`f^{\prime}`, `f^{\prime\prime}`) is the derivative mark `f'`, never a
+//! power, and a wrapper holding only `or` or `and` is that joining word
+//! with spaces around it.
 //!
 //! Translation is syntactic only and never computes a verdict. A script
 //! after a `\frac` groups the whole fraction (`\frac{x}{2}^2` reads
@@ -27,9 +34,10 @@
 //! the limit lane's one special case. Anything whose scope is not written
 //! down refuses the whole line: a function with a bare argument the next
 //! token would extend (`\sin x^2`, `\sin 2x`), digits run together where
-//! LaTeX binds one token, an integer written against a fraction in
-//! braces or after a slash (a mixed number is indistinguishable from
-//! multiplication), a command needing an explicit braced argument
+//! LaTeX binds one token, an integer written against a braced `\frac`
+//! (that form cannot be told from multiplication; the plain `2 1/2`
+//! spelling is kept and read as a mixed number), a command needing an
+//! explicit braced argument
 //! given none, a stray or unbalanced brace, an unbalanced `array`
 //! environment, a third script after `\int`/`\sum`/`\prod` bounds, a
 //! wrapper holding anything but words, a line over 4096 bytes, nesting
@@ -51,7 +59,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 4;
+pub(crate) const VERSION: u64 = 6;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -95,13 +103,24 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 // A spacing command between two digits joins them, like
                 // plain spacing does (`1\,000` reads as `1 000`).
                 if spacing_joins_digits(chars, at, &out) {
-                    // A joined digit run ending at a fraction slash is a
-                    // mixed number, not one joined number over the slash.
-                    if fraction_follows(chars, spaces(chars, at + 2)) {
-                        return None;
+                    // A spaced digit run ending at a fraction slash is a
+                    // mixed number only when it is a clean proper fraction
+                    // (`2\,1/2`); thousands-grouped or ambiguous runs like
+                    // `1\,000/2` or `1\,200/3` refuse rather than flipping
+                    // between a mixed number and a divided integer.
+                    let after = spaces(chars, at + 2);
+                    match classify_fraction_after_gap(chars, after) {
+                        FractionGap::None => {
+                            at = after;
+                            continue;
+                        }
+                        FractionGap::Mixed => {
+                            out.push(' ');
+                            at = after;
+                            continue;
+                        }
+                        FractionGap::Ambiguous => return None,
                     }
-                    at = spaces(chars, at + 2);
-                    continue;
                 }
                 // An integer written straight against a fraction is a
                 // mixed number or a product; the glyphs do not say which,
@@ -127,8 +146,9 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                     }
                     None => {}
                 }
-                if fraction && out.trim_end().ends_with(['/', '÷']) {
-                    // A stacked fraction used as a divisor is one operand.
+                if fraction && fraction_needs_parens(&out) {
+                    // A stacked fraction used as a divisor (including after a
+                    // unary sign such as `x / -\frac{2}{3}`) is one operand.
                     out.push('(');
                     out.push_str(piece.trim_end());
                     out.push(')');
@@ -145,20 +165,18 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                     if exponent.trim().is_empty() {
                         return None;
                     }
-                    // A superscript circle is the degree sign, never a power.
-                    if matches!(raw_text.trim(), "\\circ" | "\\degree") || exponent.trim() == "°" {
-                        out.push('°');
-                    } else {
-                        out.push_str(&format!("^({exponent})"));
-                    }
+                    out.push_str(&raised(&raw_text, &exponent));
                     at = after;
                 } else if chars.get(at + 1) == Some(&'\\') {
                     // A command after `^` binds as the whole exponent only
                     // when it names a value. `\circ` and `\degree` are the
-                    // degree sign, not a power.
+                    // degree sign and `\prime` a derivative mark, not a
+                    // power.
                     let (name, after) = command_token(chars, at + 1)?;
                     if matches!(name.as_str(), "circ" | "degree") {
                         out.push('°');
+                    } else if name == "prime" {
+                        out.push('\'');
                     } else {
                         let value = value_command(&name)?;
                         out.push('^');
@@ -244,29 +262,126 @@ fn integer_whole_before_frac(out: &str) -> bool {
     !(at > 0 && matches!(chars[at - 1], '_' | '^'))
 }
 
-/// Whether the digit run starting at `at` ends at a fraction slash: the
-/// run itself (digits, spaced digits, one decimal point), then `/`, `÷`,
-/// or `\div`, with spaces allowed around the slash. Spaced digits in
-/// that shape are a mixed number (`2 1/2` is two and a half), never the
-/// joined product (`21/2`), so joining them would change the meaning.
-fn fraction_follows(chars: &[char], mut at: usize) -> bool {
+/// Whether a stacked `\frac` needs outer parentheses because it is the
+/// divisor of `/` or `÷`, even across unary `+`/`-` signs (`x / -\frac{2}{3}`).
+fn fraction_needs_parens(out: &str) -> bool {
+    let mut trimmed = out.trim_end();
+    loop {
+        if let Some(rest) = trimmed
+            .strip_suffix('-')
+            .or_else(|| trimmed.strip_suffix('+'))
+            .or_else(|| trimmed.strip_suffix('−'))
+        {
+            trimmed = rest.trim_end();
+            continue;
+        }
+        break;
+    }
+    trimmed.ends_with(['/', '÷'])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FractionGap {
+    /// Not followed by a fraction slash: safe to join digits.
+    None,
+    /// Clean proper integer fraction (`1/2`, `3/4`, `11/12`): keep space as a mixed number.
+    Mixed,
+    /// Thousands-grouped or ambiguous spaced fraction (`1\,000/2`, `1\,200/3`, `1 5/2`): refuse.
+    Ambiguous,
+}
+
+/// Classifies a digit run after a gap (space or spacing command) to tell apart
+/// a plain number (`1 000 = 1000`), an unambiguous proper mixed fraction
+/// (`2 1/2`), and a thousands-spaced / improper / multi-gap fraction
+/// (`1\,000/2`, `1\,200/3`, `1 000 000/2`) which must refuse rather than guess.
+fn classify_fraction_after_gap(chars: &[char], start: usize) -> FractionGap {
+    let mut at = start;
+    let mut has_dot = false;
+    let mut inner_gap = false;
+    let mut num_start = start;
+    let mut num_end = start;
     loop {
         match chars.get(at) {
-            Some(c) if c.is_ascii_digit() => at += 1,
-            Some('.') if chars.get(at + 1).is_some_and(|c| c.is_ascii_digit()) => at += 1,
+            Some(c) if c.is_ascii_digit() => {
+                at += 1;
+                if !inner_gap && !has_dot {
+                    num_end = at;
+                }
+            }
+            Some('.') if chars.get(at + 1).is_some_and(|c| c.is_ascii_digit()) => {
+                has_dot = true;
+                at += 1;
+            }
             _ => {
                 let probe = spaces(chars, at);
                 if probe > at && chars.get(probe).is_some_and(|c| c.is_ascii_digit()) {
+                    inner_gap = true;
                     at = probe;
                     continue;
+                }
+                if chars.get(at) == Some(&'\\')
+                    && matches!(chars.get(at + 1), Some(',' | ';' | ':' | '!' | ' '))
+                {
+                    let probe = spaces(chars, at + 2);
+                    if chars.get(probe).is_some_and(|c| c.is_ascii_digit()) {
+                        inner_gap = true;
+                        at = probe;
+                        continue;
+                    }
                 }
                 break;
             }
         }
     }
-    let at = spaces(chars, at);
-    matches!(chars.get(at), Some('/' | '÷'))
-        || command_token(chars, at).is_some_and(|(name, _)| name == "div")
+    let slash_at = spaces(chars, at);
+    let after_slash = if matches!(chars.get(slash_at), Some('/' | '÷')) {
+        slash_at + 1
+    } else if let Some((name, after)) = command_token(chars, slash_at) {
+        if name == "div" {
+            after
+        } else {
+            return FractionGap::None;
+        }
+    } else {
+        return FractionGap::None;
+    };
+    // A slash follows the digit run. Only accept a clean proper integer
+    // fraction whose numerator has 1-2 digits, no leading zero, and is
+    // strictly smaller than its integer denominator; anything else (such as
+    // `1\,000/2` or `1\,200/3`) is ambiguous with a thousands-grouped integer.
+    if has_dot || inner_gap || num_end == num_start {
+        return FractionGap::Ambiguous;
+    }
+    if chars[num_start] == '0' || num_end - num_start >= 3 {
+        return FractionGap::Ambiguous;
+    }
+    let den_start = spaces(chars, after_slash);
+    let mut den_end = den_start;
+    while chars.get(den_end).is_some_and(|c| c.is_ascii_digit()) {
+        den_end += 1;
+    }
+    if den_end == den_start || chars[den_start] == '0' || chars.get(den_end) == Some(&'.') {
+        return FractionGap::Ambiguous;
+    }
+    let parse_u64 = |slice: &[char]| -> Option<u64> {
+        let mut v = 0u64;
+        for &c in slice {
+            v = v.checked_mul(10)?.checked_add((c as u8 - b'0') as u64)?;
+        }
+        Some(v)
+    };
+    let (Some(num), Some(den)) = (
+        parse_u64(&chars[num_start..num_end]),
+        parse_u64(&chars[den_start..den_end]),
+    ) else {
+        return FractionGap::Ambiguous;
+    };
+    let _ = &mut num_start;
+    if num > 0 && num < den {
+        FractionGap::Mixed
+    } else {
+        FractionGap::Ambiguous
+    }
 }
 
 /// Whether the single-character spacing command at `at` sits between two
@@ -374,6 +489,22 @@ fn value_command(name: &str) -> Option<String> {
     }
 }
 
+/// The spelling of a braced superscript, from its `raw` contents and their
+/// translated `exponent`. A raised circle is the degree sign and raised
+/// primes (`f^{\prime\prime}`) are derivative marks, never a power; any
+/// other exponent is the power `^(...)`. Its own function so the
+/// recursive [`scan`] keeps a small stack frame.
+fn raised(raw: &str, exponent: &str) -> String {
+    if matches!(raw.trim(), "\\circ" | "\\degree") || exponent.trim() == "°" {
+        return "°".to_string();
+    }
+    let marks: String = exponent.chars().filter(|c| !c.is_whitespace()).collect();
+    if !marks.is_empty() && marks.chars().all(|c| c == '\'') {
+        return marks;
+    }
+    format!("^({exponent})")
+}
+
 /// One script at the `_` or `^` in `chars[marker]`: a braced group
 /// translated whole, or one signed token (a letter, a digit, `π`, or a
 /// value command). A second digit after a digit refuses, as after `^`
@@ -459,23 +590,39 @@ fn paren_group(chars: &[char], open: usize) -> Option<(Vec<char>, usize)> {
 /// command would extend the argument in a way the glyphs do not bound,
 /// so those refuse; a relation, a binary operator, a closing bracket,
 /// or another function name ends it exactly.
-fn at_boundary(chars: &[char], at: usize) -> bool {
-    let at = spaces(chars, at);
+fn at_boundary(chars: &[char], mut at: usize) -> bool {
+    // Spacing commands (`\,`, `\;`, `\:`, `\!`, `\ `) are transparent, not
+    // argument boundaries: `\sin x\,^2` and `\sin 2\,x` stay refused just
+    // like `\sin x^2` and `\sin 2x`.
+    loop {
+        at = spaces(chars, at);
+        if chars.get(at) == Some(&'\\')
+            && matches!(chars.get(at + 1), Some(',' | ';' | ':' | '!' | ' '))
+        {
+            at += 2;
+            continue;
+        }
+        break;
+    }
     match chars.get(at) {
         None => true,
-        Some(&('=' | '<' | '>' | ')' | ']' | ',' | ';' | ':' | '+' | '-' | '*' | '/' | '%' | '!' | '}')) => {
+        // `/` is intentionally excluded: `\sin \pi/6` is ambiguous between
+        // `sin(pi/6)` and `sin(pi)/6` and must refuse instead of guessing.
+        Some(&('=' | '<' | '>' | ')' | ']' | ',' | ';' | ':' | '+' | '-' | '*' | '%' | '!' | '}')) => {
             true
         }
         Some('\\') => match command_token(chars, at) {
+            // `\left` and `\div` are intentionally excluded: `\sin 2\left(x\right)`
+            // and `\sin \pi \div 6` carry the same ambiguity as `\sin 2(x)` / `\sin \pi/6`.
             Some((name, _)) => matches!(
                 name.as_str(),
-                "cdot" | "times" | "div" | "pm" | "le" | "leq" | "ge" | "geq" | "ne"
+                "cdot" | "times" | "pm" | "le" | "leq" | "ge" | "geq" | "ne"
                     | "neq" | "approx" | "to" | "rightarrow" | "right" | "sin" | "cos"
                     | "tan" | "sec" | "csc" | "cot" | "ln" | "log" | "exp" | "arcsin"
-                    | "arccos" | "arctan" | "left"
+                    | "arccos" | "arctan"
             ),
-            // A spacing or punctuation command ends the argument too.
-            None => true,
+            // Only explicit punctuation/delimiter/row-break commands end an argument.
+            None => matches!(chars.get(at + 1), Some('%' | '}' | '\\')),
         },
         _ => false,
     }
@@ -681,6 +828,14 @@ fn integral_command(chars: &[char], end: usize, depth: usize) -> Option<(String,
     let (lower, upper, at) = script_pair(chars, end, depth)?;
     let mut out = "int".to_string();
     if let Some(lower) = &lower {
+        let lower = lower.trim();
+        // Integral lanes split `int_lo^hi body` on the first `^` and first
+        // whitespace: refuse any lower bound containing `^` or internal
+        // whitespace rather than letting them leak into the upper bound or
+        // integrand.
+        if lower.is_empty() || lower.contains('^') || lower.chars().any(char::is_whitespace) {
+            return None;
+        }
         out.push('_');
         if lower.contains('/') {
             out.push_str(&format!("({lower})"));
@@ -689,6 +844,10 @@ fn integral_command(chars: &[char], end: usize, depth: usize) -> Option<(String,
         }
     }
     if let Some(upper) = &upper {
+        let upper = upper.trim();
+        if upper.is_empty() || upper.chars().any(char::is_whitespace) {
+            return None;
+        }
         out.push('^');
         if upper.contains('/') {
             out.push_str(&format!("({upper})"));
@@ -1026,7 +1185,13 @@ fn wrapper_words(name: &str, raw: &[char]) -> Option<String> {
             return None;
         }
     }
-    Some(raw.iter().collect())
+    let text: String = raw.iter().collect();
+    // A reader has no token for a space, so `x=2\text{or}x=3` is the
+    // joining word, not letters glued to both equations.
+    Some(match text.trim() {
+        word @ ("or" | "and") => format!(" {word} "),
+        _ => text,
+    })
 }
 
 /// The index of the `{` opening a wrapper group whose command starts at
@@ -1050,8 +1215,8 @@ fn wrapper_brace_at(chars: &[char], at: usize) -> Option<usize> {
 /// left alone. Spaces inside a wrapper group are meaning and are never
 /// joined. This runs before the `latex` walk so a spaced exponent still
 /// reads as written numbers. A spaced digit run ending at a fraction
-/// slash is a mixed number, not one joined number, so the whole line
-/// refuses there instead of joining (`2 1/2` must not become `21/2`).
+/// slash is a mixed number, so its spacing is kept instead of joining
+/// (`2 1/2` reads as a mixed number, never `21/2`).
 fn join_digit_gaps(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -1081,9 +1246,23 @@ fn join_digit_gaps(text: &str) -> Option<String> {
             at += 1;
             continue;
         }
-        let digit_gap = last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
-        if digit_gap && fraction_follows(&chars, at) {
-            return None;
+        let digit_gap =
+            !pending.is_empty() && last.is_some_and(|prev| prev.is_ascii_digit()) && c.is_ascii_digit();
+        if digit_gap {
+            match classify_fraction_after_gap(&chars, at) {
+                FractionGap::None => {}
+                FractionGap::Mixed => {
+                    // A spaced digit run ending at a proper fraction slash is a
+                    // mixed number, so keep the spacing (`2 1/2`, never `21/2`).
+                    out.push_str(&pending);
+                    pending.clear();
+                    out.push(c);
+                    last = Some(c);
+                    at += 1;
+                    continue;
+                }
+                FractionGap::Ambiguous => return None,
+            }
         }
         if !digit_gap {
             out.push_str(&pending);
@@ -1177,6 +1356,11 @@ mod tests {
         assert_eq!(canon("90\\degree"), "90°");
         assert_eq!(canon("f'(x)"), "f'(x)");
         assert_eq!(canon("f\\prime(x)"), "f'(x)");
+        assert_eq!(canon("f^{\\prime}(x)"), "f'(x)");
+        assert_eq!(canon("f^\\prime(x)"), "f'(x)");
+        assert_eq!(canon("f^{\\prime\\prime}(x)"), "f''(x)");
+        assert_eq!(canon("f^{\\prime \\prime \\prime}(x)"), "f'''(x)");
+        assert_eq!(canon("f^{\\prime2}"), "f^('2)");
         assert_eq!(canon("\\left|x-1\\right|"), "|x-1|");
         assert_eq!(canon("\\lvert x\\rvert"), "| x|");
         assert_eq!(canon("\\left[0,3\\right]"), "[0,3]");
@@ -1184,6 +1368,7 @@ mod tests {
         assert_eq!(canon("\\mathrm{cm}"), "cm");
         assert_eq!(canon("\\operatorname{sin}(x)"), "sin(x)");
         assert_eq!(canon("x_{1}"), "x_1");
+        assert_eq!(canon("x=3\\text{and}y=2"), "x=3 and y=2");
     }
 
     #[test]
@@ -1357,30 +1542,54 @@ mod tests {
     }
 
     /// F2 witness: a spaced digit run followed by a fraction slash is a
-    /// mixed number (`2 1/2` is two and a half), not the joined product
-    /// `21/2`. Digit-gap joining refuses the whole line there, so it
-    /// stays grey; plain spaced digits still join as written numbers.
+    /// mixed number (`2 1/2` is two and a half), never the joined product
+    /// `21/2`. The spacing is kept, so the checker reads the whole value.
+    /// A letter before a fraction is not a mixed number, and a braced
+    /// `\frac` stays ambiguous.
     #[test]
-    fn mixed_numbers_refuse_instead_of_joining_into_a_product() {
-        for refused in [
-            "x=2 1/2",
-            "x=2 12/5",
-            "x=2\\,1/2",
-            "x=2 1\\div 2",
-            "x=-2 1/2",
-        ] {
-            assert_eq!(line(refused), None, "{refused}");
-        }
+    fn mixed_numbers_keep_the_whole_and_the_fraction_apart() {
+        assert_eq!(canon("x=2 1/2"), "x=2 1/2");
+        assert_eq!(canon("x=2\\,1/2"), "x=2 1/2");
+        assert_eq!(canon("x=2 1\\div 2"), "x=2 1/2");
+        assert_eq!(canon("x=-2 1/2"), "x=-2 1/2");
         // Spaced digits with no following fraction still join.
         assert_eq!(canon("x=2 1"), "x=21");
         assert_eq!(canon("1 000=1000"), "1000=1000");
-        // The exact grammar is untouched, and the checker already refuses
-        // a number written after a number, so an exact mixed number is
-        // grey rather than `21/2`.
+        // The checker reads the mixed number as one value, never `21/2`.
+        verdict("x=2 1/2", "x=2 1/2", "x=5/2", "x=5/2", "right");
         assert!(matches!(
             check_step("x=2 1/2", "x=21/2"),
+            Step::Wrong { .. }
+        ));
+        // A letter before the fraction is not a whole part.
+        assert_eq!(crate::math::parse("x 1/2"), Err(crate::math::ParseError::Unexpected('1')));
+        // An integer against a braced fraction is still ambiguous.
+        assert_eq!(line("x=2\\frac{1}{2}"), None);
+        // Two separate answers on one line are never one mixed number.
+        assert!(matches!(
+            check_step("x=2 1/2", "x=2, 1/2"),
             Step::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn latex_root_index_and_plus_minus_reach_the_checker() {
+        assert_eq!(canon("\\sqrt[3]{8}"), "sqrt[3](8)");
+        assert_eq!(
+            canon("x=\\frac{5\\pm\\sqrt{1}}{2}"),
+            "x=(5±sqrt(1))/(2)"
+        );
+        assert_eq!(
+            check_step(&canon("\\sqrt[3]{8}=2"), "sqrt[3](8)=2"),
+            Step::Right
+        );
+        verdict(
+            "x^2-5x+6=0",
+            "x^2-5x+6=0",
+            "x=\\frac{5\\pm\\sqrt{1}}{2}",
+            "x=(5±sqrt(1))/(2)",
+            "right",
+        );
     }
 
     /// F3 witness: a fraction integrand written straight against `\int`
@@ -1510,6 +1719,9 @@ mod tests {
             "wrong",
         );
         verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{ or }x=-2", "x=2 or x=-2", "right");
+        // The reader's own spelling: it cannot write the spaces.
+        verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{or}x=-2", "x=2 or x=-2", "right");
+        verdict("\\lvert x\\rvert=2", "| x|=2", "x=2\\text{or}x=-3", "x=2 or x=-3", "wrong");
         verdict("\\lvert x\\rvert=2", "| x|=2", "x=2", "x=2", "incomplete");
     }
 
@@ -2006,5 +2218,61 @@ mod tests {
             check_step("lim_{y->2}(3x+1)=7", "lim_{y->2}(3x+1)=7"),
             Step::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn audit_latex_soundness_regressions() {
+        // 1. Integral bounds with internal whitespace or `^` in the lower bound
+        // refuse instead of splitting wrong inside the integral lanes.
+        for bad_int in [
+            "\\int_{0}^{1 + 2} x\\,dx = 1",
+            "\\int_{0}^{1 + 2} x\\,dx = \\frac{9}{2}",
+            "\\int_{2^{1}}^{4} x\\,dx = -\\frac{3}{2}",
+            "\\int_{2^{1}}^{4} x\\,dx = 6",
+            "\\int_{0 + 1}^{4} x\\,dx = 7",
+        ] {
+            assert_eq!(line(bad_int), None, "must refuse ambiguous integral bound: {bad_int}");
+        }
+
+        // 2. Unary-signed stacked fraction as divisor keeps the whole fraction
+        // grouped as one denominator operand.
+        let neg_div = canon("y = x / -\\frac{2}{3}");
+        assert_eq!(check_step(&neg_div, "y = -3*x/2"), Step::Right, "{neg_div}");
+        assert!(matches!(check_step(&neg_div, "y = -x/6"), Step::Wrong { .. }), "{neg_div}");
+        let plus_div = canon("y = x \\div +\\frac{2}{3}");
+        assert_eq!(check_step(&plus_div, "y = 3*x/2"), Step::Right, "{plus_div}");
+        assert!(matches!(check_step(&plus_div, "y = x/6"), Step::Wrong { .. }), "{plus_div}");
+
+        // 3. Function argument boundaries refuse `/`, `\div`, `\left`, and
+        // spacing commands followed by extending tokens.
+        for bad_fn in [
+            "\\sin \\pi/6 = \\frac{1}{2}",
+            "\\sin \\pi/6 = 0",
+            "\\cos \\pi/3 = \\frac{1}{2}",
+            "\\sin \\pi \\div 6 = \\frac{1}{2}",
+            "\\sin x\\,^2 = 1",
+            "\\sin 2\\,x = 1",
+            "\\sin 2\\left(x\\right) = 1",
+        ] {
+            assert_eq!(line(bad_fn), None, "must refuse ambiguous function arg: {bad_fn}");
+        }
+
+        // 4. Thousands-spaced numbers before `/` refuse rather than parsing as
+        // mixed numbers (`1 + 0/2 = 1` or `1 + 200/3`).
+        for bad_thousands in [
+            "1\\,000/2 = 500",
+            "1\\,000/2 = 1",
+            "1\\,200/3 = 400",
+            "1\\,200/3 = \\frac{203}{3}",
+            "1 000/2 = 500",
+            "1 000 000/2 = 500000",
+            "1 5/2 = 7/2",
+        ] {
+            assert_eq!(line(bad_thousands), None, "must refuse ambiguous spaced fraction: {bad_thousands}");
+        }
+        // Unspaced integers and unambiguous proper mixed numbers still work.
+        assert_eq!(canon("1000/2=500"), "1000/2=500");
+        assert_eq!(canon("x=2 1/2"), "x=2 1/2");
+        assert_eq!(canon("x=2\\,1/2"), "x=2 1/2");
     }
 }

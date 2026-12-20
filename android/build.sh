@@ -5,6 +5,11 @@
 # packages libonnxruntime.so, and enables the onnx-reader feature.
 # SMARTNOTES_APP_ID=<id> builds under a different application id (for
 # testing beside an installed production app); the ordinary id is unchanged.
+# Non-production app ids automatically use the blue DEV launcher icon from
+# android/dev-res and a label containing "Dev" (e.g. "SmartNotes Dev L1" for
+# *.lane1) so test installs cannot be confused with the main app. Override the
+# name with SMARTNOTES_APP_LABEL=<label> (lane ids must still contain "Dev").
+# SMARTNOTES_DEV_ICON=1 forces the dev icon even on the ordinary app id.
 # SMARTNOTES_READER_FIXTURE=1 builds the test-only deterministic reader
 # fixture (no model, no ONNX runtime) for lane verification of the Android
 # transport. It never ships in the ordinary APK.
@@ -12,6 +17,11 @@
 # into this build (a generated ReaderUrl class; nothing is committed).
 # The app downloads the bundle from there only when the writer opts in
 # from Settings, and verifies it against core's pins before installing.
+# SMARTNOTES_READER_BUNDLE=<folder> packs the exported reader bundle in
+# that folder into the APK (assets/reader/), so handwriting is read as
+# soon as the app is installed. It implies SMARTNOTES_ONNX_READER=1. For a
+# copy on your own tablet only: the weights stay out of the repo, and a
+# release bundle or a build with a download address refuses it.
 # SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 additionally allows a plain
 # http://127.0.0.1 address, for lane builds against a local server only.
 # A release build must never set it: production downloads are https.
@@ -75,6 +85,62 @@ check_sha() {
     fi
 }
 
+APP_ID="${SMARTNOTES_APP_ID:-com.tverma101.smartnotes}"
+case "$APP_ID" in
+    ''|*[!0-9A-Za-z._]*) echo "bad SMARTNOTES_APP_ID: '$APP_ID'" >&2; exit 1 ;;
+esac
+IS_DEV=0
+if [ "$APP_ID" != "com.tverma101.smartnotes" ] || [ "${SMARTNOTES_DEV_ICON:-}" = "1" ]; then
+    IS_DEV=1
+fi
+APP_LABEL="${SMARTNOTES_APP_LABEL:-}"
+if [ -z "$APP_LABEL" ] && [ "$IS_DEV" = "1" ]; then
+    case "$APP_ID" in
+        *.lane[0-9]*)
+            LANE_TAG="${APP_ID##*.lane}"
+            APP_LABEL="SmartNotes Dev L$LANE_TAG" ;;
+        *)
+            APP_LABEL="SmartNotes Dev" ;;
+    esac
+fi
+if [ -n "$APP_LABEL" ]; then
+    case "$APP_LABEL" in
+        *\"*|*\&*|*\<*|*\>*|*\\*|*/*)
+            echo "SMARTNOTES_APP_LABEL contains an unsupported character: '$APP_LABEL'" >&2
+            exit 1 ;;
+    esac
+fi
+case "$APP_ID" in
+    *.lane[0-9]*|*.lane[-_]*|*.lane)
+        case "$APP_LABEL" in
+            *[Dd][Ee][Vv]*) ;;
+            *)
+                echo "refusing lane build without 'Dev' in app label: '$APP_LABEL'" >&2
+                exit 1 ;;
+        esac ;;
+esac
+
+# The packed reader bundle, checked before the long cargo build. Core
+# verifies every file against its pins again before installing it.
+READER_BUNDLE="${SMARTNOTES_READER_BUNDLE:-}"
+if [ -n "$READER_BUNDLE" ]; then
+    if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
+        echo "refusing SMARTNOTES_READER_BUNDLE in a release bundle: the weights are for your own tablet only" >&2
+        exit 1
+    fi
+    if [ -n "${SMARTNOTES_READER_URL:-}" ]; then
+        echo "SMARTNOTES_READER_BUNDLE and SMARTNOTES_READER_URL cannot both be set" >&2
+        exit 1
+    fi
+    for f in config.json encoder_int8.onnx decoder_step_int8.onnx tokenizer.json MANIFEST.json; do
+        if [ ! -f "$READER_BUNDLE/$f" ]; then
+            echo "SMARTNOTES_READER_BUNDLE has no $f: $READER_BUNDLE" >&2
+            exit 1
+        fi
+    done
+    SMARTNOTES_ONNX_READER=1
+fi
+
 # Every LOAD segment of every .so under $1 must be at least 16 KB
 # aligned (segment alignment >= 16384 and p_vaddr == p_offset modulo
 # the alignment): Play requires 16 KB page-size support for apps
@@ -102,6 +168,10 @@ RELEASE_KS_PASS=""
 RELEASE_KEY_PASS=""
 RELEASE_ALIAS=""
 if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
+    if [ "$IS_DEV" = "1" ]; then
+        echo "refusing release bundle with dev app id or dev icon" >&2
+        exit 1
+    fi
     # A Play bundle downloads the reader over https only.
     if [ "${SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP:-}" = "1" ]; then
         echo "refusing SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 in a release bundle" >&2
@@ -224,7 +294,16 @@ mkdir -p "$REGEN"
 
 javac -nowarn --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/tverma101/smartnotes/*.java "$REGEN/ReaderUrl.java"
 "$TOOLS/d8" --release --min-api 30 --lib "$JAR" --output "$OUT/apk" "$OUT"/classes/com/tverma101/smartnotes/*.class
-"$TOOLS/aapt2" compile --dir res -o "$OUT/res.zip"
+if [ "$IS_DEV" = "1" ]; then
+    # Dev/lane builds overlay android/dev-res onto a temp copy so the source
+    # res/ directory and the production APK icon remain untouched.
+    rm -rf "$OUT/res-dev"
+    cp -R res "$OUT/res-dev"
+    cp -R dev-res/. "$OUT/res-dev/"
+    "$TOOLS/aapt2" compile --dir "$OUT/res-dev" -o "$OUT/res.zip"
+else
+    "$TOOLS/aapt2" compile --dir res -o "$OUT/res.zip"
+fi
 # The linked manifest is always a copy: versionName/versionCode are
 # stamped from android/version.txt, and the opt-in rewrites below only
 # ever touch the copy, never the source.
@@ -232,11 +311,16 @@ MANIFEST="$OUT/AndroidManifest.xml"
 sed -e "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/" \
     -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION_NAME\"/" \
     AndroidManifest.xml > "$MANIFEST"
-if [ -n "${SMARTNOTES_APP_ID:-}" ]; then
-    sed -e "s/package=\"com.tverma101.smartnotes\"/package=\"$SMARTNOTES_APP_ID\"/" \
+if [ "$APP_ID" != "com.tverma101.smartnotes" ]; then
+    sed -e "s/package=\"com.tverma101.smartnotes\"/package=\"$APP_ID\"/" \
         -e "s/android:name=\".Main\"/android:name=\"com.tverma101.smartnotes.Main\"/" \
         -e "s/android:name=\".Out\"/android:name=\"com.tverma101.smartnotes.Out\"/" \
-        -e "s/android:authorities=\"com.tverma101.smartnotes.out\"/android:authorities=\"$SMARTNOTES_APP_ID.out\"/" \
+        -e "s/android:authorities=\"com.tverma101.smartnotes.out\"/android:authorities=\"$APP_ID.out\"/" \
+        "$MANIFEST" > "$MANIFEST.tmp"
+    mv "$MANIFEST.tmp" "$MANIFEST"
+fi
+if [ -n "$APP_LABEL" ]; then
+    sed -e "s/android:label=\"SmartNotes\"/android:label=\"$APP_LABEL\"/" \
         "$MANIFEST" > "$MANIFEST.tmp"
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
@@ -308,6 +392,16 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
 else
     "$TOOLS/aapt2" link -I "$JAR" --manifest "$MANIFEST" --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" -o "$OUT/raw.apk" "$OUT/res.zip"
     (cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so $ONNX_SO)
+    # Fresh every time, so no build ever packs an earlier one's weights.
+    rm -rf "$OUT/packed"
+    if [ -n "$READER_BUNDLE" ]; then
+        mkdir -p "$OUT/packed/assets/reader"
+        for f in config.json encoder_int8.onnx decoder_step_int8.onnx tokenizer.json MANIFEST.json tablet-reading-calibration.json; do
+            if [ -f "$READER_BUNDLE/$f" ]; then cp "$READER_BUNDLE/$f" "$OUT/packed/assets/reader/"; fi
+        done
+        (cd "$OUT/packed" && zip -q0r ../raw.apk assets)
+        rm -rf "$OUT/packed"
+    fi
     "$TOOLS/zipalign" -f -P 16 4 "$OUT/raw.apk" "$OUT/aligned.apk"
 
     if [ ! -f "$KEY" ]; then

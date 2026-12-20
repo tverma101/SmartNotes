@@ -14,7 +14,7 @@
 
 use crate::check::{check_with_cache, check_with_cache_and_deps, CheckCache, LineState};
 use crate::line_input::{build, Input};
-use crate::lines::{group, Group};
+use crate::lines::Group;
 use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
 use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 31;
+pub(crate) const CHECKER_VERSION: u64 = 45;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -226,6 +226,14 @@ pub struct Batch {
     /// cells rather than grouped lines (CHK-10): the layout, the
     /// grouped line each cell touches, and whether the cell holds ink.
     pub scaffold: Option<ScaffoldBatch>,
+    /// True for an invisible freeform region on a blank page, where
+    /// standalone closed arithmetic relations and single-variable polynomial
+    /// claims are checked independently as true/false claims.
+    pub freeform: bool,
+    /// Optional spatial block id per grouped line for freeform blank pages,
+    /// computed from page-space line geometry so separate columns or problems
+    /// separated by a blank gap are checked independently.
+    pub freeform_blocks: Option<Vec<usize>>,
 }
 
 /// How a scaffold batch's cell reads assemble into line states. Cell
@@ -306,6 +314,76 @@ pub trait BatchSink {
     }
 
     fn send(&self, batch: Batch) -> bool;
+
+    /// Marks any in-flight batch stale so the worker can abort its decode
+    /// early instead of finishing superseded ink.
+    fn cancel(&self) {}
+}
+
+/// Bounded per-line read cache shared by async shell workers so editing line K
+/// of a derivation or filling cell K of a scaffold reuses unchanged line reads
+/// instead of re-running O(K^2) neural inferences. Only completed reads (never
+/// cancelled or unloaded-session reads) should be inserted.
+pub struct LineReadCache {
+    key: String,
+    reads: HashMap<u64, Read>,
+    order: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl Default for LineReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LineReadCache {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_READS)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        LineReadCache {
+            key: String::new(),
+            reads: HashMap::new(),
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Switches the cache's reader/bundle identity, dropping stale reads if
+    /// the bundle or configuration changed.
+    pub fn set_key(&mut self, key: &str) {
+        if self.key != key {
+            self.key.clear();
+            self.key.push_str(key);
+            self.reads.clear();
+            self.order.clear();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.reads.clear();
+        self.order.clear();
+    }
+
+    pub fn get(&self, fingerprint: u64) -> Option<&Read> {
+        self.reads.get(&fingerprint)
+    }
+
+    pub fn insert(&mut self, fingerprint: u64, read: Read) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.reads.entry(fingerprint) {
+            e.insert(read);
+            return;
+        }
+        self.reads.insert(fingerprint, read);
+        self.order.push_back(fingerprint);
+        while self.reads.len() > self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.reads.remove(&old);
+            }
+        }
+    }
 }
 
 /// Bounded in-memory results. Keys cover the exact ink, question, reader and
@@ -319,13 +397,16 @@ pub struct Cache {
 
 /// A full proof-cache key: the reader and format that produced the texts,
 /// the checker version, the exact transcript texts themselves, the raw
-/// alternative transcripts aligned with them, and each line's declared
-/// minimum token probability (as bits, `None` apart). The alternatives
+/// alternative transcripts aligned with them, each line's declared
+/// minimum token probability (as bits, `None` apart), and the grouped
+/// line count the states are made for. The alternatives
 /// are part of the proof because a verdict depends on whether they
 /// agree, and the probabilities are part of it because a red verdict
 /// depends on whether every supporting read clears [`RED_MIN_PROB`], so the same
 /// main texts with different alternatives or strengths are different
-/// proofs. A hit compares every text, so a hash collision can never
+/// proofs. The count is part of it because a read that stops short pads
+/// the states to it: the same texts under another count are another
+/// proof. A hit compares every text, so a hash collision can never
 /// serve one line's proof for another. Entries already separate
 /// questions, so the question id needs no place in the key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -337,6 +418,12 @@ struct ProofKey {
     texts: Vec<String>,
     alternatives: Vec<Vec<String>>,
     min_probs: Vec<Option<u64>>,
+    /// The grouped line count the states were made for: a proof of the
+    /// wrong length would be served and then refused, leaving the
+    /// question unmarked.
+    count: usize,
+    freeform: bool,
+    freeform_blocks: Option<Vec<usize>>,
 }
 
 struct Entry {
@@ -417,6 +504,7 @@ impl Cache {
             groups.iter().map(|g| build(&strokes, g)).collect();
         let version = reader.version();
         let format = reader.format();
+        let freeform = note.questions.get(q).is_some_and(|qq| qq.auto);
         let (mut reads, mut proofs) = (0, 0);
         let (states, texts) = {
             let entry = self.entry((note.id, q));
@@ -424,22 +512,45 @@ impl Cache {
             let mut texts = Vec::new();
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
             let mut min_probs: Vec<Option<f64>> = Vec::new();
-            for input in inputs.iter() {
-                let Ok(input) = input else { break };
-                let read = entry.read(input, reader, &mut reads);
-                let Some(text) = transcript(&read, format) else { break };
-                texts.push(text);
-                raw_alternatives.push(read.alternatives.clone());
-                min_probs.push(read.min_prob);
+            if freeform {
+                for input in inputs.iter() {
+                    let read = match input {
+                        Ok(input) => entry.read(input, reader, &mut reads),
+                        Err(_) => Read::unsure(),
+                    };
+                    if let Some(text) = transcript(&read, format) {
+                        texts.push(text);
+                        raw_alternatives.push(read.alternatives.clone());
+                        min_probs.push(read.min_prob);
+                    } else {
+                        texts.push(String::new());
+                        raw_alternatives.push(Vec::new());
+                        min_probs.push(None);
+                    }
+                }
+            } else {
+                for input in inputs.iter() {
+                    let Ok(input) = input else { break };
+                    let read = entry.read(input, reader, &mut reads);
+                    let Some(text) = transcript(&read, format) else { break };
+                    texts.push(text);
+                    raw_alternatives.push(read.alternatives.clone());
+                    min_probs.push(read.min_prob);
+                }
             }
             // An accepted printed premise is the previous line the ink is
-            // judged against: exact text-layer text, translated like a
-            // reader line in this reader's format, with no alternatives.
-            // It takes part only when at least one ink line was read, and
-            // its own state is stripped before the outcome is returned:
-            // the premise is print, not student work. Untranslatable
-            // print simply never becomes context, so the ink stays grey.
-            let premise = note.premise_text(q).and_then(|t| canonical(format, t));
+            // judged against: exact text-layer text (never the handwriting
+            // reader's LaTeX format), with no alternatives. It takes part only
+            // when at least one ink line was read, and its own state is
+            // stripped before the outcome is returned: the premise is print,
+            // not student work. Untranslatable print simply never becomes
+            // context, so the ink stays grey.
+            let premise = if freeform {
+                None
+            } else {
+                note.premise_text(q)
+                    .and_then(|t| canonical(TextFormat::Exact, t))
+            };
             let (full_texts, full_alts, full_probs, count) = match &premise {
                 Some(p) if !texts.is_empty() => {
                     let mut ft = vec![p.clone()];
@@ -447,8 +558,8 @@ impl Cache {
                     let mut fa: Vec<Vec<Option<String>>> = vec![Vec::new()];
                     fa.extend(
                         raw_alternatives
-                .iter()
-                .enumerate()
+                            .iter()
+                            .enumerate()
                             .map(|(i, raw)| translated_alternatives(raw, format, &texts[i])),
                     );
                     let mut fp = vec![Some(1.0)];
@@ -460,9 +571,13 @@ impl Cache {
                         .iter()
                         .enumerate()
                         .map(|(i, text)| {
-                            translated_alternatives(&raw_alternatives[i], format, text)
+                            if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                translated_alternatives(&raw_alternatives[i], format, text)
+                            }
                         })
-                .collect();
+                        .collect();
                     (texts.clone(), fa, min_probs.clone(), groups.len())
                 }
             };
@@ -480,18 +595,39 @@ impl Cache {
                 }
                 _ => raw_alternatives.clone(),
             };
-            let key = proof_key(version, format, &full_texts, &full_raw, &full_probs);
+            let blocks = freeform.then(|| crate::lines::freeform_blocks(&groups));
+            let key = proof_key(
+                version,
+                format,
+                &full_texts,
+                &full_raw,
+                &full_probs,
+                count,
+                freeform,
+                blocks.clone(),
+            );
             let states = if let Some(states) = entry.proofs.get(&key) {
                 states.clone()
             } else {
                 proofs += 1;
-                let states = states_for_texts(
-                    &full_texts,
-                    &full_alts,
-                    &full_probs,
-                    count,
-                    &mut entry.steps,
-                );
+                let states = if freeform {
+                    states_for_freeform_blocks(
+                        &full_texts,
+                        &full_alts,
+                        &full_probs,
+                        blocks.as_deref(),
+                        &mut entry.steps,
+                    )
+                } else {
+                    states_for_texts(
+                        &full_texts,
+                        &full_alts,
+                        &full_probs,
+                        count,
+                        &mut entry.steps,
+                        false,
+                    )
+                };
                 entry.remember(key, &states);
                 states
             };
@@ -593,12 +729,18 @@ fn check_variant(
     states: &mut [LineState],
     greyed: &mut [bool],
     cache: &mut CheckCache,
+    freeform: bool,
 ) {
     let mut variant: Vec<&str> = texts.iter().map(String::as_str).collect();
     for &(at, text) in changes {
         variant[at] = text;
     }
-    for (line, state) in check_with_cache(&variant, cache).lines.iter().enumerate() {
+    let lines = if freeform {
+        crate::check::check_freeform_with_cache_and_deps(&variant, cache).0.lines
+    } else {
+        check_with_cache(&variant, cache).lines
+    };
+    for (line, state) in lines.iter().enumerate() {
         if verdict_of(state) != main[line] {
             greyed[line] = true;
         } else if matches!(state, LineState::Premise) {
@@ -613,6 +755,7 @@ fn states_for_texts(
     min_probs: &[Option<f64>],
     count: usize,
     cache: &mut CheckCache,
+    freeform: bool,
 ) -> Vec<LineState> {
     // The dependencies come from the main-reading derivation, taken now,
     // before any alternative reading greys a line: the lines a verdict
@@ -622,7 +765,11 @@ fn states_for_texts(
         (Vec::new(), Vec::new())
     } else {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let derivation = check_with_cache_and_deps(&refs, cache);
+        let derivation = if freeform {
+            crate::check::check_freeform_with_cache_and_deps(&refs, cache)
+        } else {
+            check_with_cache_and_deps(&refs, cache)
+        };
         (derivation.0.lines, derivation.1)
     };
     if texts.len() < count {
@@ -637,18 +784,31 @@ fn states_for_texts(
     }
     let main: Vec<Verdict> = states[..texts.len()].iter().map(verdict_of).collect();
     let mut greyed = vec![false; texts.len()];
+    // A hostile read can offer thousands of alternatives per line, and every
+    // pair is a full checker derivation. This bounds the work: a normal read
+    // spends a handful, and a very messy one greys rather than stalls. Once
+    // it is spent every line is grey, because an unchecked alternative could
+    // change any verdict.
+    const VARIANT_CHECKS: usize = 8192;
+    let mut left = VARIANT_CHECKS;
+    let mut exhausted = false;
     let mut at = 0usize;
-    while at < texts.len() && !greyed.iter().all(|g| *g) {
+    'singles: while at < texts.len() && !greyed.iter().all(|g| *g) {
         for alt in alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]) {
             if greyed.iter().all(|g| *g) {
                 break;
             }
-            check_variant(texts, &[(at, alt.as_deref().unwrap_or(""))], &main, &mut states, &mut greyed, cache);
+            if left == 0 {
+                exhausted = true;
+                break 'singles;
+            }
+            left -= 1;
+            check_variant(texts, &[(at, alt.as_deref().unwrap_or(""))], &main, &mut states, &mut greyed, cache, freeform);
         }
         at += 1;
     }
     let mut at = 0usize;
-    while at + 1 < texts.len() && !greyed.iter().all(|g| *g) {
+    'pairs: while at + 1 < texts.len() && !greyed.iter().all(|g| *g) && !exhausted {
         let here = alternatives.get(at).map(Vec::as_slice).unwrap_or(&[]);
         let next = alternatives.get(at + 1).map(Vec::as_slice).unwrap_or(&[]);
         for first in here {
@@ -659,14 +819,22 @@ fn states_for_texts(
                 if greyed.iter().all(|g| *g) {
                     break;
                 }
+                if left == 0 {
+                    exhausted = true;
+                    break 'pairs;
+                }
+                left -= 1;
                 let changes = [
                     (at, first.as_deref().unwrap_or("")),
                     (at + 1, second.as_deref().unwrap_or("")),
                 ];
-                check_variant(texts, &changes, &main, &mut states, &mut greyed, cache);
+                check_variant(texts, &changes, &main, &mut states, &mut greyed, cache, freeform);
             }
         }
         at += 1;
+    }
+    if exhausted {
+        greyed.iter_mut().for_each(|g| *g = true);
     }
     for (line, state) in states[..texts.len()].iter_mut().enumerate() {
         if greyed[line] && verdict_of(state) != Verdict::Grey {
@@ -822,9 +990,9 @@ pub fn outcome_from_reads_cached(
 }
 
 /// [`outcome_from_reads_cached`] with the question's accepted printed
-/// premise as the previous line. The premise is exact text-layer text:
-/// it is translated in the reader's format like any other line, carries
-/// probability 1.0 (it is read from the file, not recognised), and its
+/// premise as the previous line. The premise is exact PDF text-layer text
+/// (translated as [`TextFormat::Exact`], never the reader's LaTeX format),
+/// carries probability 1.0 (it is read from the file, not recognised), and its
 /// own state is stripped from the outcome. When no ink line was read, or
 /// the premise cannot be translated, it takes no part and the ink stays
 /// grey exactly as without one.
@@ -834,14 +1002,41 @@ pub fn outcome_with_premise_cached(
     cache: &mut CheckCache,
     premise: Option<&str>,
 ) -> Outcome {
-    let premise = premise.and_then(|t| canonical(format, t)).filter(|_| {
-        reads
-            .iter()
-            .next()
-            .is_some_and(|r| transcript(r, format).is_some())
-    });
+    outcome_with_options_cached(reads, format, cache, premise, false)
+}
+
+/// Like [`outcome_with_premise_cached`], enabling independent closed
+/// arithmetic and polynomial checking when `freeform` is true (blank-note auto regions).
+pub fn outcome_with_options_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    premise: Option<&str>,
+    freeform: bool,
+) -> Outcome {
+    outcome_with_options_and_blocks_cached(reads, format, cache, premise, freeform, None)
+}
+
+/// Checks reads with optional freeform spatial block ids so separate columns
+/// or vertically gapped problems on a blank page never share derivation state.
+pub fn outcome_with_options_and_blocks_cached(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    premise: Option<&str>,
+    freeform: bool,
+    freeform_blocks: Option<&[usize]>,
+) -> Outcome {
+    let premise = premise
+        .and_then(|t| canonical(TextFormat::Exact, t))
+        .filter(|_| {
+            reads
+                .iter()
+                .next()
+                .is_some_and(|r| transcript(r, format).is_some())
+        });
     let Some(premise) = premise else {
-        return outcome_inner(reads, format, cache);
+        return outcome_inner(reads, format, cache, freeform, freeform_blocks);
     };
     // Full path: premise (already canonical) first, then the ink reads.
     let mut texts = vec![premise];
@@ -857,14 +1052,23 @@ pub fn outcome_with_premise_cached(
         min_probs.push(read.min_prob);
     }
     let ink_texts: Vec<String> = texts[1..].to_vec();
-    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache);
+    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache, freeform);
     Outcome {
         states: strip_premise(states),
         texts: ink_texts,
     }
 }
 
-fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> Outcome {
+fn outcome_inner(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    freeform: bool,
+    freeform_blocks: Option<&[usize]>,
+) -> Outcome {
+    if freeform {
+        return outcome_freeform(reads, format, cache, freeform_blocks);
+    }
     let mut texts = Vec::new();
     let mut alternatives: Vec<Vec<Option<String>>> = Vec::new();
     let mut min_probs: Vec<Option<f64>> = Vec::new();
@@ -875,8 +1079,108 @@ fn outcome_inner(reads: &[Read], format: TextFormat, cache: &mut CheckCache) -> 
         texts.push(text);
         min_probs.push(read.min_prob);
     }
-    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache);
+    let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache, false);
     Outcome { states, texts }
+}
+
+/// Checks a blank freeform page partitioned by spatial block ids (when given)
+/// and further split into contiguous readable segments separated by unreadable
+/// reads, so neither an unreadable line nor an independent column/problem
+/// blocks or corrupts another problem on the page.
+fn outcome_freeform(
+    reads: &[Read],
+    format: TextFormat,
+    cache: &mut CheckCache,
+    freeform_blocks: Option<&[usize]>,
+) -> Outcome {
+    let n = reads.len();
+    let mut texts = Vec::with_capacity(n);
+    let mut alternatives: Vec<Vec<Option<String>>> = Vec::with_capacity(n);
+    let mut min_probs = Vec::with_capacity(n);
+    for read in reads {
+        if let Some(text) = transcript(read, format) {
+            alternatives.push(translated_alternatives(&read.alternatives, format, &text));
+            texts.push(text);
+            min_probs.push(read.min_prob);
+        } else {
+            alternatives.push(Vec::new());
+            texts.push(String::new());
+            min_probs.push(None);
+        }
+    }
+    let states = states_for_freeform_blocks(&texts, &alternatives, &min_probs, freeform_blocks, cache);
+    Outcome { states, texts }
+}
+
+fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
+    let Some(blocks) = blocks.filter(|b| b.len() == len) else {
+        return if len == 0 { Vec::new() } else { vec![(0..len).collect()] };
+    };
+    let mut order: Vec<usize> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, &b) in blocks.iter().enumerate() {
+        if let Some(slot) = order.iter().position(|&id| id == b) {
+            groups[slot].push(idx);
+        } else {
+            order.push(b);
+            groups.push(vec![idx]);
+        }
+    }
+    groups
+}
+
+fn states_for_freeform_blocks(
+    texts: &[String],
+    alternatives: &[Vec<Option<String>>],
+    min_probs: &[Option<f64>],
+    blocks: Option<&[usize]>,
+    cache: &mut CheckCache,
+) -> Vec<LineState> {
+    let n = texts.len();
+    let mut states = vec![LineState::Unsupported(StepError::Unreadable); n];
+    for group in block_index_lists(n, blocks) {
+        let mut pos = 0;
+        while pos < group.len() {
+            let first_idx = group[pos];
+            if texts[first_idx].is_empty() {
+                pos += 1;
+                continue;
+            }
+            let mut seg_indices = vec![first_idx];
+            let mut seg_texts = vec![texts[first_idx].clone()];
+            let mut seg_alts = vec![alternatives[first_idx].clone()];
+            let mut seg_probs = vec![min_probs[first_idx]];
+            let mut end = pos + 1;
+            while end < group.len() {
+                let idx = group[end];
+                if texts[idx].is_empty() {
+                    break;
+                }
+                seg_indices.push(idx);
+                seg_texts.push(texts[idx].clone());
+                seg_alts.push(alternatives[idx].clone());
+                seg_probs.push(min_probs[idx]);
+                end += 1;
+            }
+            let seg_states =
+                states_for_texts(&seg_texts, &seg_alts, &seg_probs, seg_texts.len(), cache, true);
+            for (k, state) in seg_states.into_iter().enumerate() {
+                let orig = seg_indices[k];
+                states[orig] = match state {
+                    LineState::Carried {
+                        root,
+                        counterexample,
+                    } => LineState::Carried {
+                        root: seg_indices[root],
+                        counterexample,
+                    },
+                    other => other,
+                };
+            }
+            pos = end;
+        }
+    }
+    states
 }
 
 /// Drops the premise's own state (index 0) from a derivation made with
@@ -907,16 +1211,20 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
     outcome_from_reads_cached(reads, format, &mut CheckCache::new())
 }
 
-/// The reader inputs for one question, one per grouped line. A question
-pub(crate) fn inputs(note: &Note, q: usize) -> Option<Vec<Option<Input>>> {
+pub(crate) type LineBatchInputs = (Vec<Option<Input>>, Option<Vec<usize>>);
+
+/// Returns a question's reader inputs and, for blank freeform (`auto`) pages,
+/// the spatial block id per grouped line.
+pub(crate) fn inputs_and_blocks(note: &Note, q: usize) -> Option<LineBatchInputs> {
     if let Some((cell_inputs, _)) = scaffold_batch(note, q) {
-        return Some(cell_inputs);
+        return Some((cell_inputs, None));
     }
     let (strokes, groups) = question_lines(note, q);
     if groups.is_empty() {
         return None;
     }
-    Some(groups.iter().map(|g| build(&strokes, g).ok()).collect())
+    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| crate::lines::freeform_blocks(&groups));
+    Some((groups.iter().map(|g| build(&strokes, g).ok()).collect(), blocks))
 }
 
 /// The per-cell reader inputs for a question's long-division scaffold,
@@ -956,12 +1264,24 @@ pub fn scaffold_batch(note: &Note, q: usize) -> Option<(Vec<Option<Input>>, Scaf
         touching.sort_unstable();
         touching.dedup();
         cell_lines.push(touching);
+        // Union the cell rect with the strokes assigned to it so any digit
+        // tail overhanging the cell edge still fits inside the raster instead
+        // of being clipped at the bitmap border.
+        let (mut left, mut right, mut top, mut bottom) =
+            (rect.x, rect.x + rect.w, rect.y, rect.y + rect.h);
+        for &i in &cell_strokes[c] {
+            let b = strokes[i].bounds;
+            left = left.min(b.x);
+            right = right.max(b.right());
+            top = top.min(b.y);
+            bottom = bottom.max(b.bottom());
+        }
         let group = Group {
             strokes: cell_strokes[c].clone(),
-            left: rect.x,
-            right: rect.x + rect.w,
-            top: rect.y,
-            bottom: rect.y + rect.h,
+            left,
+            right,
+            top,
+            bottom,
             fingerprint: 0,
         };
         cell_inputs.push(build(&strokes, &group).ok());
@@ -978,8 +1298,8 @@ pub fn scaffold_batch(note: &Note, q: usize) -> Option<(Vec<Option<Input>>, Scaf
 /// cell is grey, else green when a touching cell is right; a line no
 /// cell touches (ink outside the scaffold) is grey. Red needs every
 /// inked cell's read at [`RED_MIN_PROB`] or better, and every cell's
-/// plausible alternatives must leave the whole record's verdicts
-/// unchanged, or the affected cells stay grey.
+/// single-cell and joint 2-cell plausible alternatives must leave the
+/// record's verdicts unchanged, or the affected cells stay grey.
 pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatch) -> Outcome {
     fn parsed_of(reads: &[Read], format: TextFormat) -> Vec<Option<(i64, String)>> {
         reads.iter().map(|r| transcript(r, format).and_then(|t| parse_cell(&t))).collect()
@@ -1000,33 +1320,128 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             }
         }
     }
-    let texts_of = |reads: &[Read]| -> Vec<Option<String>> {
-        reads.iter().map(|r| transcript(r, format)).collect()
+    let min_cells = match batch.kind {
+        DivKind::Bracket => 3,
+        DivKind::Partial => 4,
     };
-    let transcripts = texts_of(reads);
+    if reads.len() < min_cells
+        || batch.cell_ink.len() < reads.len()
+        || batch.cell_lines.len() < reads.len()
+    {
+        return Outcome {
+            states: vec![LineState::Unsupported(StepError::LongDivisionForm); batch.lines],
+            texts: vec![String::new(); batch.lines],
+        };
+    }
+    let transcripts: Vec<Option<String>> = reads.iter().map(|r| transcript(r, format)).collect();
     let parsed = parsed_of(reads, format);
     let mut verdicts = judge(&parsed, batch.kind);
-    // Alternative readings: a single cell read another way may change
-    // the record (a divisor of 7 read as 1 changes every expectation),
-    // so any cell whose alternatives move any verdict stays grey.
-    let mut ambiguous = vec![false; reads.len()];
-    for (i, read) in reads.iter().enumerate() {
-        if read.alternatives.is_empty() {
-            continue;
+    if verdicts.len() < reads.len() {
+        verdicts.resize(reads.len(), CellVerdict::Grey);
+    }
+    // Parse and deduplicate each cell's alternatives once, dropping only those
+    // that parse identically to the main cell value.
+    let cell_alts: Vec<Vec<Option<(i64, String)>>> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, read)| {
+            let mut alts = Vec::new();
+            for alt in &read.alternatives {
+                let p = canonical(format, alt).and_then(|t| parse_cell(&t));
+                if p != parsed[i] && !alts.contains(&p) {
+                    alts.push(p);
+                }
+            }
+            alts
+        })
+        .collect();
+    // Alternative readings: test every single-cell alternative and every joint
+    // 2-cell pair of alternatives (e.g. Divisor + Dividend) under a shared
+    // check budget. Any cell whose verdict moves in any checked variant stays
+    // grey; exhausting the budget fails closed by greying every cell.
+    const SCAFFOLD_VARIANT_CHECKS: usize = 8192;
+    let mut left = SCAFFOLD_VARIANT_CHECKS;
+    let mut exhausted = false;
+    let mut ambiguous = vec![false; verdicts.len()];
+    let mut variant = parsed.clone();
+    'singles: for i in 0..reads.len() {
+        if ambiguous.iter().all(|a| *a) {
+            break;
         }
-        for alt in &read.alternatives {
-            let mut variant = parsed.clone();
-            variant[i] = canonical(format, alt).and_then(|t| parse_cell(&t));
-            if judge(&variant, batch.kind) != verdicts {
-                ambiguous[i] = true;
+        let saved = variant[i].clone();
+        for alt in &cell_alts[i] {
+            if ambiguous.iter().all(|a| *a) {
                 break;
             }
+            if left == 0 {
+                exhausted = true;
+                break 'singles;
+            }
+            left -= 1;
+            variant[i] = alt.clone();
+            let moved = judge(&variant, batch.kind);
+            for (j, (a, b)) in moved.iter().zip(&verdicts).enumerate() {
+                if a != b {
+                    ambiguous[j] = true;
+                }
+            }
         }
+        variant[i] = saved;
+    }
+    'pairs: for i in 0..reads.len() {
+        if exhausted || ambiguous.iter().all(|a| *a) {
+            break;
+        }
+        if cell_alts[i].is_empty() {
+            continue;
+        }
+        let saved_i = variant[i].clone();
+        for j in (i + 1)..reads.len() {
+            if ambiguous.iter().all(|a| *a) {
+                break 'pairs;
+            }
+            if cell_alts[j].is_empty() {
+                continue;
+            }
+            let saved_j = variant[j].clone();
+            for alt_i in &cell_alts[i] {
+                variant[i] = alt_i.clone();
+                for alt_j in &cell_alts[j] {
+                    if ambiguous.iter().all(|a| *a) {
+                        variant[j] = saved_j;
+                        variant[i] = saved_i;
+                        break 'pairs;
+                    }
+                    if left == 0 {
+                        exhausted = true;
+                        variant[j] = saved_j;
+                        variant[i] = saved_i;
+                        break 'pairs;
+                    }
+                    left -= 1;
+                    variant[j] = alt_j.clone();
+                    let moved = judge(&variant, batch.kind);
+                    for (k, (a, b)) in moved.iter().zip(&verdicts).enumerate() {
+                        if a != b {
+                            ambiguous[k] = true;
+                        }
+                    }
+                }
+            }
+            variant[j] = saved_j;
+        }
+        variant[i] = saved_i;
+    }
+    if exhausted {
+        ambiguous.fill(true);
     }
     // Red's confidence bar, applied to the whole record: one weak cell
     // can change what every other cell should hold.
     let strong = reads.iter().zip(&batch.cell_ink).zip(&transcripts).all(|((r, ink), text)| {
-        !ink || text.is_none() || r.min_prob.is_some_and(|prob| prob >= RED_MIN_PROB)
+        !ink
+            || text.is_none()
+            || r.min_prob
+                .is_some_and(|prob| prob.is_finite() && (0.0..=1.0).contains(&prob) && prob >= RED_MIN_PROB)
     });
     let weak_red: Vec<bool> = verdicts
         .iter()
@@ -1038,13 +1453,15 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         }
     }
     let grey_reason = |i: usize| -> StepError {
-        if ambiguous[i] {
+        if ambiguous.get(i).copied().unwrap_or(false) {
             StepError::AmbiguousReading
-        } else if weak_red[i] {
+        } else if weak_red.get(i).copied().unwrap_or(false) {
             StepError::WeakReading
-        } else if !batch.cell_ink[i] {
+        } else if !batch.cell_ink.get(i).copied().unwrap_or(false) {
             StepError::LongDivisionForm
-        } else if transcripts[i].is_none() || parsed[i].is_none() {
+        } else if transcripts.get(i).is_none_or(Option::is_none)
+            || parsed.get(i).is_none_or(Option::is_none)
+        {
             StepError::Unreadable
         } else {
             StepError::LongDivisionForm
@@ -1057,6 +1474,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             .cell_lines
             .iter()
             .enumerate()
+            .take(verdicts.len())
             .filter(|(_, lines)| lines.contains(&l))
             .map(|(i, _)| i)
             .collect();
@@ -1065,7 +1483,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         }
         texts[l] = touching
             .iter()
-            .filter_map(|&i| transcripts[i].clone())
+            .filter_map(|&i| transcripts.get(i).and_then(Clone::clone))
             .collect::<Vec<_>>()
             .join(" ");
         if let Some(i) = touching.iter().copied().find(|&i| matches!(verdicts[i], CellVerdict::Wrong(_))) {
@@ -1092,7 +1510,14 @@ pub fn outcome_from_batch_cached(
 ) -> Outcome {
     match &batch.scaffold {
         Some(scaffold) => scaffold_outcome(reads, format, scaffold),
-        None => outcome_with_premise_cached(reads, format, cache, batch.premise.as_deref()),
+        None => outcome_with_options_and_blocks_cached(
+            reads,
+            format,
+            cache,
+            batch.premise.as_deref(),
+            batch.freeform,
+            batch.freeform_blocks.as_deref(),
+        ),
     }
 }
 
@@ -1100,17 +1525,22 @@ fn question_lines(note: &Note, q: usize) -> (Vec<&Item>, Vec<Group>) {
     if note.questions.get(q).is_none_or(|q| !q.alive) {
         return (Vec::new(), Vec::new());
     }
-    let strokes: Vec<&Item> = note.in_question(q).collect();
-    let groups = group(&strokes);
-    (strokes, groups)
+    let rows = note.rows(q);
+    let items = note.items();
+    let strokes: Vec<&Item> = rows.ids.iter().map(|&k| &items[k]).collect();
+    (strokes, rows.groups.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn proof_key(
     reader: u32,
     format: TextFormat,
     texts: &[String],
     alternatives: &[Vec<String>],
     min_probs: &[Option<f64>],
+    count: usize,
+    freeform: bool,
+    freeform_blocks: Option<Vec<usize>>,
 ) -> ProofKey {
     ProofKey {
         reader,
@@ -1123,6 +1553,9 @@ fn proof_key(
         texts: texts.to_vec(),
         alternatives: alternatives.to_vec(),
         min_probs: min_probs.iter().map(|p| p.map(f64::to_bits)).collect(),
+        count,
+        freeform,
+        freeform_blocks,
     }
 }
 
@@ -1146,7 +1579,7 @@ mod tests {
 
     fn note() -> Note {
         let mut n = Note::blank(9, "reader", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 400.0, 300.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         for i in 0..3 {
             add_line(&mut n, 0, 40.0 + i as f32 * 70.0);
         }
@@ -1231,6 +1664,141 @@ mod tests {
         );
         let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=5")]);
         assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn reader_trig_given_lines_use_the_quantity_lane() {
+        let n = note();
+        // One exact value leaves the quadrant undecided, so the right
+        // magnitude with either sign stays grey.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=4/5")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise);
+        assert!(
+            matches!(states[1], LineState::Unsupported(_)),
+            "an undecided sign stays grey: {states:?}"
+        );
+        // The given's own reciprocal keeps its exact sign.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("csc(a)=5/3")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[1], LineState::Proven);
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("csc(a)=-5/3")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Wrong { .. }));
+        // The other undecided-sign forms stay grey too.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=-4/5")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Unsupported(_)));
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("tan(a)=3/4")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Unsupported(_)));
+        // A wrong magnitude is red with the exact values.
+        let mut reader = fixture(&n, &[strong("sin(a)=3/5"), strong("cos(a)=3/5")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(matches!(states[1], LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn reader_sequence_lists_and_claims_use_the_sequence_lane() {
+        let n = note();
+        // A list has no `=` and no unit token, so the quantity pre-filter
+        // skips it. The sequence lane must still read it as context.
+        let mut reader = fixture(&n, &[strong("2, 5, 8, 11")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        // A sequence relation with no unit-ish token reaches its own lane.
+        let mut reader = fixture(&n, &[strong("2, 5, 8, 11"), strong("a_n = 3n - 1")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(
+            states[1],
+            LineState::Series {
+                result: crate::math::SeriesResult::NthTerm { name: 'a' }
+            },
+            "{states:?}"
+        );
+        // Sequence edges are context, and the claim is still proven.
+        let mut reader = fixture(
+            &n,
+            &[strong("a_1 = 2"), strong("d = 3"), strong("a_n = 3n - 1")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(states[1], LineState::Premise, "{states:?}");
+        assert_eq!(
+            states[2],
+            LineState::Series {
+                result: crate::math::SeriesResult::NthTerm { name: 'a' }
+            },
+            "{states:?}"
+        );
+    }
+
+    #[test]
+    fn reader_sequence_edges_and_quantity_tokens_coexist() {
+        let mut n = note();
+        add_line(&mut n, 0, 250.0);
+        add_line(&mut n, 0, 300.0);
+        let mut reader = fixture(
+            &n,
+            &[
+                strong("a_1 = 2"),
+                strong("d = 3"),
+                strong("a_n = 3n - 1"),
+                strong("r = 3 m"),
+                strong("A = pi*r^2"),
+            ],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(states[1], LineState::Premise, "{states:?}");
+        assert_eq!(
+            states[2],
+            LineState::Series {
+                result: crate::math::SeriesResult::NthTerm { name: 'a' }
+            },
+            "{states:?}"
+        );
+        assert!(matches!(states[3], LineState::Unsupported(_)), "{states:?}");
+        assert!(matches!(states[4], LineState::Unsupported(_)), "{states:?}");
+    }
+
+    #[test]
+    fn reader_sequence_parameters_used_by_quantities_are_definitions() {
+        // A sequence parameter that a quantity formula uses is still a
+        // quantity definition: the sequence facts must not skip it.
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[strong("r = 3"), strong("A = pi*r^2"), strong("A = 9*pi")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(states[0], LineState::Premise, "{states:?}");
+        assert_eq!(states[1], LineState::Premise, "{states:?}");
+        assert_eq!(states[2], LineState::Proven, "{states:?}");
+        // A repeated sequence parameter is a quantity conflict, not context.
+        let n = note();
+        let mut reader = fixture(
+            &n,
+            &[strong("r = 3"), strong("r = 4"), strong("A = pi*r^2")],
+        );
+        let states = read_question(&n, 0, &mut reader);
+        assert_eq!(
+            states[1],
+            LineState::Unsupported(StepError::ConflictingQuantity),
+            "{states:?}"
+        );
+    }
+
+    #[test]
+    fn a_one_sided_unit_line_stays_grey_in_a_reader_box() {
+        let n = note();
+        let mut reader = fixture(&n, &[strong("m=2"), strong("2 m=10")]);
+        let states = read_question(&n, 0, &mut reader);
+        assert!(
+            !matches!(states[1], LineState::Proven | LineState::Wrong { .. }),
+            "a one-sided unit line must not become a scalar verdict: {states:?}"
+        );
     }
 
     #[test]
@@ -1319,7 +1887,7 @@ mod tests {
     #[test]
     fn a_changed_line_reuses_siblings_and_undo_restores_exact_states() {
         let mut n = note();
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         add_line(&mut n, 1, 60.0);
         let mut reader = fixture(&n, &[strong("2x+6=14"), strong("2x=8"), strong("x=4")]);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
@@ -1389,7 +1957,7 @@ mod tests {
             &n,
             &[Read::sure("2x+6=14"), Read::sure("2x=8"), Read::sure("x=4")],
         );
-        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(450.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         add_line(&mut n, 1, 60.0);
         assert!(reader.set_line(&n, 1, 0, Read::sure("3x=9")));
         let mut cache = Cache::new();
@@ -1444,22 +2012,92 @@ mod tests {
         let texts = vec!["2x+6=14".to_string(), "2x=8".to_string()];
         let none: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
         let probs: Vec<Option<f64>> = vec![None, None];
-        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs);
-        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs));
+        let key = proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, false, None);
+        assert_eq!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, false, None));
         // Any change to the texts, the alternatives, the reader, the
-        // format or a declared strength is another key, compared in full
-        // rather than by a bare hash.
+        // format, a declared strength or the line count is another key,
+        // compared in full rather than by a bare hash.
         assert_ne!(
             key,
-            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs)
+            proof_key(1, TextFormat::Exact, &["2x+6=14".to_string(), "2x=9".to_string()], &none, &probs, 2, false, None)
         );
         let with_alt = vec![Vec::new(), vec!["x=4".to_string()]];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs));
-        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs));
-        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &with_alt, &probs, 2, false, None));
+        assert_ne!(key, proof_key(2, TextFormat::Exact, &texts, &none, &probs, 2, false, None));
+        assert_ne!(key, proof_key(1, TextFormat::Latex, &texts, &none, &probs, 2, false, None));
         let strong: Vec<Option<f64>> = vec![Some(0.99), Some(0.99)];
-        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &strong, 2, false, None));
+        // A proof of the wrong length would be served and then refused.
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 3, false, None));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, true, None));
+        assert_ne!(key, proof_key(1, TextFormat::Exact, &texts, &none, &probs, 2, true, Some(vec![0, 1])));
         assert_eq!(key.checker, CHECKER_VERSION);
+    }
+
+    fn partial_batch() -> ScaffoldBatch {
+        // 7 ÷ 3 = 2 remainder 1, written as one chunk row: divisor, dividend,
+        // quotient, remainder, then (chunk, running remainder).
+        ScaffoldBatch {
+            kind: DivKind::Partial,
+            lines: 2,
+            cell_lines: vec![vec![0], vec![0], vec![1], vec![1], vec![1], vec![1]],
+            cell_ink: vec![true; 6],
+        }
+    }
+
+    #[test]
+    fn an_alternative_that_moves_another_cell_greys_that_cell() {
+        let reads = vec![
+            Read::sure("3"),
+            Read::sure("7"),
+            Read::sure("2"),
+            Read::sure("1"),
+            Read::sure("6"),
+            Read::sure("1"),
+        ];
+        let plain = scaffold_outcome(&reads, TextFormat::Exact, &partial_batch());
+        assert_eq!(plain.states, [LineState::LongDivision, LineState::LongDivision], "{plain:?}");
+        // The divisor read as 2 makes the claimed quotient 2 wrong (6 ÷ 2 is
+        // 3). The divisor cell's own verdict does not change, so greying only
+        // the cell that carries the alternative would leave the quotient
+        // line green: every cell the alternative moves must grey.
+        let mut reads = reads;
+        reads[0].alternatives.push("2".into());
+        let moved = scaffold_outcome(&reads, TextFormat::Exact, &partial_batch());
+        assert_eq!(moved.states[0], LineState::LongDivision, "the divisor's own line did not move");
+        assert_eq!(moved.states[1], LineState::Unsupported(StepError::AmbiguousReading), "{moved:?}");
+    }
+
+    #[test]
+    fn a_regroup_does_not_reuse_a_proof_of_the_old_length() {
+        let mut n = note();
+        let mut reader = fixture(&n, &[Read::sure("x=1"), Read::sure("x=2"), Read::unsure()]);
+        let mut cache = Cache::new();
+        let first = cache.read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(first.states.len(), 3, "three grouped lines, the third unreadable");
+        // Erasing the unreadable line leaves two grouped lines, but the
+        // reads of the first two are cached: only the line count differs.
+        n.items_mut()[2].alive = false;
+        let second = cache.read_question_with_text(&n, 0, &mut reader);
+        assert_eq!(second.states.len(), 2, "the proof is rebuilt for the new line count");
+    }
+
+
+    #[test]
+    fn a_flood_of_alternatives_is_bounded_and_greying() {
+        // Two adjacent lines with far more alternatives than the budget can
+        // check. Every alternative reads the same way as the main line, so
+        // nothing would grey if all of them were checked: the budget itself
+        // must stop the work and grey what it did not check.
+        let alts: Vec<Option<String>> = (0..200).map(|_| Some("x=4".to_string())).collect();
+        let texts = vec!["x=4".to_string(), "x=4".to_string()];
+        let alternatives = vec![alts.clone(), alts];
+        let mut cache = CheckCache::new();
+        let states = states_for_texts(&texts, &alternatives, &[None, None], 2, &mut cache, false);
+        assert!(
+            states.iter().all(|s| matches!(s, LineState::Unsupported(StepError::AmbiguousReading))),
+            "{states:?}"
+        );
     }
 
     #[test]
@@ -1484,7 +2122,7 @@ mod tests {
     }
 
     #[test]
-    fn many_true_alternatives_are_checked_without_a_fixed_count() {
+    fn thousands_of_true_alternatives_are_still_checked() {
         let main = "(1+i)+(1-i)=2+0i";
         let alternatives = (0..4101)
             .map(|n| format!("({n}+i)+(0-i)={n}+0i"))
@@ -1877,5 +2515,172 @@ mod tests {
         let reads = [Read::sure_with_alternatives("1/2=0.5", vec!["1/2 = 0.5".into()])];
         let outcome = outcome_from_reads(&reads, TextFormat::Exact);
         assert_eq!(outcome.states, [LineState::Premise]);
+    }
+
+    #[test]
+    fn scaffold_joint_two_cell_alternatives_prevent_false_red_and_false_green() {
+        // Issue #296 False-Red repro: true student work 17 / 6 = 2 R 5, product 12,
+        // remainder 5, misread as 18 / 5 with single-cell alternatives 6 and 17.
+        // Neither single-cell variant changes cell 2's verdict, only the joint
+        // 2-cell variant (6, 17) does; cell 2 must stay grey, never red.
+        let batch = ScaffoldBatch {
+            kind: DivKind::Bracket,
+            lines: 4,
+            cell_lines: vec![vec![0], vec![0], vec![1], vec![2], vec![3]],
+            cell_ink: vec![true; 5],
+        };
+        let false_red = vec![
+            Read::sure_with_alternatives("5", vec!["6".into()]).with_min_prob(0.99),
+            Read::sure_with_alternatives("18", vec!["17".into()]).with_min_prob(0.99),
+            Read::sure("2").with_min_prob(0.99),
+            Read::sure("12").with_min_prob(0.99),
+            Read::sure("5").with_min_prob(0.99),
+        ];
+        let out = scaffold_outcome(&false_red, TextFormat::Latex, &batch);
+        assert_eq!(
+            out.states[1],
+            LineState::Unsupported(StepError::AmbiguousReading),
+            "joint 2-cell alt must grey quotient instead of false red: {:?}",
+            out.states
+        );
+
+        // Issue #296 False-Green repro: wrong quotient 3 under 17 / 6, where
+        // (5, 18), (6, 18), and (5, 17) all agree on quotient 3, but joint (6, 17)
+        // disagrees; cell 2 must stay grey, never green.
+        let false_green = vec![
+            Read::sure_with_alternatives("5", vec!["6".into()]).with_min_prob(0.99),
+            Read::sure_with_alternatives("18", vec!["17".into()]).with_min_prob(0.99),
+            Read::sure("3").with_min_prob(0.99),
+            Read::sure("15").with_min_prob(0.99),
+            Read::sure("3").with_min_prob(0.99),
+        ];
+        let out = scaffold_outcome(&false_green, TextFormat::Latex, &batch);
+        assert_eq!(
+            out.states[1],
+            LineState::Unsupported(StepError::AmbiguousReading),
+            "joint 2-cell alt must grey quotient instead of false green: {:?}",
+            out.states
+        );
+
+        // Non-finite or out-of-range min_prob constructed directly on Read never
+        // clears the red confidence bar, and short/mismatched batches fail closed
+        // without panicking.
+        let mut bogus = Read::sure("99");
+        bogus.min_prob = Some(f64::INFINITY);
+        let reads = vec![
+            Read::sure("5").with_min_prob(0.99),
+            Read::sure("18").with_min_prob(0.99),
+            bogus,
+            Read::sure("15").with_min_prob(0.99),
+            Read::sure("3").with_min_prob(0.99),
+        ];
+        let out = scaffold_outcome(&reads, TextFormat::Latex, &batch);
+        assert_eq!(out.states[1], LineState::Unsupported(StepError::WeakReading));
+
+        let short = scaffold_outcome(&[Read::sure("5")], TextFormat::Latex, &batch);
+        assert_eq!(short.states.len(), 4);
+        assert!(short
+            .states
+            .iter()
+            .all(|s| matches!(s, LineState::Unsupported(StepError::LongDivisionForm))));
+    }
+
+    #[test]
+    fn printed_pdf_premises_always_translate_as_exact_not_latex() {
+        let mut cache = CheckCache::new();
+        // Under Latex format, `join_digit_gaps` would silently merge `"3  2x = 8"`
+        // into `"32x = 8"`, falsely proving `x = 1/4` green and `x = 4` red.
+        let reads_wrong = [Read::sure("x = \\frac{1}{4}").with_min_prob(0.99)];
+        let out_wrong = outcome_with_premise_cached(
+            &reads_wrong,
+            TextFormat::Latex,
+            &mut cache,
+            Some("3  2x = 8"),
+        );
+        assert_ne!(out_wrong.states[0], LineState::Proven, "{:?}", out_wrong.states);
+
+        let reads_right = [Read::sure("x = 4").with_min_prob(0.99)];
+        let out_right = outcome_with_premise_cached(
+            &reads_right,
+            TextFormat::Latex,
+            &mut cache,
+            Some("3  2x = 8"),
+        );
+        assert!(
+            !matches!(out_right.states[0], LineState::Wrong { .. }),
+            "problem number must not merge into equation: {:?}",
+            out_right.states
+        );
+
+        // Plain-text PDF premises rejected by Latex translation (e.g. `2^(x+1) = 8`,
+        // `2^-1 = 1/2`) still supply exact context for Latex handwriting reads.
+        let reads_exp = [Read::sure("x = 2").with_min_prob(0.99)];
+        let out_exp = outcome_with_premise_cached(
+            &reads_exp,
+            TextFormat::Latex,
+            &mut cache,
+            Some("2^(x+1) = 8"),
+        );
+        assert_eq!(out_exp.states, [LineState::Proven]);
+    }
+
+    #[test]
+    fn scaffold_batch_unions_overhanging_stroke_bounds() {
+        use crate::draw::rect;
+        use crate::math::DivKind;
+        use crate::model::{Item, Nib, Point, Question};
+        use crate::scaffold::DivScaffold;
+        use crate::theme::INK;
+
+        let mut note = Note::blank(1, "div", INK);
+        let frame = rect(20.0, 20.0, 420.0, 420.0);
+        let scaffold = DivScaffold { kind: DivKind::Bracket, rel: rect(10.0, 10.0, 380.0, 380.0) };
+        note.questions.push(Question {
+            frame,
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: Some(scaffold),
+            auto: false,
+        });
+        let (_, divisor_rect) = scaffold.cells(frame)[0];
+        // Draw a vertical bar whose middle is inside the divisor cell, with its
+        // top overhanging above the cell edge.
+        let cx = divisor_rect.x + divisor_rect.w * 0.5;
+        let top_y = divisor_rect.y - 10.0;
+        let bot_y = divisor_rect.y + divisor_rect.h * 0.75;
+        let mut item = Item::ink(
+            vec![Point { x: cx, y: top_y, r: 2.0 }, Point { x: cx, y: bot_y, r: 2.0 }],
+            Nib::Ball,
+            INK,
+        );
+        item.question = Some(0);
+        note.items_mut().push(item);
+
+        let (inputs, _) = scaffold_batch(&note, 0).expect("scaffold batch");
+        let divisor = inputs[0].as_ref().expect("divisor raster");
+        let top_mapped = divisor.strokes[0].points[0][1];
+        assert!(
+            top_mapped >= 0.0 && top_mapped < crate::line_input::HEIGHT as f32,
+            "overhanging tip must map inside bitmap, got y={top_mapped}"
+        );
+    }
+
+    #[test]
+    fn line_read_cache_evicts_and_invalidates_on_key_change() {
+        let mut cache = LineReadCache::with_capacity(2);
+        cache.set_key("bundle-a");
+        cache.insert(1, Read::sure("x=1"));
+        cache.insert(2, Read::sure("x=2"));
+        assert_eq!(cache.get(1).and_then(|r| r.text.as_deref()), Some("x=1"));
+        cache.insert(3, Read::sure("x=3"));
+        assert!(cache.get(1).is_none(), "oldest fingerprint evicted");
+        assert_eq!(cache.get(2).and_then(|r| r.text.as_deref()), Some("x=2"));
+        assert_eq!(cache.get(3).and_then(|r| r.text.as_deref()), Some("x=3"));
+        cache.set_key("bundle-b");
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_none());
     }
 }

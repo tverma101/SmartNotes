@@ -82,7 +82,7 @@ impl ProbabilityScope {
         let mut parsed: HashMap<char, Vec<Model>> = HashMap::new();
         let mut parse_errors: Vec<Option<(char, StepError)>> = vec![None; lines.len()];
         for (at, line) in lines.iter().enumerate() {
-            if !is_model_line(line) {
+            if line.trim().len() > MAX_LINE_BYTES || !is_model_line(line) {
                 continue;
             }
             scope.model_lines[at] = true;
@@ -130,6 +130,22 @@ impl ProbabilityScope {
     /// Why a model declaration cannot be used, or None when it is valid.
     pub fn model_error(&self, at: usize) -> Option<StepError> {
         self.issues.get(at).copied().flatten()
+    }
+
+    /// Every random-variable name this scope models or refuses.
+    pub fn names(&self) -> std::collections::HashSet<char> {
+        let mut out: std::collections::HashSet<char> =
+            self.models.keys().copied().collect();
+        out.extend(self.bad.keys().copied());
+        out
+    }
+
+    /// Whether this scope actually declares (valid or conflicting) a model for
+    /// the random variable named by `line`.
+    pub fn has_model_for_line(&self, line: &str) -> bool {
+        locate_claim(line).is_ok_and(|located| {
+            self.models.contains_key(&located.var) || self.bad.contains_key(&located.var)
+        })
     }
 
     /// Whether this scope should claim this line at all. A claim for a

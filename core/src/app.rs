@@ -6,7 +6,7 @@ use crate::draw::{rect, Camera, Rect, Scene, Shape as Mark};
 use crate::lock::Pad;
 use crate::graph::Aid;
 use crate::model::{page_at, Body, Clip, Graph, Id, Item, Look, Nib, Note, State, Template, Undo, PAGE_W, STRIDE};
-use crate::settings::{Button, Set, Theme, Topic};
+use crate::settings::{Set, Theme, Topic};
 use crate::shapes::Shape;
 use crate::lock::Goal;
 use crate::settings::{Saved, MOST_PENS};
@@ -24,7 +24,7 @@ use crate::theme::*;
 use crate::tools::{Gap, Live, Selection};
 use crate::words;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 pub const HEAD: f32 = 64.0;
@@ -102,6 +102,19 @@ pub struct Kit {
     pub words: u8,
     pub look: Look,
     pub finger: bool,
+}
+
+impl Kit {
+    /// Keeps values read from disk inside the trays they index.
+    fn tidy(&mut self) {
+        if self.nib == Nib::Marker {
+            self.nib = Nib::Ball;
+        }
+        self.sizes.iter_mut().for_each(|s| *s = (*s).min(SIZES.len() as u8 - 1));
+        self.marker_size = self.marker_size.min(MARKER_SIZES.len() as u8 - 1);
+        self.rub_size = self.rub_size.min(RUB_SIZES.len() as u8 - 1);
+        self.words = self.words.min(WORD_SIZES.len() as u8 - 1);
+    }
 }
 
 impl Default for Kit {
@@ -248,6 +261,44 @@ struct Scan {
     note: Option<Id>,
 }
 
+type WrongSpan = Option<(String, (usize, usize))>;
+type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
+
+pub(crate) struct LiveFeedback {
+    message: String,
+    answer: Option<String>,
+    pub(crate) wrong_text: Option<String>,
+    pub(crate) wrong_span: Option<(usize, usize)>,
+    ghost_text: Option<String>,
+    ghost_changed: Option<(usize, usize)>,
+    final_answer: Option<String>,
+}
+
+/// Progressive local reveal depth for a wrong-step tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TipReveal {
+    /// Wrong-glyph highlight + concise plain-English issue.
+    Issue,
+    /// Also shows the proved corrected equation (`ghost_text`).
+    Equation,
+    /// Also shows the final proved answer (`final_answer` or `answer`).
+    Answer,
+}
+
+/// Active single-finger or mouse hold-and-drag on a wrong math line or tip.
+#[derive(Clone, Copy, Debug)]
+struct TipDrag {
+    id: i32,
+    q: usize,
+    line: usize,
+    start_y: f32,
+    start_reveal: Option<TipReveal>,
+    from_card: bool,
+    moved: bool,
+    advanced: bool,
+    closed: bool,
+}
+
 /// A read-only explanation of one live handwritten line.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiveTip {
@@ -258,6 +309,18 @@ pub(crate) struct LiveTip {
     pub w: f32,
     pub message: String,
     pub answer: Option<String>,
+    /// The read written line for typeset wrong-glyph highlighting.
+    pub wrong_text: Option<String>,
+    /// Character range (`start..end`) in `wrong_text` that caused the error.
+    pub wrong_span: Option<(usize, usize)>,
+    /// The proven corrected line for ghost math rendering.
+    pub ghost_text: Option<String>,
+    /// Character range (`start..end`) in `ghost_text` that changed from `wrong_text`.
+    pub ghost_changed: Option<(usize, usize)>,
+    /// Proved final answer reached by solving past the corrected step (e.g. `2x = 8` -> `x = 4`).
+    pub final_answer: Option<String>,
+    /// How far the user has expanded this tip (Issue -> Equation -> Answer).
+    pub reveal: TipReveal,
     /// The optional online explanation under the checker's own words.
     pub explain: Option<ExplainUi>,
 }
@@ -476,6 +539,10 @@ pub enum Hit {
     Line(usize, usize),
     /// A live handwritten line: `.0` is the question, `.1` its row.
     LiveStep(usize, usize),
+    /// The proved corrected equation row inside an open wrong-step tip.
+    LiveTipGhost(usize, usize),
+    /// The open wrong-step tip card backdrop (captures drag-down/drag-up).
+    LiveTipCard(usize, usize),
     /// A printed row on the question's page: `.0` the question, `.1` the
     /// row's index in the page's proven text layer.
     PrintLine(usize, usize),
@@ -491,6 +558,9 @@ pub enum Hit {
     ExplainSend,
     /// Consent refused: nothing is sent.
     ExplainCancel,
+    /// Fill the explainer address and model from a free-tier preset
+    /// (`explainer::FREE_PRESETS`); nothing is saved until Save.
+    ExplainerPreset(u8),
     /// Edit the explainer provider address.
     ExplainerEndpoint,
     /// Edit the explainer model name.
@@ -750,6 +820,68 @@ impl Ease {
     }
 }
 
+/// One tag's drawer count, referencing the first live note and tag index that
+/// carry its name so a frame never clones tag strings.
+pub(crate) struct TagCount {
+    pub(crate) note: usize,
+    pub(crate) tag: usize,
+    pub(crate) count: usize,
+}
+
+/// The counts on the library's drawer rows. Built in the walk that picks
+/// the page, so the drawer does not walk the notes a second time.
+#[derive(Default)]
+pub(crate) struct DrawerCounts {
+    pub(crate) all: usize,
+    pub(crate) starred: usize,
+    pub(crate) trashed: usize,
+    pub(crate) folders: HashMap<Id, usize>,
+    pub(crate) tags: Vec<TagCount>,
+}
+
+/// Accumulates `DrawerCounts` in one pass over `notes` without cloning tag names.
+#[derive(Default)]
+pub(crate) struct Tally<'a> {
+    all: usize,
+    starred: usize,
+    trashed: usize,
+    folders: HashMap<Id, usize>,
+    tags: BTreeMap<&'a str, TagCount>,
+}
+
+impl<'a> Tally<'a> {
+    pub(crate) fn add(&mut self, note: usize, n: &'a Note) {
+        if n.trashed.is_some() {
+            self.trashed += 1;
+            return;
+        }
+        self.all += 1;
+        self.starred += n.starred as usize;
+        if let Some(f) = n.folder {
+            *self.folders.entry(f).or_default() += 1;
+        }
+        for (tag, t) in n.tags.iter().enumerate() {
+            // A note that wears a tag twice still counts once for it.
+            if !n.tags[..tag].contains(t) {
+                self.tags
+                    .entry(t.as_str())
+                    .and_modify(|e| e.count += 1)
+                    .or_insert(TagCount { note, tag, count: 1 });
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> DrawerCounts {
+        DrawerCounts {
+            all: self.all,
+            starred: self.starred,
+            trashed: self.trashed,
+            folders: self.folders,
+            tags: self.tags.into_values().collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Field {
     NoteName(usize),
@@ -797,6 +929,7 @@ struct Touches {
 
 /// One finished stroke's tessellation, reused while its ink and colour hold.
 pub(crate) struct CachedInk {
+    pub(crate) note_rev: u32,
     pub(crate) points: Vec<crate::model::Point>,
     pub(crate) nib: Nib,
     pub(crate) color: Rgba,
@@ -904,6 +1037,31 @@ impl Mini {
     }
 }
 
+/// The finished part of a live stroke already in `scene.live`.
+///
+/// `stable` is the number of shapes that will not change. The shapes after
+/// it are the one moving tail; it is rebuilt when a point arrives. The key
+/// is copied from the draw so a cache from another stroke, camera, paper or
+/// pen can never be reused.
+pub(crate) struct LiveCache {
+    pub key: crate::paper::LiveKey,
+    pub points: usize,
+    pub stable: usize,
+    pub layer: usize,
+    pub last: [f32; 3],
+    /// Ribbon segments built on the last draw, for the regression test.
+    pub built: usize,
+}
+
+/// Which notes are picked, and whether the picking bar is up.
+#[derive(Default)]
+pub(crate) struct Picked {
+    pub(crate) active: bool,
+    pub(crate) notes: Vec<usize>,
+    /// Set when a tap opens the bar, so that tap's cleanup keeps it.
+    fresh: bool,
+}
+
 pub struct App {
     pub w: f32,
     pub h: f32,
@@ -926,8 +1084,8 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
-    /// The note settings were opened from.
-    came: Option<usize>,
+    /// The note settings were opened from (by stable note ID, never vec index).
+    came: Option<Id>,
     /// The last switch flipped, on its way over.
     pub(crate) flip: Option<(Set, Ease)>,
     pub(crate) side_y: f32,
@@ -951,6 +1109,9 @@ pub struct App {
     /// The library's drawer, and how far out it is.
     pub(crate) drawer: bool,
     pub(crate) drawn: Ease,
+    /// Test-only count of notes visited while building the drawer counts.
+    #[cfg(test)]
+    pub(crate) scanned: std::cell::Cell<usize>,
     /// How far the screen has come into view.
     enter: Ease,
     /// How far an opening menu has dropped, and which one it is.
@@ -958,12 +1119,12 @@ pub struct App {
     popped: Option<Menu>,
     /// How far the library's blocks have risen.
     pub(crate) rise: Ease,
-    pub(crate) picked: Option<Vec<usize>>,
+    pub(crate) picked: Picked,
     pub(crate) menu: Option<Menu>,
     /// Where menus open: the last tap.
     pub menu_at: [f32; 2],
     pub(crate) typing: Option<Typing>,
-    pub(crate) toast: Option<(String, f64)>,
+    pub(crate) toast: Option<(String, Option<f64>)>,
     /// The photo being taken of a worksheet page.
     scanning: Option<Scan>,
     /// PDF requests the shell is fetching, bound to their destination.
@@ -971,6 +1132,10 @@ pub struct App {
     /// Each export gets its own file so overlapping saves cannot mix notes.
     exports: u64,
     pub(crate) hits: Vec<(Area, Hit)>,
+    /// The button (an index in `hits`) a tap last acted on. The same button
+    /// tapped again before the next layout is spent, so it cannot act twice
+    /// from one frame; another button with the same `Hit` still acts.
+    spent: Option<usize>,
     pub(crate) now: f64,
     pub(crate) camera: Camera,
     pub(crate) scroll_y: f32,
@@ -988,8 +1153,22 @@ pub struct App {
     pub(crate) hint: Option<(usize, usize)>,
     /// A checker-backed hint on a typed paragraph.
     pub(crate) word_hint: Option<WordHint>,
+    /// The dot cue's last answer: the question, the ink and verdict
+    /// revisions it was made for, and the steps left. Drawing reuses it
+    /// until one of them changes, so a settled question is never rechecked.
+    steps_cue: Option<(usize, u32, u32, Option<usize>)>,
     /// The read-only explanation shown for a live handwritten line.
     pub(crate) live_tip: Option<LiveTip>,
+    /// The last live tip stage glided into view, so one reveal glides at most once.
+    tip_shown: Option<(usize, usize, u8)>,
+    /// Wrong-step tips the user explicitly dismissed, keyed by `(note, q, line, text)`
+    /// so adaptive auto-open won't pop the same dismissed tip right back up.
+    dismissed_tips: std::collections::HashSet<(Id, usize, usize, String)>,
+    /// Active single-finger/mouse drag to expand or dismiss a wrong-step tip.
+    tip_drag: Option<TipDrag>,
+    /// Per-verdict cache of `(wrong_text, wrong_span)` for drawing direct
+    /// handwritten character highlights without re-running repairs every frame.
+    wrong_span_cache: WrongSpanCache,
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
@@ -1008,11 +1187,13 @@ pub struct App {
     /// When each question was solved, for its closing animation.
     pub(crate) solved: HashMap<usize, f64>,
     pub(crate) live: Option<(i32, Live)>,
+    /// The ribbon cache for the live pen stroke, reused by `draw_live`.
+    pub(crate) live_ribbon: Option<LiveCache>,
     pub(crate) selection: Option<Selection>,
     pub(crate) clipboard: Vec<Item>,
     /// Where to paste, in page units.
     pub(crate) paste_at: [f32; 2],
-    pub(crate) recording: Option<(Id, f64)>,
+    pub(crate) recording: Option<(Id, Option<f64>)>,
     /// Which recording is playing, and since when.
     pub(crate) playing: Option<(usize, f64)>,
     pub(crate) minis: HashMap<(Id, usize), Mini>,
@@ -1022,16 +1203,20 @@ pub struct App {
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
     pub(crate) ink_cache_bytes: usize,
-    /// Note and the exact grown view rect the scene ink was built for.
-    /// The layers hold that view's strokes in item order, so a camera
-    /// move that changes the view rebuilds them from the tessellation
-    /// cache instead of trusting a bounding box of past views.
-    pub(crate) ink_view: Option<(Id, Rect)>,
+    /// Note, grown view rect and pixel scale the scene ink was built for.
+    /// Panning inside the overscan rect reuses the built layers without a
+    /// rebuild or GPU upload; crossing an edge or changing zoom rebuilds.
+    pub(crate) ink_view: Option<(Id, Rect, f32)>,
+    /// Focus-fade value rendered in the last `draw_ink`, so the final settling
+    /// frame always redraws after `focus_fade.moving(now)` flips to false.
+    pub(crate) ink_faded: f32,
     /// Each note's name, lowered, kept per name. `Sort::Name` orders by
     /// it, and a library of 2000 notes must not lower every name again on
     /// every frame.
     names: std::cell::RefCell<std::collections::HashMap<Id, (String, std::sync::Arc<str>)>>,
-    pub(crate) pressed: Option<(i32, Hit, f32, f32)>,
+    /// The pointer, the button under it, where it went down, and that
+    /// button's index in `hits`.
+    pub(crate) pressed: Option<(i32, Hit, f32, f32, usize)>,
     /// Path of a press inside an unjudged line, kept until it is clear
     /// whether the press is a tap or the start of a stroke.
     pressed_path: Vec<[f32; 2]>,
@@ -1060,6 +1245,9 @@ pub struct App {
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
+    /// True after an in-flight batch is invalidated, cancelled or timed out;
+    /// drained into `BatchSink::cancel()` on the next `pump_reader`.
+    reader_cancel_pending: bool,
     reader_serial: u64,
     /// Online explaining: provider address, model and whether a key is
     /// stored. The key itself lives only in the shell's secure store.
@@ -1090,6 +1278,10 @@ enum ExportDone {
     Failed,
 }
 
+/// Maximum time a reader batch may remain in flight before core retires it
+/// unsure so a crashed or wedged shell worker cannot freeze checking forever.
+const READER_FLIGHT_TIMEOUT_SECS: f64 = 90.0;
+
 /// One batch handed to a shell transport, with the one notation its reader
 /// declared when it was taken. Every reply row is translated with it.
 struct ReaderFlight {
@@ -1098,6 +1290,10 @@ struct ReaderFlight {
     missing: Vec<bool>,
     format: crate::reader::TextFormat,
     premise: Option<String>,
+    scaffold: Option<crate::reader::ScaffoldBatch>,
+    freeform: bool,
+    freeform_blocks: Option<Vec<usize>>,
+    deadline: f64,
 }
 
 fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<CheckState> {
@@ -1305,11 +1501,13 @@ impl App {
             scene,
             drawer: w >= ROOMY,
             drawn: Ease::at((w >= ROOMY) as u8 as f32),
+            #[cfg(test)]
+            scanned: std::cell::Cell::new(0),
             enter: Ease::at(1.0),
             pop: Ease::at(1.0),
             popped: None,
             rise: Ease::at(1.0),
-            picked: None,
+            picked: Picked::default(),
             menu: None,
             menu_at: [0.0; 2],
             typing: None,
@@ -1318,6 +1516,7 @@ impl App {
             imports: Vec::new(),
             exports: 0,
             hits: Vec::new(),
+            spent: None,
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
             scroll_y: 0.0,
@@ -1333,7 +1532,12 @@ impl App {
             faded: None,
             hint: None,
             word_hint: None,
+            steps_cue: None,
             live_tip: None,
+            tip_shown: None,
+            dismissed_tips: std::collections::HashSet::new(),
+            tip_drag: None,
+            wrong_span_cache: ((0, 0, 0), HashMap::new()),
             premise_pick: None,
             reader_seen: false,
             reader_note: None,
@@ -1342,6 +1546,7 @@ impl App {
             hint_open: Ease::at(0.0),
             solved: HashMap::new(),
             live: None,
+            live_ribbon: None,
             selection: None,
             clipboard: Vec::new(),
             paste_at: [0.0; 2],
@@ -1352,6 +1557,7 @@ impl App {
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
             ink_view: None,
+            ink_faded: 0.0,
             names: Default::default(),
             pressed: None,
             pressed_path: Vec::new(),
@@ -1375,6 +1581,7 @@ impl App {
             read_cache: crate::reader::Cache::new(),
             reader_queue: VecDeque::new(),
             reader_flight: None,
+            reader_cancel_pending: false,
             reader_serial: 0,
             explainer: ExplainerSettings::default(),
             explain_endpoint: None,
@@ -1414,6 +1621,16 @@ impl App {
                 return app;
             }
         }
+        app.shelf.kit.tidy();
+        // Saved pens feed the same size trays when they are picked.
+        for p in &mut app.shelf.prefs.pens {
+            p.size = p.size.min(SIZES.len() as u8 - 1);
+        }
+        // Locked notes with no PIN (a lost or unreadable library) still open,
+        // since the writing must not be lost, but never silently.
+        if app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
+            app.say("Locked notes have no PIN, so they open without asking.");
+        }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1427,6 +1644,7 @@ impl App {
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
         (self.w, self.h, self.scene.density) = (w, h, density);
+        self.live_ribbon = None;
         self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
@@ -1456,9 +1674,13 @@ impl App {
             self.fade_in();
         }
         self.screen = Screen::Note(i);
+        if self.reader_active() && self.notes[i].adopt_blank_pages() {
+            self.ink_stale = true;
+            self.dirty = true;
+        }
         let n = &self.notes[i];
         self.solved = n.alive().filter(|&q| n.solved(q)).map(|q| (q, -10.0)).collect();
-        if self.reader_seen {
+        if self.reader_active() {
             self.read.reopen(n, self.now);
         }
         self.camera = self.rest();
@@ -1466,15 +1688,15 @@ impl App {
 
     /// Out of the settings, back to wherever they were opened from.
     fn leave_for_home(&mut self) {
-        match self.came.take() {
-            Some(i) if i < self.notes.len() => self.open(i),
+        match self.came.take().and_then(|id| self.notes.iter().position(|n| n.id == id)) {
+            Some(i) if self.notes[i].trashed.is_none() => self.open(i),
             _ => self.go_home(),
         }
     }
 
     pub(crate) fn open_settings(&mut self, t: Topic) {
         if self.screen != Screen::Settings {
-            let from = if let Screen::Note(i) = self.screen { Some(i) } else { None };
+            let from = if let Screen::Note(i) = self.screen { Some(self.notes[i].id) } else { None };
             self.leave();
             self.fade_in();
             self.came = from;
@@ -1499,6 +1721,8 @@ impl App {
     }
 
     fn leave(&mut self) {
+        self.cancel();
+        self.cancel_aid();
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
@@ -1509,10 +1733,16 @@ impl App {
         self.focus_fade = Ease::at(0.0);
         self.hint = None;
         self.word_hint = None;
+        self.steps_cue = None;
         self.live_tip = None;
+        self.tip_shown = None;
+        self.tip_drag = None;
+        self.wrong_span_cache.1.clear();
+        self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
         self.live = None;
+        self.live_ribbon = None;
         self.selection = None;
         self.fling = None;
         self.travel = None;
@@ -1523,25 +1753,31 @@ impl App {
         self.reading = false;
         self.panel = false;
         self.panel_y = 0.0;
-        self.picked = None;
+        self.picked = Picked::default();
         self.chrome = Ease::at(1.0);
         self.chrome_at = None;
         self.dock = Dock::new(self.tool);
         self.aid = Aid::default();
+        self.pressed = None;
+        self.held = None;
         self.touches = Touches::default();
         self.pinch = None;
         self.hits.clear();
+        self.spent = None;
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
         self.ink_view = None;
+        self.ink_faded = 0.0;
         self.ink_stale = true;
         self.dirty = true;
         self.invalidate_reader(false);
         self.read.ink_changed(None, self.now);
     }
 
+    /// Shows a short notice. Its time starts with the first frame that has
+    /// it: the shell often speaks to an app whose last frame was long ago.
     pub(crate) fn say(&mut self, s: &str) {
-        self.toast = Some((s.into(), self.now + 2.4));
+        self.toast = Some((s.into(), None));
         self.dirty = true;
     }
 
@@ -1552,13 +1788,24 @@ impl App {
         self.save_at = None;
         let Some(dir) = self.store.clone() else { return };
         let mut failed = false;
+        let mut wrote_any = false;
         for n in self.notes.iter_mut().filter(|n| n.unsaved) {
-            n.unsaved = store::save_note(&dir, n).is_err();
-            failed |= n.unsaved;
+            let err = store::save_note_nosync_dir(&dir, n).is_err();
+            n.unsaved = err;
+            wrote_any |= !err;
+            failed |= err;
         }
         if self.shelf_unsaved {
-            self.shelf_unsaved = store::save_shelf(&dir, &self.shelf).is_err();
-            failed |= self.shelf_unsaved;
+            let err = store::save_shelf(&dir, &self.shelf).is_err();
+            self.shelf_unsaved = err;
+            if !err {
+                // `save_shelf` already synced the directory.
+                wrote_any = false;
+            }
+            failed |= err;
+        }
+        if wrote_any {
+            store::sync_dir(&dir);
         }
         if failed {
             self.say("Couldn't save. Is the tablet full?");
@@ -1574,6 +1821,7 @@ impl App {
     }
 
     pub(crate) fn shelf_changed(&mut self) {
+        self.live_ribbon = None;
         self.shelf_unsaved = true;
         self.save_at = Some(self.now + 0.8);
         self.dirty = true;
@@ -1597,6 +1845,7 @@ impl App {
     pub fn frame(&mut self, now: f64) -> &mut Scene {
         self.now = now;
         self.expire_explain_flight();
+        self.expire_reader_flight();
         let note = match self.screen {
             Screen::Note(i) => Some(&self.notes[i]),
             _ => None,
@@ -1609,8 +1858,10 @@ impl App {
         if self.save_at.is_some_and(|t| now >= t) {
             self.save();
         }
-        if self.toast.as_ref().is_some_and(|t| now >= t.1) {
-            self.toast = None;
+        if let Some((_, until)) = &mut self.toast {
+            if now >= *until.get_or_insert(now + 2.4) {
+                self.toast = None;
+            }
         }
         let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some());
         if want.0 != self.told.0 {
@@ -1642,7 +1893,7 @@ impl App {
             let k = ((now - start) / 0.38).clamp(0.0, 1.0) as f32;
             let e = 1.0 - (1.0 - k).powi(3);
             let m = |a: f32, b: f32| a + (b - a) * e;
-            self.camera = Camera { x: m(from.x, to.x), y: m(from.y, to.y), zoom: m(from.zoom, to.zoom) };
+            self.camera = Camera { x: m(from.x, to.x), y: m(from.y, to.y), zoom: m(from.zoom, to.zoom).max(0.1) };
             if k >= 1.0 {
                 self.travel = None;
             }
@@ -1650,7 +1901,7 @@ impl App {
         if let Some((v, last)) = self.fling {
             let dt = (now - last).clamp(0.0, 0.05) as f32;
             let v = v.map(|v| v * (-4.0 * dt).exp());
-            self.slide(v[0] * dt, v[1] * dt);
+            self.glide_camera(v[0] * dt, v[1] * dt);
             self.fling = (v[0].hypot(v[1]) > 12.0).then_some((v, now));
         }
         self.dirty = false;
@@ -1670,6 +1921,7 @@ impl App {
         }
         self.lay_out();
         if std::mem::take(&mut self.scene.text.spilled) {
+            self.ink_stale = true;
             self.lay_out();
         }
         &mut self.scene
@@ -1701,11 +1953,20 @@ impl App {
                 continue;
             }
             let stamp = crate::read::stamp(note, q);
-            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else { continue };
+            let Some(job) = jobs.iter().find(|j| j.note == id && j.question == q && j.stamp == stamp).cloned() else {
+                // If a job existed for this question with an older stamp (e.g.
+                // the premise changed while queued), requeue so the question
+                // is not stranded unread.
+                if let Some(stale) = jobs.iter().find(|j| j.note == id && j.question == q) {
+                    self.requeue_reader_job(stale);
+                }
+                continue;
+            };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
             let crate::reader::Outcome { states, texts } = outcome;
             if self.apply_read(&job, states) {
                 self.notes[i].line_texts.insert(q, texts);
+                self.maybe_auto_open_live_tip(q);
                 read = true;
             }
         }
@@ -1729,6 +1990,17 @@ impl App {
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
         self.notes[i].set_line_states(job.question, states);
+        // A verdict can settle a question just as ink does, so the closing
+        // animation follows it too.
+        let settled = {
+            let n = &self.notes[i];
+            n.questions[job.question].alive && n.solved(job.question)
+        };
+        if settled {
+            self.solved.entry(job.question).or_insert(self.now);
+        } else {
+            self.solved.remove(&job.question);
+        }
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
@@ -1747,6 +2019,7 @@ impl App {
             self.reader_queue.clear();
             if let Some(flight) = &mut self.reader_flight {
                 flight.job = None;
+                self.reader_cancel_pending = true;
             }
             return;
         }
@@ -1785,8 +2058,26 @@ impl App {
             if flight.job.as_ref().is_some_and(|job| redo.contains(&(job.note, job.question))) {
                 let job = flight.job.take().expect("the batch in flight");
                 self.read.retry_question(&job);
+                self.reader_cancel_pending = true;
             }
         }
+    }
+
+    /// Retires an unresponsive reader batch once its deadline passes so a
+    /// wedged or panicked worker cannot block checking for the rest of the
+    /// session.
+    fn expire_reader_flight(&mut self) {
+        let Some(id) = self
+            .reader_flight
+            .as_ref()
+            .filter(|f| self.now >= f.deadline)
+            .map(|f| f.id)
+        else {
+            return;
+        };
+        self.reader_cancel_pending = true;
+        let _ = self.finish_reader_batch(id, Vec::new());
+        self.dirty = true;
     }
 
     /// Records what the shell's reader is doing, for the AI page. Setting
@@ -1808,11 +2099,18 @@ impl App {
     /// shell with a locally configured reader (desktop, the test fixture)
     /// is ready from here; the download offer decides for itself from
     /// `set_reader_installed` instead.
+    /// A writer who turned reading off finds it still off.
     pub fn reader_available(&mut self) {
-        self.reader_seen = true;
         if self.reader_download == ReaderDownload::Off {
-            self.reader_download = ReaderDownload::Ready;
+            self.reader_download = if self.shelf.prefs.reader_on { ReaderDownload::Ready } else { ReaderDownload::Disabled };
         }
+        self.reader_seen = self.reader_download != ReaderDownload::Disabled;
+    }
+
+    /// Whether no batch may leave: the writer turned reading off, or a
+    /// download-capable shell has no installed bundle yet.
+    fn reader_off(&self) -> bool {
+        self.reader_download == ReaderDownload::Disabled || (self.can.reader_download && !self.reader_active())
     }
 
     /// Whether handwritten lines may be handed to a reader now. On a
@@ -1836,6 +2134,12 @@ impl App {
         }
         self.read_cache = crate::reader::Cache::new();
         self.invalidate_reader(false);
+        // Clear any stuck in-flight batch on disable/delete so re-enabling
+        // or re-downloading the reader starts cleanly without waiting on a
+        // reply that may never arrive.
+        if self.reader_flight.take().is_some() {
+            self.reader_cancel_pending = true;
+        }
         self.live_tip = None;
         self.dirty = true;
     }
@@ -1845,10 +2149,14 @@ impl App {
     fn reader_reopen(&mut self) {
         let at = match self.screen {
             Screen::Note(i) => Some(i),
-            _ => self.came,
+            _ => self.came.and_then(|id| self.notes.iter().position(|n| n.id == id)),
         };
         if let Some(i) = at {
             if i < self.notes.len() {
+                if self.notes[i].adopt_blank_pages() {
+                    self.ink_stale = true;
+                    self.dirty = true;
+                }
                 let n = &self.notes[i];
                 self.read.reopen(n, self.now);
             }
@@ -2030,9 +2338,10 @@ impl App {
     }
 
     fn take_reader_batch_in(&mut self, format: crate::reader::TextFormat) -> Option<crate::reader::Batch> {
-        // On a download-capable shell no batch leaves until an installed
-        // bundle says so; due jobs stay queued for the ready moment.
-        if self.can.reader_download && !self.reader_active() {
+        // Nothing leaves while reading is off, or on a download-capable
+        // shell until an installed bundle says so; due jobs stay queued
+        // for the ready moment.
+        if self.reader_off() {
             return None;
         }
         if !self.can.reader_download {
@@ -2055,6 +2364,7 @@ impl App {
             }
             self.reader_queue.push_back(job);
         }
+        self.expire_reader_flight();
         if self.reader_flight.is_some() {
             return None;
         }
@@ -2077,25 +2387,30 @@ impl App {
                 self.requeue_reader_job(&job);
                 continue;
             }
-            let (lines, scaffold) = match crate::reader::scaffold_batch(note, job.question) {
-                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold)),
+            let (lines, scaffold, freeform_blocks) = match crate::reader::scaffold_batch(note, job.question) {
+                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold), None),
                 None => {
-                    let Some(lines) = crate::reader::inputs(note, job.question) else { continue };
-                    (lines, None)
+                    let Some((lines, blocks)) = crate::reader::inputs_and_blocks(note, job.question) else { continue };
+                    (lines, None, blocks)
                 }
             };
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
             self.reader_serial = self.reader_serial.wrapping_add(1);
             let id = self.reader_serial;
-            let premise = note.premise_text(job.question).map(str::to_owned);
+            let freeform = question.auto;
+            let premise = if freeform { None } else { note.premise_text(job.question).map(str::to_owned) };
             self.reader_flight = Some(ReaderFlight {
                 id,
                 job: Some(job.clone()),
                 missing,
                 format,
                 premise: premise.clone(),
+                scaffold: scaffold.clone(),
+                freeform,
+                freeform_blocks: freeform_blocks.clone(),
+                deadline: self.now + READER_FLIGHT_TIMEOUT_SECS,
             });
-            return Some(crate::reader::Batch { id, lines, premise, scaffold });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold, freeform, freeform_blocks });
         }
     }
 
@@ -2103,6 +2418,9 @@ impl App {
     /// A refused batch is retired as unsure so the next one can be taken;
     /// the transport never chooses a verdict, only whether it can accept work.
     pub fn pump_reader(&mut self, sink: &dyn crate::reader::BatchSink) {
+        if std::mem::take(&mut self.reader_cancel_pending) {
+            sink.cancel();
+        }
         let format = sink.format();
         while let Some(batch) = self.take_reader_batch_in(format) {
             let id = batch.id;
@@ -2117,17 +2435,20 @@ impl App {
     /// on exactly the ink it was taken for, can mark lines, and core's
     /// checker decides every verdict from the transcripts. The checking
     /// itself runs here, on the caller's thread; a shell that has a reader
-    /// worker should run [`crate::reader::outcome_from_reads_cached`] there
+    /// worker should run [`crate::reader::outcome_from_batch_cached`] there
     /// instead and deliver the outcome with `apply_checked_batch`, so this
     /// thread never waits on the checker.
     pub fn finish_reader_batch(&mut self, id: u64, mut reads: Vec<crate::reader::Read>) -> bool {
         let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else {
             return false;
         };
-        let (missing, format, premise) = (
+        let (missing, format, premise, scaffold, freeform, freeform_blocks) = (
             flight.missing.clone(),
             flight.format,
             flight.premise.clone(),
+            flight.scaffold.clone(),
+            flight.freeform,
+            flight.freeform_blocks.clone(),
         );
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
@@ -2140,19 +2461,15 @@ impl App {
         }
         // A scaffold question is judged cell by cell (CHK-10); every other
         // question goes through the derivation, with its accepted premise.
-        let scaffold = self
-            .reader_flight
-            .as_ref()
-            .and_then(|flight| flight.job.as_ref())
-            .and_then(|job| self.note().and_then(|note| crate::reader::scaffold_batch(note, job.question)))
-            .map(|(_, scaffold)| scaffold);
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
-            None => crate::reader::outcome_with_premise_cached(
+            None => crate::reader::outcome_with_options_and_blocks_cached(
                 &reads,
                 format,
                 &mut crate::check::CheckCache::new(),
                 premise.as_deref(),
+                freeform,
+                freeform_blocks.as_deref(),
             ),
         };
         self.apply_checked_batch(id, outcome)
@@ -2175,7 +2492,7 @@ impl App {
         }
         // A reply landing after the reader was turned off or deleted
         // marks nothing; its flight still ends here.
-        if self.can.reader_download && !self.reader_active() {
+        if self.reader_off() {
             self.reader_flight = None;
             return false;
         }
@@ -2185,6 +2502,7 @@ impl App {
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
                 self.notes[i].line_texts.insert(job.question, texts);
+                self.maybe_auto_open_live_tip(job.question);
             }
             true
         } else {
@@ -2224,7 +2542,7 @@ impl App {
             || self.flip.is_some_and(|f| f.1.moving(t))
             || self.focus_fade.moving(t)
             || self.hint_open.moving(t)
-            || ((self.hint.is_some() || self.live_tip.is_some()) && self.hint_open.to == 0.0)
+            || ((self.hint.is_some() || self.word_hint.is_some() || self.live_tip.is_some()) && self.hint_open.to == 0.0)
             || self.aid.moving()
             || self.travel.is_some()
             || self.fling.is_some()
@@ -2242,12 +2560,12 @@ impl App {
             self.player.as_ref().map(|p| p.at),
             self.held.map(|h| h.3 + HOLD),
             still.filter(|s| *s > t && s.is_finite()),
-            self.toast.as_ref().map(|t| t.1),
+            self.toast.as_ref().and_then(|t| t.1),
             self.save_at,
             self.aid.wake(),
             // The clock on a recording ticks, and ink comes back as one plays.
             (self.exports_pending > 0).then_some(t + 0.05),
-            self.recording.map(|(_, s)| s + (t - s).floor() + 1.0),
+            self.recording.and_then(|(_, s)| s.map(|s| s + (t - s).floor() + 1.0)),
             self.playing.map(|(_, s)| s + ((t - s) * 4.0).floor() / 4.0 + 0.25),
             self.read.due(),
             // A flight the shell never answers ends at its deadline, so the
@@ -2261,6 +2579,7 @@ impl App {
 
     fn lay_out(&mut self) {
         self.hits.clear();
+        self.spent = None;
         let d = self.scene.density;
         self.scene.ui.clear(d, true);
         self.scene.pictures.clear();
@@ -2307,7 +2626,7 @@ impl App {
 
     /// Shades whatever is under the finger.
     fn draw_press(&mut self) {
-        let Some((_, h, x, y)) = self.pressed else { return };
+        let Some((_, h, x, y, _)) = self.pressed else { return };
         // Notes in the grid pop out instead.
         if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
             return;
@@ -2377,6 +2696,9 @@ impl App {
                 self.down(p);
                 if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
                     self.dock.low = self.under_dock(p.x, p.y);
+                    if self.dock.low {
+                        self.dock.tuck.go(1.0, self.now, 0.16);
+                    }
                 }
             }
             Phase::Move => {
@@ -2384,33 +2706,23 @@ impl App {
                 if let Some((_, h @ (Hit::Hue | Hit::Shade | Hit::Weight), ..)) = self.pressed.filter(|h| h.0 == p.id) {
                     return self.slide_on(h, p.x, p.y);
                 }
-                // A stroke that starts inside a line with no verdict yet is
-                // writing, not a tap that wandered: while the press could
-                // still become either, keep its path, so once it moves like
-                // a stroke it can begin where the pointer came down. A tap
-                // that stays put still opens the line's feedback.
-                let ink = matches!(self.tool, Tool::Pen | Tool::Marker | Tool::Eraser)
-                    || (self.tool == Tool::Shape && self.shelf.kit.shape == Shape::Any);
-                // Rubbing is never a wandered tap, so an eraser (the pen's
-                // other end, its button, or the tool) erases a checked
-                // line even when the rub starts on its ink.
-                let erasing = match (p.kind, self.shelf.prefs.button) {
-                    (Kind::Eraser, _) | (Kind::Button, Button::Erase) => true,
-                    (Kind::Button, Button::Select | Button::Highlight) => false,
-                    _ => self.tool == Tool::Eraser,
-                };
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(q, l), _, _)) if id == p.id && (erasing || !self.line_judged(q, l)));
+                // A stroke that starts inside a line is writing, not a tap
+                // that wandered, whether or not the line has a verdict yet:
+                // the reader marks a line as soon as the hand pauses, and
+                // the next stroke of that line, or a correction to it, must
+                // still land. While the press could still become either,
+                // keep its path, so once it moves like a stroke it can begin
+                // where the pointer came down. A tap that stays put still
+                // opens the line's feedback.
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..), ..)) if id == p.id);
                 let on_print =
-                    matches!(self.pressed, Some((id, Hit::PrintLine(..), _, _)) if id == p.id);
-                let write = ink
-                    && !self.reading
-                    && (p.kind != Kind::Finger || self.shelf.kit.finger)
-                    && (on_line || on_print);
+                    matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
+                let write = self.pointer_writes_ink(p.kind) && (on_line || on_print);
                 if write {
                     self.pressed_path.push([p.x, p.y]);
                 }
-                if self.pressed.is_some_and(|(id, _, x, y)| id == p.id && far(x, y, 18.0)) {
-                    let at = self.pressed.map(|(_, _, x, y)| (x, y));
+                if self.pressed.is_some_and(|(id, _, x, y, _)| id == p.id && far(x, y, 18.0)) {
+                    let at = self.pressed.map(|(_, _, x, y, _)| (x, y));
                     self.pressed = None;
                     self.dirty = true;
                     if write {
@@ -2419,6 +2731,12 @@ impl App {
                             start.x = x;
                             start.y = y;
                             self.begin(&start);
+                            if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
+                                self.dock.low = self.under_dock(start.x, start.y);
+                                if self.dock.low {
+                                    self.dock.tuck.go(1.0, self.now, 0.16);
+                                }
+                            }
                             for [x, y] in std::mem::take(&mut self.pressed_path) {
                                 let mut pt = *p;
                                 pt.x = x;
@@ -2432,8 +2750,15 @@ impl App {
                 if self.held.is_some_and(|(id, x, y, _)| id == p.id && far(x, y, 10.0)) {
                     self.held = None;
                 }
+                if self.handle_tip_drag(p) {
+                    return;
+                }
                 if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
+                    let was_low = self.dock.low;
                     self.dock.low |= self.under_dock(p.x, p.y);
+                    if self.dock.low && !was_low {
+                        self.dock.tuck.go(1.0, self.now, 0.16);
+                    }
                     self.extend(p);
                 } else if self.pressed.is_none_or(|h| h.0 != p.id) {
                     self.touch_move(p);
@@ -2441,10 +2766,25 @@ impl App {
             }
             Phase::Up => {
                 self.held = None;
+                let dragged_tip = self.tip_drag.is_some_and(|td| {
+                    td.id == p.id
+                        && (td.moved
+                            || (td.start_reveal.is_some()
+                                && td.from_card
+                                && self.pressed.is_none_or(|h| h.0 != p.id)))
+                });
+                if self.tip_drag.is_some_and(|td| td.id == p.id) {
+                    self.tip_drag = None;
+                }
+                if dragged_tip {
+                    self.pressed = None;
+                    self.touches = Touches::default();
+                    return;
+                }
                 if finger && self.pinch.is_some() {
                     self.pressed = None;
                     self.touch_up(p);
-                } else if let Some((_, h, ..)) = self.pressed.filter(|h| h.0 == p.id) {
+                } else if let Some((_, h, _, _, k)) = self.pressed.filter(|h| h.0 == p.id) {
                     self.pressed = None;
                     if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
                         // Consent controls require a single-finger tap.
@@ -2459,31 +2799,75 @@ impl App {
                         Hit::Weight => return self.shelf_changed(),
                         _ => {}
                     }
-                    self.tap(h);
+                    // This button already acted before the layout changed:
+                    // deliver its tap once, not again.
+                    if self.spent != Some(k) {
+                        self.spent = Some(k);
+                        self.tap(h);
+                    }
                 } else if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
                     self.extend(p);
-                    // Don't come back over what's being written.
-                    if self.chrome.to == 0.0 {
-                        self.dock.tuck.go(self.dock.low as u8 as f32, self.now, 0.22);
-                    }
+                    // Only tuck the bottom dock when the stroke actually ran under it.
+                    self.dock.tuck.go(self.dock.low as u8 as f32, self.now, 0.22);
                     self.end();
                 } else {
                     self.touch_up(p);
                 }
             }
             Phase::Cancel => {
+                // Scope cancellation to `p.id` so Android palm rejection
+                // (`ACTION_POINTER_UP | FLAG_CANCELED` on a palm finger)
+                // never aborts an active stylus stroke on another pointer ID.
                 self.dirty = true;
-                self.drop_plot();
-                self.pressed = None;
-                self.held = None;
-                self.touches = Touches::default();
-                self.pinch = None;
-                self.cancel();
+                if self.pressed.is_some_and(|h| h.0 == p.id) {
+                    self.pressed = None;
+                    self.pressed_path.clear();
+                }
+                if self.held.is_some_and(|h| h.0 == p.id) {
+                    self.held = None;
+                }
+                if self.tip_drag.is_some_and(|td| td.id == p.id) {
+                    self.tip_drag = None;
+                }
+                if let Some(pos) = self.touches.down.iter().position(|d| d.0 == p.id) {
+                    self.touches.down.remove(pos);
+                    let empty = self.touches.down.is_empty();
+                    if empty {
+                        self.touches = Touches::default();
+                    }
+                    if self.pinch.is_some_and(|pr| pr.ids.contains(&p.id)) {
+                        self.pinch = if empty {
+                            None
+                        } else {
+                            self.pinch.map(|pr| PinchRoom { claimed: false, drained: true, extra: 0.0, ..pr })
+                        };
+                    }
+                }
+                self.drop_plot_pointer(p.id);
+                if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
+                    self.cancel();
+                }
             }
         }
         if !finger {
             self.last_pen = self.now;
         }
+    }
+
+    /// True when a pointer of `kind` writes or erases ink on the page, matching
+    /// `App::begin`'s tool resolution (including stylus eraser/button overrides).
+    fn pointer_writes_ink(&self, kind: Kind) -> bool {
+        if self.reading || (kind == Kind::Finger && !self.shelf.kit.finger) {
+            return false;
+        }
+        let tool = match (kind, self.shelf.prefs.button) {
+            (Kind::Eraser, _) | (Kind::Button, crate::settings::Button::Erase) => Tool::Eraser,
+            (Kind::Button, crate::settings::Button::Select) => Tool::Lasso,
+            (Kind::Button, crate::settings::Button::Highlight) => Tool::Marker,
+            _ => self.tool,
+        };
+        matches!(tool, Tool::Pen | Tool::Marker | Tool::Eraser)
+            || (tool == Tool::Shape && self.shelf.kit.shape == Shape::Any)
     }
 
     fn down(&mut self, p: &Pointer) {
@@ -2496,17 +2880,49 @@ impl App {
         self.fling = None;
         self.pressed_path.clear();
         self.dirty = true;
-        let hit = self.hits.iter().rev().find(|(a, _)| a.has(p.x, p.y)).map(|(_, h)| *h);
-        if let Some(h) = hit {
+        let hit = self.hits.iter().enumerate().rev().find(|(_, (a, _))| a.has(p.x, p.y)).map(|(k, (_, h))| (k, *h));
+        if let Some((k, h)) = hit {
             self.menu_at = [p.x, p.y];
-            self.pressed = Some((p.id, h, p.x, p.y));
+            // Two taps on one button can be queued before the next frame.
+            // The layout has not changed, but the button has already acted;
+            // the press still starts so a hold on it can open its menu.
+            self.pressed = Some((p.id, h, p.x, p.y, k));
             if matches!(h, Hit::Hue | Hit::Shade | Hit::Weight) {
                 return self.slide_on(h, p.x, p.y);
             }
             if matches!(h, Hit::Card(_) | Hit::Section(Section::Folder(_)) | Hit::GoPage(_)) {
                 self.held = Some((p.id, p.x, p.y, self.now));
             }
-            // Dragging a card or a page scrolls the list it's in.
+            if let Hit::LiveStep(q, l) | Hit::LiveTipGhost(q, l) | Hit::LiveTipCard(q, l) = h {
+                // Only start a tip drag from the ink row itself when the
+                // pointer is not writing or erasing ink, so a pen/eraser
+                // stroke starting on a wrong line still writes or erases.
+                let on_ink_writing = matches!(h, Hit::LiveStep(..)) && self.pointer_writes_ink(p.kind);
+                let is_wrong = !on_ink_writing
+                    && self.note().is_some_and(|n| {
+                        n.lines(q).get(l).is_some_and(|line| line.state == State::Wrong)
+                    });
+                if is_wrong {
+                    let start_reveal = self
+                        .live_tip
+                        .as_ref()
+                        .filter(|t| t.q == q && t.line == l && self.hint_open.to == 1.0)
+                        .map(|t| t.reveal);
+                    self.tip_drag = Some(TipDrag {
+                        id: p.id,
+                        q,
+                        line: l,
+                        start_y: p.y,
+                        start_reveal,
+                        from_card: matches!(h, Hit::LiveTipCard(..) | Hit::LiveTipGhost(..)),
+                        moved: false,
+                        advanced: false,
+                        closed: false,
+                    });
+                }
+            }
+            // Always register the finger with `touch_down` so a second finger
+            // arriving over a wrong step still starts a two-finger pinch/zoom.
             if finger || self.note().is_none() {
                 self.touch_down(p);
             }
@@ -2599,19 +3015,34 @@ impl App {
         if !matches!(h, Hit::Chrome | Hit::Save | Hit::Dismiss | Hit::Words(_) | Hit::Bold | Hit::Color(_) | Hit::Style(_) | Hit::Ink(_)) {
             self.stop_typing(true);
         }
-        self.tap_library(h);
-        self.tap_settings(h);
-        self.tap_note(h, menu);
-        // "Select notes" and "Select all" set the selection on purpose.
-        if h != Hit::SelectNone && h != Hit::PickAll {
-            self.keep_picked_visible();
+        if h == Hit::Scan {
+            // One tap, one camera request. From the library the photo starts
+            // a note; inside one it joins that note.
+            if !matches!(self.screen, Screen::Note(_)) {
+                self.new_note();
+            }
+            self.scan();
+        } else {
+            self.tap_library(h);
+            self.tap_settings(h);
+            self.tap_note(h, menu);
         }
+        self.keep_picked_visible();
     }
     fn keep_picked_visible(&mut self) {
-        let Some(mut picked) = self.picked.take() else { return };
+        // A fresh bar is shown once; the next tap filters or closes it.
+        if !self.picked.active || std::mem::take(&mut self.picked.fresh) {
+            return;
+        }
         let needle = (!self.search.trim().is_empty()).then(|| self.search.trim().to_lowercase());
-        picked.retain(|&i| self.matches_view(i, needle.as_deref()));
-        self.picked = (!picked.is_empty()).then_some(picked);
+        let mut notes = std::mem::take(&mut self.picked.notes);
+        notes.retain(|&i| self.matches_view(i, needle.as_deref()));
+        self.picked = Picked { active: !notes.is_empty(), notes, fresh: false };
+    }
+
+    /// Whether the star action will star the picked notes.
+    pub(crate) fn star_picked_on(&self) -> bool {
+        self.picked.notes.iter().any(|&i| !self.notes[i].starred)
     }
 
     fn tap_library(&mut self, h: Hit) {
@@ -2621,13 +3052,13 @@ impl App {
                 if self.w < ROOMY {
                     self.slide_drawer(false);
                 }
-                (self.section, self.scroll_y, self.picked) = (s, 0.0, None);
+                (self.section, self.scroll_y, self.picked) = (s, 0.0, Picked::default());
                 self.tag = None;
             }
             Hit::Tag(i) => {
                 if self.w < ROOMY { self.slide_drawer(false); }
                 self.tag = self.tags().get(i).cloned();
-                (self.section, self.scroll_y, self.picked) = (Section::Tag, 0.0, None);
+                (self.section, self.scroll_y, self.picked) = (Section::Tag, 0.0, Picked::default());
             }
             Hit::NewFolder => self.type_into(Field::NewFolder(None), String::new()),
             Hit::SubFolder(i) => self.type_into(Field::NewFolder(Some(self.shelf.folders[i].id)), String::new()),
@@ -2637,6 +3068,9 @@ impl App {
             }
             Hit::RenameFolder(i) => self.type_into(Field::FolderName(i), self.shelf.folders[i].name.clone()),
             Hit::DropFolder(i) => {
+                if i >= self.shelf.folders.len() {
+                    return;
+                }
                 let f = self.shelf.folders.remove(i);
                 self.shelf.folders.iter_mut().filter(|o| o.parent == Some(f.id)).for_each(|o| o.parent = f.parent);
                 for k in 0..self.notes.len() {
@@ -2658,18 +3092,16 @@ impl App {
                 }
                 self.shelf_changed();
             }
-            Hit::Card(i) => match &mut self.picked {
-                Some(p) => match p.iter().position(|&k| k == i) {
-                    Some(at) => {
-                        p.remove(at);
-                    }
-                    None => p.push(i),
-                },
-                None if self.section == Section::Trash => self.menu = Some(Menu::Note(i)),
-                None => self.visit(i),
+            Hit::Card(i) if self.picked.active => match self.picked.notes.iter().position(|&k| k == i) {
+                Some(at) => {
+                    self.picked.notes.remove(at);
+                }
+                None => self.picked.notes.push(i),
             },
-            Hit::SelectNone => self.picked = Some(Vec::new()),
-            Hit::PickAll => self.picked = Some(self.shown()),
+            Hit::Card(i) if self.section == Section::Trash => self.menu = Some(Menu::Note(i)),
+            Hit::Card(i) => self.visit(i),
+            Hit::SelectNone => self.picked = Picked { active: true, notes: Vec::new(), fresh: true },
+            Hit::PickAll => self.picked = Picked { active: true, notes: self.shown(), fresh: true },
             Hit::Tags(i) => {
                 let t: Vec<String> = self.notes[i].tags.iter().map(|t| format!("#{t}")).collect();
                 self.type_into(Field::Tags(i), t.join(" "));
@@ -2679,32 +3111,20 @@ impl App {
             Hit::Sure(s) => self.sure = Some(s),
             Hit::New if self.can.pdfs || self.can.camera => self.menu = Some(Menu::New),
             Hit::New | Hit::BlankNote => self.new_note(),
-            Hit::Scan => {
-                self.new_note();
-                self.scan();
-            }
-            Hit::Select(i) => self.picked = Some(vec![i]),
-            Hit::DoneSelecting => self.picked = None,
+            Hit::Select(i) => self.picked = Picked { active: true, notes: vec![i], fresh: false },
+            Hit::DoneSelecting => self.picked = Picked::default(),
             Hit::StarPicked => {
-                let p = self.picked.take().unwrap_or_default();
-                let on = p.iter().any(|&i| !self.notes[i].starred);
-                for i in p {
+                let on = self.star_picked_on();
+                for i in std::mem::take(&mut self.picked).notes {
                     self.notes[i].starred = on;
                     self.touch(i);
                 }
             }
             Hit::MovePicked => self.menu = Some(Menu::Move),
-            Hit::TrashPicked => {
-                if self.section == Section::Trash {
-                    self.sure = Some(Sure::DestroyPicked);
-                } else {
-                    for i in self.picked.take().unwrap_or_default() {
-                        self.trash(i);
-                    }
-                }
-            }
+            Hit::TrashPicked if self.section == Section::Trash => self.sure = Some(Sure::DestroyPicked),
+            Hit::TrashPicked => std::mem::take(&mut self.picked).notes.into_iter().for_each(|i| self.trash(i)),
             Hit::DestroyPicked => {
-                let picked = self.picked.take().unwrap_or_default();
+                let picked = std::mem::take(&mut self.picked).notes;
                 self.destroy_all(picked);
             }
             Hit::EmptyTrash => {
@@ -2743,14 +3163,14 @@ impl App {
             Hit::Destroy(i) => self.destroy(i),
             Hit::MoveNote(i) => {
                 if self.note().is_none() {
-                    self.picked = Some(vec![i]);
+                    self.picked = Picked { active: true, notes: vec![i], fresh: false };
                 }
                 self.menu = Some(Menu::Move);
             }
             Hit::MoveTo(f) => {
                 let moving = match self.screen {
                     Screen::Note(i) => vec![i],
-                    _ => self.picked.take().unwrap_or_default(),
+                    _ => std::mem::take(&mut self.picked).notes,
                 };
                 for i in moving {
                     self.notes[i].folder = f;
@@ -2764,8 +3184,8 @@ impl App {
     fn tap_note(&mut self, h: Hit, menu: Option<Menu>) {
         let kit = &mut self.shelf.kit;
         match h {
-            Hit::Nib(n) => kit.nib = n,
-            Hit::Size(s) => kit.sizes[kit.nib as usize] = s,
+            Hit::Nib(n) if n != Nib::Marker => kit.nib = n,
+            Hit::Size(s) => kit.sizes[kit.nib as usize % 4] = s,
             Hit::Marker(m) => kit.marker = MARKERS[m as usize],
             Hit::MarkerSize(s) => kit.marker_size = s,
             Hit::Straight(on) => kit.straight = on,
@@ -2779,11 +3199,12 @@ impl App {
             Hit::Ink(c) => self.use_color(c),
             Hit::UsePen(k) => {
                 if let Some(p) = self.shelf.prefs.pens.get(k as usize) {
-                    (kit.nib, kit.color) = (p.nib, p.color);
+                    let nib = if p.nib == Nib::Marker { Nib::Ball } else { p.nib };
+                    (kit.nib, kit.color) = (nib, p.color);
                     if !App::is_quick(p.color) {
                         kit.extra = p.color;
                     }
-                    kit.sizes[p.nib as usize % 4] = p.size;
+                    kit.sizes[nib as usize % 4] = p.size.min(SIZES.len() as u8 - 1);
                     self.tool = Tool::Pen;
                 }
             }
@@ -2903,15 +3324,26 @@ impl App {
             }
             Hit::LiveStep(q, l) => {
                 if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) && self.hint_open.to == 1.0 {
-                    self.hint_open.go(0.0, self.now, 0.25);
+                    self.dismiss_live_tip(q, l);
                 } else {
                     self.open_live_tip(q, l);
                 }
             }
+            Hit::LiveTipGhost(q, l) => {
+                if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == q && t.line == l) {
+                    if tip.reveal < TipReveal::Answer {
+                        tip.reveal = TipReveal::Answer;
+                        self.dirty = true;
+                    }
+                }
+            }
+            Hit::LiveTipCard(_, _) => {}
             Hit::Word(k, para) => {
                 if self.typing.is_some() {
                     self.stop_typing(true);
                 }
+                let Some(item) = self.notes[i].items().get(k) else { return };
+                let (bounds, body) = (item.bounds, item.body.clone());
                 let open = self.word_hint.as_ref().is_some_and(|h| h.item == k && h.para == para);
                 if open {
                     // The card is in the way: put it out and edit at the end
@@ -2920,8 +3352,8 @@ impl App {
                     self.word_hint = None;
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.tool = Tool::Words;
-                    let b = self.notes[i].items()[k].bounds;
-                    let Body::Words { text, .. } = &self.notes[i].items()[k].body else { return };
+                    let b = bounds;
+                    let Body::Words { text, .. } = body else { return };
                     let start: usize = text.split('\n').take(para).map(|p| p.chars().count() + 1).sum();
                     let end = text.split('\n').nth(para).map_or(0, |p| p.chars().count());
                     let caret = (start + end).min(text.chars().count());
@@ -2980,8 +3412,10 @@ impl App {
                 }
             }),
             Hit::StarPage(p) => {
-                self.notes[i].pages[p].starred ^= true;
-                self.touch(i);
+                if let Some(page) = self.notes[i].pages.get_mut(p) {
+                    page.starred ^= true;
+                    self.touch(i);
+                }
             }
             Hit::Dropper => {
                 self.dropper = true;
@@ -3005,21 +3439,21 @@ impl App {
                 self.asks.push(Ask::Camera(id));
             }
             Hit::Pdf => self.import_pdf(),
-            Hit::Scan => self.scan(),
             Hit::Export | Hit::Share | Hit::Print | Hit::SavePicture => self.export(i, h),
             Hit::Record => {
                 self.stop_playing();
                 let id = self.new_id();
-                self.recording = Some((id, self.now));
+                self.recording = Some((id, None));
                 self.asks.push(Ask::Record(id));
             }
             Hit::StopRecording => self.stop_recording(),
             Hit::Clip(k) => {
+                let Some(clip) = self.notes[i].clips.get(k).map(|c| c.id) else { return };
                 let same = self.playing.is_some_and(|p| p.0 == k);
                 self.stop_playing();
                 if !same {
                     self.playing = Some((k, self.now));
-                    self.asks.push(Ask::Play(self.notes[i].clips[k].id));
+                    self.asks.push(Ask::Play(clip));
                 }
             }
             Hit::DropClip(k) => self.sure = Some(Sure::DropClip(i, k)),
@@ -3029,8 +3463,11 @@ impl App {
                 let n = &mut self.notes[i];
                 n.clips.remove(k);
                 n.items_mut().iter_mut().filter(|i| i.heard.is_some_and(|h| h.0 == c.id)).for_each(|i| i.heard = None);
-                if let Some(dir) = &self.store {
-                    let _ = std::fs::remove_file(dir.join(format!("clip-{}.m4a", c.id)));
+                let shared = self.notes.iter().any(|o| o.clips.iter().any(|x| x.id == c.id));
+                if !shared {
+                    if let Some(dir) = &self.store {
+                        store::discard_clip(dir, c.id);
+                    }
                 }
                 if self.notes[i].clips.is_empty() {
                     self.menu = None;
@@ -3111,32 +3548,134 @@ impl App {
         self.touch(i);
     }
 
+    fn clipboard_pictures(&self) -> Vec<Id> {
+        self.clipboard
+            .iter()
+            .filter_map(|i| if let Body::Picture(id) = i.body { Some(id) } else { None })
+            .collect()
+    }
+
     fn destroy(&mut self, i: usize) {
+        if i >= self.notes.len() {
+            return;
+        }
         let n = self.notes.remove(i);
         if let Some(dir) = &self.store {
-            if !store::remove(dir, &n, &self.notes) {
+            let extra = self.clipboard_pictures();
+            if !store::remove_with_extra(dir, &n, &self.notes, &extra) {
                 self.notes.insert(i, n);
                 return self.say("Couldn't delete that note.");
             }
         }
+        if self.came == Some(n.id) {
+            self.came = None;
+        }
         if self.shelf.ignored.remove(&n.id).is_some() {
             self.shelf_changed();
         }
-        self.picked = None;
+        self.names.borrow_mut().remove(&n.id);
+        self.read.forget_note(n.id);
+        self.picked = Picked::default();
     }
 
-    /// Destroys notes from the highest index down, so each removal keeps the rest valid.
+    /// Destroys a batch of notes in one pass so shared assets and clips are
+    /// scanned at most once across the remaining library.
     fn destroy_all(&mut self, mut ids: Vec<usize>) {
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        ids.into_iter().for_each(|i| self.destroy(i));
+        ids.retain(|&i| i < self.notes.len());
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        if ids.len() == 1 {
+            self.destroy(ids[0]);
+            return;
+        }
+        let doomed_set: std::collections::HashSet<usize> = ids.iter().copied().collect();
+        let mut kept_notes = Vec::with_capacity(self.notes.len() - ids.len());
+        let mut kept_idx = Vec::with_capacity(self.notes.len() - ids.len());
+        let mut doomed_notes = Vec::with_capacity(ids.len());
+        let mut doomed_idx = Vec::with_capacity(ids.len());
+        for (idx, note) in self.notes.drain(..).enumerate() {
+            if doomed_set.contains(&idx) {
+                doomed_idx.push(idx);
+                doomed_notes.push(note);
+            } else {
+                kept_idx.push(idx);
+                kept_notes.push(note);
+            }
+        }
+        let removed = if let Some(dir) = &self.store {
+            let extra = self.clipboard_pictures();
+            store::remove_many(dir, &doomed_notes, &kept_notes, &extra)
+        } else {
+            vec![true; doomed_notes.len()]
+        };
+        let mut failed = false;
+        let mut ignored_changed = false;
+        let mut survivors: Vec<(usize, Note)> = kept_idx.into_iter().zip(kept_notes).collect();
+        for ((idx, n), ok) in doomed_idx.into_iter().zip(doomed_notes).zip(removed) {
+            if ok {
+                if self.came == Some(n.id) {
+                    self.came = None;
+                }
+                if self.shelf.ignored.remove(&n.id).is_some() {
+                    ignored_changed = true;
+                }
+                self.names.borrow_mut().remove(&n.id);
+                self.read.forget_note(n.id);
+            } else {
+                failed = true;
+                survivors.push((idx, n));
+            }
+        }
+        survivors.sort_unstable_by_key(|(idx, _)| *idx);
+        self.notes = survivors.into_iter().map(|(_, n)| n).collect();
+        if ignored_changed {
+            self.shelf_changed();
+        }
+        if failed {
+            self.say("Couldn't delete that note.");
+        }
+        self.picked = Picked::default();
     }
 
     /// The notes on screen, in order.
     pub fn shown(&self) -> Vec<usize> {
+        self.shown_and_counts(false).0
+    }
+
+    /// Picks the page's notes and, when the drawer is visible, tallies every
+    /// drawer count in the same pass over `self.notes`. Also reports whether
+    /// any live note still carries the active tag when `self.section == Section::Tag`.
+    pub(crate) fn shown_and_counts(&self, drawer: bool) -> (Vec<usize>, DrawerCounts, bool) {
         let searching = !self.search.trim().is_empty();
         // The needle is lowered once for the whole scan, not once per note.
         let needle = searching.then(|| self.search.trim().to_lowercase());
-        let mut v: Vec<usize> = (0..self.notes.len()).filter(|&i| self.matches_view(i, needle.as_deref())).collect();
+        let mut tally = Tally::default();
+        let mut tag_live = false;
+        let mut v = Vec::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            if drawer {
+                tally.add(i, n);
+                #[cfg(test)]
+                self.scanned.set(self.scanned.get() + 1);
+            }
+            let here = match self.section {
+                Section::All => n.trashed.is_none(),
+                Section::Starred => n.trashed.is_none() && n.starred,
+                Section::Folder(f) => n.trashed.is_none() && n.folder.is_some_and(|o| self.inside(o, f)),
+                Section::Tag => {
+                    let wears = n.trashed.is_none() && self.tag.as_ref().is_some_and(|t| n.tags.contains(t));
+                    tag_live |= wears;
+                    wears
+                }
+                Section::Trash => n.trashed.is_some(),
+            };
+            if here && needle.as_deref().is_none_or(|w| n.mentions(w)) {
+                v.push(i);
+            }
+        }
         match self.shelf.sort {
             Sort::Name => v.sort_by_cached_key(|&i| self.sort_name(i)),
             Sort::Edited => v.sort_by_key(|&i| std::cmp::Reverse((self.notes[i].edited, self.notes[i].id))),
@@ -3148,7 +3687,7 @@ impl App {
         if self.shelf.prefs.stars_first {
             v.sort_by_key(|&i| !self.notes[i].starred);
         }
-        v
+        (v, tally.finish(), tag_live)
     }
 
     fn matches_view(&self, i: usize, needle: Option<&str>) -> bool {
@@ -3202,10 +3741,23 @@ impl App {
     pub(crate) fn tree(&self) -> Vec<(usize, usize)> {
         let all = &self.shelf.folders;
         let mut out = Vec::new();
-        let mut todo: Vec<(usize, usize)> = (0..all.len()).rev().filter(|&i| all[i].parent.is_none_or(|p| all.iter().all(|o| o.id != p))).map(|i| (0, i)).collect();
+        let mut seen = std::collections::HashSet::with_capacity(all.len());
+        let mut todo: Vec<(usize, usize)> = (0..all.len())
+            .rev()
+            .filter(|&i| all[i].parent.is_none_or(|p| all.iter().all(|o| o.id != p)))
+            .map(|i| (0, i))
+            .collect();
         while let Some((deep, i)) = todo.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
             out.push((deep, i));
-            todo.extend((0..all.len()).rev().filter(|&k| all[k].parent == Some(all[i].id)).map(|k| (deep + 1, k)));
+            todo.extend(
+                (0..all.len())
+                    .rev()
+                    .filter(|&k| !seen.contains(&k) && all[k].parent == Some(all[i].id))
+                    .map(|k| (deep + 1, k)),
+            );
         }
         out
     }
@@ -3222,12 +3774,18 @@ impl App {
     /// Clears out what has been in the trash too long.
     fn sweep(&mut self) {
         let keep = self.shelf.prefs.keep as u64 * 86400;
-        let old = |n: &Note| keep > 0 && n.trashed.is_some_and(|t| t + keep < store::now());
-        for i in (0..self.notes.len()).rev() {
-            if old(&self.notes[i]) {
-                self.destroy(i);
-            }
+        if keep == 0 {
+            return;
         }
+        let now = store::now();
+        let doomed: Vec<usize> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.trashed.is_some_and(|t| t.saturating_add(keep) < now))
+            .map(|(i, _)| i)
+            .collect();
+        self.destroy_all(doomed);
     }
 
     /// Saves before going out of view. Back in view, locked notes may shut.
@@ -3241,7 +3799,7 @@ impl App {
         if !long {
             return;
         }
-        if self.came.is_some_and(|i| self.notes[i].locked) {
+        if self.came.is_some_and(|id| self.notes.iter().find(|n| n.id == id).is_none_or(|n| n.locked)) {
             self.came = None;
         }
         if self.note().is_some_and(|n| n.locked) {
@@ -3489,8 +4047,23 @@ impl App {
         self.notes[i].arrange(&order);
         self.aid = Aid::default();
         self.selection = None;
+        // Every page move renumbers the questions it touched. Close the
+        // panels and hints pinned to a question number rather than leave
+        // one showing the question that now holds that number.
+        self.focus = None;
+        self.faded = None;
+        self.focus_fade = Ease::at(0.0);
+        self.hint = None;
+        self.word_hint = None;
+        self.live_tip = None;
+        self.tip_shown = None;
+        self.tip_drag = None;
+        self.wrong_span_cache.1.clear();
         self.premise_pick = None;
+        self.hint_open = Ease::at(0.0);
         self.ink_changed();
+        // Pages that went away take their room with them.
+        self.clamp();
     }
 
     /// A picture the person chose is now in the notes folder.
@@ -3675,7 +4248,7 @@ impl App {
         };
         // Still called what it was called when it was made.
         let fresh = { let n = &self.notes[i].name; n.starts_with("Untitled") || n.starts_with(&store::date(self.notes[i].made)) };
-        let blank = { let n = &self.notes[i]; n.live_items().next().is_none() && n.alive().next().is_none() && n.pages.iter().all(|p| p.back.is_none()) };
+        let blank = { let n = &self.notes[i]; n.live_items().next().is_none() && n.alive().all(|q| n.questions[q].auto) && n.pages.iter().all(|p| p.back.is_none()) };
         let order: Vec<Option<usize>> = (0..self.notes[i].pages.len()).map(Some).chain(vec![None; count as usize]).collect();
         if self.screen == Screen::Note(i) {
             self.stop_typing(true);
@@ -3827,7 +4400,8 @@ impl App {
                     n => format!("Brought back {n} notes"),
                 });
             }
-            Err(_) => self.say("That isn't a SmartNotes backup"),
+            Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
+            Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
         let _ = std::fs::remove_dir_all(from);
         self.measure();
@@ -3860,14 +4434,37 @@ impl App {
     fn stop_recording(&mut self) {
         let Some((id, since)) = self.recording.take() else { return };
         self.asks.push(Ask::StopRecording);
-        if let Screen::Note(i) = self.screen {
+        if let (Screen::Note(i), Some(since)) = (self.screen, since) {
             self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
             self.touch(i);
         }
     }
 
-    /// The microphone isn't available.
-    pub fn recording_failed(&mut self) {
+    /// The shell stopped an active recording itself (for example when the
+    /// Android activity went into `onStop`), finalizing the clip on disk.
+    pub fn recording_stopped(&mut self) {
+        let Some((id, since)) = self.recording.take() else { return };
+        if let (Screen::Note(i), Some(since)) = (self.screen, since) {
+            self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
+            self.touch(i);
+        }
+        self.dirty = true;
+    }
+
+    /// The recorder really started, after any permission or setup wait.
+    pub fn recording_started(&mut self, id: Id, at: f64) {
+        if self.recording.is_some_and(|(r, _)| r == id) {
+            self.recording = Some((id, Some(at)));
+            self.dirty = true;
+        }
+    }
+
+    /// The microphone isn't available. A late answer about an earlier
+    /// recording says nothing about the one running now.
+    pub fn recording_failed(&mut self, id: Id) {
+        if self.recording.is_none_or(|(r, _)| r != id) {
+            return;
+        }
         self.recording = None;
         self.say("SmartNotes needs the microphone to record");
     }
@@ -3889,26 +4486,55 @@ impl App {
     // ---- undo ----
 
     pub fn undo(&mut self) {
+        self.live_ribbon = None;
         self.step(false);
     }
 
     pub fn redo(&mut self) {
+        self.live_ribbon = None;
         self.step(true);
     }
 
     /// Undoes the last step, or redoes the next one.
     fn step(&mut self, forward: bool) {
+        self.cancel();
+        self.cancel_aid();
+        self.tip_drag = None;
         self.selection = None;
-        self.aid.forget();
         // A completion mark is metadata, not ink: undoing it must not throw
         // away the checker's marks on every other line. The typeset choice
         // is the same kind of mark, and needs the ink redrawn either way.
-        let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
-        let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
-        let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+        let (mark, frame, touches_typing) = {
+            let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
+            let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
+            let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let touches_typing = match (&self.typing, undo) {
+                (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
+                    Undo::Flip(ids) => ids.contains(k),
+                    Undo::Swap(old) => old.iter().any(|(i, _)| i == k),
+                    Undo::All(_) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            (mark, frame, touches_typing)
+        };
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
+        }
+        // An undo can take away or alter the item a text box is editing, so
+        // the box is closed rather than left holding stale `was`/text state.
+        if let Some(Typing { field: Field::Words(k, _), .. }) = &self.typing {
+            let k = *k;
+            let kept = !touches_typing
+                && self.note().is_some_and(|n| matches!(n.items().get(k), Some(i) if i.alive && matches!(i.body, Body::Words { .. })));
+            if !kept {
+                self.typing = None;
+                self.aid.equation = false;
+                self.asks.push(Ask::Keyboard(Keys::Off));
+                self.dirty = true;
+            }
         }
         if mark {
             self.ink_stale = true;
@@ -3930,10 +4556,16 @@ impl App {
     /// The system back button. False means the app should close.
     pub fn back(&mut self) -> bool {
         self.dirty = true;
+        if self.live.is_some() {
+            self.cancel();
+            self.cancel_aid();
+            return true;
+        }
+        self.cancel_aid();
         if self.pad.take().is_some() || self.sure.take().is_some() {
         } else if self.typing.is_some() {
             self.stop_typing(false);
-        } else if self.menu.take().is_some() || self.selection.take().is_some() || self.picked.take().is_some() {
+        } else if self.menu.take().is_some() || self.selection.take().is_some() || std::mem::take(&mut self.picked).active {
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
@@ -3998,6 +4630,48 @@ impl App {
         self.refresh_word_hint();
     }
 
+    /// How many proved steps the focused question has left, for the quiet
+    /// dot cue: None when there is no plan the checker proves end to end.
+    /// Cached by ink and verdict revision, so drawing a settled page does
+    /// no checker work and schedules no wake.
+    pub(crate) fn steps_left(&mut self, q: usize) -> Option<usize> {
+        let Screen::Note(i) = self.screen else { return None };
+        let (rev, states) = (self.notes[i].rev(), self.notes[i].states_rev());
+        if let Some((cq, cr, cs, left)) = self.steps_cue {
+            if cq == q && cr == rev && cs == states {
+                return left;
+            }
+        }
+        let left = self.plan_left(q);
+        self.steps_cue = Some((q, rev, states, left));
+        left
+    }
+
+    /// The plan behind the cue, or None. Only a question whose written lines
+    /// are all proved (its premise included) has one; the plan itself is
+    /// checked step by step in `crate::steps`.
+    fn plan_left(&self, q: usize) -> Option<usize> {
+        let Screen::Note(i) = self.screen else { return None };
+        let n = &self.notes[i];
+        if n.questions.get(q).is_none_or(|question| !question.alive) {
+            return None;
+        }
+        let states = n.line_states().get(&q)?;
+        let texts = n.line_texts.get(&q)?;
+        if texts.is_empty() || states.len() != texts.len() {
+            return None;
+        }
+        // Every written line must be proved; the premise is the given.
+        let proved = states
+            .iter()
+            .all(|state| matches!(state, LineState::Premise) || crate::model::verdict(state) == State::Right);
+        if !proved {
+            return None;
+        }
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        crate::steps::steps_left(&texts)
+    }
+
     fn open_hint(&mut self, q: usize, l: usize) {
         if self.note().is_none_or(|n| n.questions.get(q).is_none_or(|q| q.script.is_none())) {
             return;
@@ -4016,14 +4690,152 @@ impl App {
         }
         let Some(line) = self.notes[i].lines(q).get(l).copied() else { return };
         let frame = self.notes[i].questions[q].frame;
-        let (message, answer) = self.live_message(i, q, l);
+        let fb = self.live_feedback(i, q, l);
         let x = line.left.max(frame.x + 16.0);
         let w = (frame.right() - x - 24.0).max(180.0);
+        // Adaptively attach an already-cached AI explanation (zero network call).
+        let cached_explain = self
+            .explain_context_for(i, q, l)
+            .filter(|_| self.explainer.has_key())
+            .and_then(|ctx| self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).map(str::to_string))
+            .map(ExplainUi::Done);
         self.hint = None;
         self.word_hint = None;
-        self.live_tip = Some(LiveTip { q, line: l, bottom: line.bottom, x, w, message, answer, explain: None });
+        self.tip_shown = None;
+        self.live_tip = Some(LiveTip {
+            q,
+            line: l,
+            bottom: line.bottom,
+            x,
+            w,
+            message: fb.message,
+            answer: fb.answer,
+            wrong_text: fb.wrong_text,
+            wrong_span: fb.wrong_span,
+            ghost_text: fb.ghost_text,
+            ghost_changed: fb.ghost_changed,
+            final_answer: fb.final_answer,
+            reveal: TipReveal::Issue,
+            explain: cached_explain,
+        });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// Closes an open live tip and records its dismissal so adaptive auto-open
+    /// won't pop the same mistake right back up until the line is edited.
+    fn dismiss_live_tip(&mut self, q: usize, l: usize) {
+        let Screen::Note(i) = self.screen else { return };
+        if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) {
+            if let Some(note) = self.notes.get(i) {
+                if let Some(text) = note.line_texts.get(&q).and_then(|ts| ts.get(l)) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        self.dismissed_tips.insert((note.id, q, l, trimmed.to_string()));
+                    }
+                }
+            }
+            self.hint_open.go(0.0, self.now, 0.25);
+            self.dirty = true;
+        }
+    }
+
+    /// Advances or closes a wrong-step tip during a single-finger/mouse drag.
+    /// - Drag down on closed/Issue -> Equation (proved corrected equation).
+    /// - Drag down on Equation (especially the equation row) -> Answer.
+    /// - Drag up anywhere on an open tip -> close immediately.
+    fn handle_tip_drag(&mut self, p: &Pointer) -> bool {
+        if self.pinch.is_some() || self.touches.down.len() > 1 {
+            self.tip_drag = None;
+            return false;
+        }
+        let Some(mut td) = self.tip_drag.filter(|td| td.id == p.id) else {
+            return false;
+        };
+        if td.closed {
+            return true;
+        }
+        let dy = p.y - td.start_y;
+        const DRAG_UP_CLOSE: f32 = -22.0;
+        const DRAG_DOWN_EXPAND: f32 = 26.0;
+        if dy <= DRAG_UP_CLOSE && td.start_reveal.is_some() {
+            td.moved = true;
+            td.closed = true;
+            self.pressed = None;
+            self.held = None;
+            self.tip_drag = Some(td);
+            self.dismiss_live_tip(td.q, td.line);
+            return true;
+        }
+        if dy >= DRAG_DOWN_EXPAND && !td.advanced {
+            td.moved = true;
+            td.advanced = true;
+            self.pressed = None;
+            self.held = None;
+            let next = match td.start_reveal {
+                None => {
+                    self.open_live_tip(td.q, td.line);
+                    TipReveal::Equation
+                }
+                Some(TipReveal::Issue) => TipReveal::Equation,
+                Some(TipReveal::Equation) => TipReveal::Answer,
+                Some(TipReveal::Answer) => TipReveal::Answer,
+            };
+            if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == td.q && t.line == td.line) {
+                let target = if next == TipReveal::Equation
+                    && tip.ghost_text.is_none()
+                    && (tip.final_answer.is_some() || tip.answer.is_some())
+                {
+                    TipReveal::Answer
+                } else {
+                    next
+                };
+                if target > tip.reveal {
+                    tip.reveal = target;
+                    self.dirty = true;
+                }
+            }
+            td.start_y = p.y;
+            self.tip_drag = Some(td);
+            return true;
+        }
+        // Consume vertical drag motion inside an open tip card/equation row so
+        // dragging up to close or down to expand never scrolls the canvas
+        // underneath even after `self.pressed` clears at 18px.
+        td.moved || (td.start_reveal.is_some() && td.from_card)
+    }
+
+    /// Adaptively opens the local wrong-step explanation for the newest
+    /// un-dismissed root `Wrong` line in question `q` (never carried or grey,
+    /// and never while actively drawing/typing/browsing a menu).
+    fn maybe_auto_open_live_tip(&mut self, q: usize) {
+        if self.reading
+            || self.live.is_some()
+            || self.typing.is_some()
+            || self.menu.is_some()
+            || self.sure.is_some()
+            || self.pad.is_some()
+        {
+            return;
+        }
+        let Screen::Note(i) = self.screen else { return };
+        let Some(note) = self.notes.get(i) else { return };
+        if note.questions.get(q).is_none_or(|qq| !qq.alive || qq.script.is_some()) {
+            return;
+        }
+        let note_id = note.id;
+        let Some(states) = note.line_states().get(&q) else { return };
+        let texts = note.line_texts.get(&q);
+        let target = (0..states.len()).rev().find(|&l| {
+            if !matches!(states.get(l), Some(LineState::Wrong { .. })) {
+                return false;
+            }
+            let text = texts.and_then(|t| t.get(l)).map(String::as_str).unwrap_or("").trim();
+            !text.is_empty() && !self.dismissed_tips.contains(&(note_id, q, l, text.to_string()))
+        });
+        if let Some(l) = target {
+            self.open_live_tip(q, l);
+        }
     }
 
     // ---- online explanations of a proven-wrong step ----
@@ -4109,6 +4921,25 @@ impl App {
     }
 
     /// What the AI page shows for the address field.
+    /// Fill the address and model fields from a free preset. Like typing
+    /// them, this is only a draft until Save, and a new origin still drops
+    /// a saved key there.
+    pub(crate) fn pick_explainer_preset(&mut self, k: u8) {
+        let Some(p) = explainer::FREE_PRESETS.get(k as usize) else { return };
+        self.explain_endpoint = Some(p.base_url.to_string());
+        self.explain_model = Some(p.model.to_string());
+        self.explainer_error.clear();
+        self.say(&format!("{} filled in. Add your free key from {}, then save.", p.name, p.name));
+        self.dirty = true;
+    }
+
+    /// The free preset the shown address and model match, if any.
+    pub(crate) fn explainer_preset_shown(&self) -> Option<usize> {
+        let base = self.explain_endpoint.as_deref().unwrap_or(&self.explainer.base_url).trim().trim_end_matches('/');
+        let model = self.explain_model.as_deref().unwrap_or(&self.explainer.model).trim();
+        explainer::FREE_PRESETS.iter().position(|p| p.base_url == base && p.model == model)
+    }
+
     pub(crate) fn explain_endpoint_word(&self) -> String {
         match &self.explain_endpoint {
             Some(text) => text.clone(),
@@ -4146,6 +4977,10 @@ impl App {
     /// the model. A new origin drops the old key, so a key is never silently
     /// sent to a new destination.
     pub(crate) fn save_explainer_settings(&mut self) {
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return;
+        }
         let endpoint_raw = self
             .explain_endpoint
             .clone()
@@ -4222,6 +5057,10 @@ impl App {
     }
 
     pub(crate) fn remove_explainer_key(&mut self) {
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return;
+        }
         // Revoke at the tap, not only when the shell confirms: cached
         // answers go and any reply still in flight is retired, so nothing
         // can land after the writer asked for the key to come out.
@@ -4238,6 +5077,43 @@ impl App {
         self.dirty = true;
     }
 
+    /// Previous checked line in the same derivation as line `l`. On an
+    /// invisible freeform (`auto`) page, stays within line `l`'s spatial block
+    /// so side-by-side problems never cross-contaminate feedback or repair hints.
+    fn previous_checked_line(n: &Note, q: usize, l: usize, include_extended: bool) -> Option<usize> {
+        let states = n.line_states().get(&q)?;
+        let blocks = n
+            .questions
+            .get(q)
+            .is_some_and(|qq| qq.auto)
+            .then(|| crate::lines::freeform_blocks(&n.rows(q).groups));
+        let target_block = blocks.as_ref().and_then(|b| b.get(l).copied());
+        (0..l).rev().find(|&j| {
+            if let (Some(b), Some(tb)) = (blocks.as_ref(), target_block) {
+                if b.get(j).copied() != Some(tb) {
+                    return false;
+                }
+            }
+            match states.get(j) {
+                Some(LineState::Premise | LineState::Proven | LineState::Recovered) => true,
+                Some(
+                    LineState::Given
+                    | LineState::Limit { .. }
+                    | LineState::Derivative { .. }
+                    | LineState::Trig { .. }
+                    | LineState::Unit
+                    | LineState::Application
+                    | LineState::Integral { .. }
+                    | LineState::Definite
+                    | LineState::Improper { .. }
+                    | LineState::Area
+                    | LineState::Series { .. },
+                ) => include_extended,
+                _ => false,
+            }
+        })
+    }
+
     /// The sendable context for one line: only a step the checker proved
     /// wrong, with the last checked step before it and the exact witness.
     fn explain_context_for(&self, i: usize, q: usize, l: usize) -> Option<ExplainContext> {
@@ -4250,36 +5126,13 @@ impl App {
         if current.trim().is_empty() {
             return None;
         }
-        let mut previous = None;
-        for j in (0..l).rev() {
-            let checked = matches!(
-                n.line_states().get(&q).and_then(|s| s.get(j)),
-                Some(
-                    LineState::Premise
-                        | LineState::Proven
-                        | LineState::Recovered
-                        | LineState::Given
-                        | LineState::Limit { .. }
-                        | LineState::Derivative { .. }
-                        | LineState::Trig { .. }
-                        | LineState::Unit
-                        | LineState::Application
-                        | LineState::Integral { .. }
-                        | LineState::Definite
-                        | LineState::Improper { .. }
-                        | LineState::Area
-                        | LineState::Series { .. }
-                )
-            );
-            if checked {
-                previous = texts
-                    .get(j)
-                    .cloned()
-                    .filter(|text| !text.trim().is_empty());
-                break;
-            }
-        }
-        let witness = self.live_message(i, q, l).0;
+        let previous = Self::previous_checked_line(n, q, l, true)
+            .and_then(|j| texts.get(j))
+            .cloned()
+            .filter(|text| !text.trim().is_empty());
+        let raw_witness = self.live_message(i, q, l).0;
+        let read_suffix = format!(" Read as {current}.");
+        let witness = raw_witness.strip_suffix(&read_suffix).unwrap_or(&raw_witness).to_string();
         Some(ExplainContext {
             previous,
             current,
@@ -4549,36 +5402,117 @@ impl App {
     /// What the writer should learn from one live line. The exact witness comes
     /// from the checker; the correction comes from the proven hint generator.
     fn live_message(&self, i: usize, q: usize, l: usize) -> (String, Option<String>) {
+        let fb = self.live_feedback(i, q, l);
+        (fb.message, fb.answer)
+    }
+
+    /// Returns the cached `(wrong_text, wrong_span)` for one wrong live line,
+    /// computing it once per `(note_id, rev, states_rev)` so painting at 120 FPS
+    /// does not re-run symbolic repairs or answer solvers on every frame.
+    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
+        let n = self.notes.get(i)?;
+        let stamp = (n.id, n.rev(), n.states_rev());
+        if self.wrong_span_cache.0 != stamp {
+            self.wrong_span_cache.0 = stamp;
+            self.wrong_span_cache.1.clear();
+        }
+        if let Some(hit) = self.wrong_span_cache.1.get(&(q, l)) {
+            return hit.clone();
+        }
+        let fb = self.live_feedback(i, q, l);
+        let val = fb.wrong_text.zip(fb.wrong_span);
+        self.wrong_span_cache.1.insert((q, l), val.clone());
+        val
+    }
+
+    /// Feedback for one live handwritten line, including source/ghost glyph
+    /// spans derived strictly from a proven `hint::Repair` or minimal diff on
+    /// a checker-proved correction.
+    pub(crate) fn live_feedback(&self, i: usize, q: usize, l: usize) -> LiveFeedback {
         let n = &self.notes[i];
         let Some(state) = n.line_states().get(&q).and_then(|s| s.get(l)).cloned() else {
             let text = if self.reader_seen {
                 "This line has not been checked yet."
+            } else if self.reader_download == ReaderDownload::Disabled {
+                "Reading handwriting is off. Turn it on in Settings."
             } else {
                 "Handwriting checking is unavailable on this device."
             };
-            return (text.into(), None);
+            return LiveFeedback {
+                message: text.into(),
+                answer: None,
+                wrong_text: None,
+                wrong_span: None,
+                ghost_text: None,
+                ghost_changed: None,
+                final_answer: None,
+            };
         };
         let texts = n.line_texts.get(&q);
-        let previous = (0..l)
-            .rev()
-            .find(|&k| {
-                matches!(
-                    n.line_states().get(&q).and_then(|s| s.get(k)),
-                    Some(LineState::Premise | LineState::Proven | LineState::Recovered)
-                )
-            })
+        let previous = Self::previous_checked_line(n, q, l, false)
             .and_then(|k| texts.and_then(|t| t.get(k)))
             .map(String::as_str);
         let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-        let (mut message, answer) = self.state_message(&state, previous, current);
-        // A red handwritten line names what was read, so a misread can be
-        // spotted at once: the red came from this transcript, not the ink.
-        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. }) {
-            if let Some(current) = current {
+        let (mut message, answer, repair) = self.state_message_with_repair(&state, previous, current);
+        // Name what was read on red lines and grey lines so a misread,
+        // starting equation, or unparsed line is clear on tap.
+        if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Premise | LineState::Unsupported(_)) {
+            if let Some(current) = current.filter(|t| !t.trim().is_empty()) {
                 message.push_str(&format!(" Read as {current}."));
             }
         }
-        (message, answer)
+        let (wrong_text, wrong_span, ghost_text, ghost_changed) = if let LineState::Wrong { counterexample } = &state {
+            match (current, answer.as_deref(), repair) {
+                (Some(cur), Some(ans), Some(rep)) => {
+                    let g_end = rep.start + rep.to.chars().count();
+                    (
+                        Some(cur.to_string()),
+                        Some((rep.start, rep.end)),
+                        Some(ans.to_string()),
+                        (rep.start < g_end).then_some((rep.start, g_end)),
+                    )
+                }
+                (Some(cur), Some(ans), None) => {
+                    let (w_sp, g_sp) = crate::mathtext::minimal_diff_spans(cur, ans);
+                    (Some(cur.to_string()), w_sp, Some(ans.to_string()), g_sp)
+                }
+                (Some(cur), None, _) => {
+                    // For long-division cells we know the exact claimed wrong number.
+                    if let Some(ev) = counterexample.long_division_evidence() {
+                        let expected = match *ev {
+                            crate::math::LongDivisionEvidence::Quotient { expected, .. }
+                            | crate::math::LongDivisionEvidence::Product { expected, .. }
+                            | crate::math::LongDivisionEvidence::Remainder { expected, .. }
+                            | crate::math::LongDivisionEvidence::RunningRemainder { expected, .. }
+                            | crate::math::LongDivisionEvidence::ChunkSum { expected, .. }
+                            | crate::math::LongDivisionEvidence::FinalRemainder { expected, .. } => {
+                                Some(expected.to_string())
+                            }
+                            _ => None,
+                        };
+                        let cur_chars = cur.chars().count();
+                        let (w_sp, g_text, g_sp) = match expected {
+                            Some(ans) => {
+                                let (ws, gs) = crate::mathtext::minimal_diff_spans(cur, &ans);
+                                (ws.or_else(|| (cur_chars > 0).then_some((0, cur_chars))), Some(ans), gs)
+                            }
+                            None => ((cur_chars > 0).then_some((0, cur_chars)), None, None),
+                        };
+                        (Some(cur.to_string()), w_sp, g_text, g_sp)
+                    } else {
+                        (Some(cur.to_string()), None, None, None)
+                    }
+                }
+                _ => (None, None, None, None),
+            }
+        } else {
+            (None, None, None, None)
+        };
+        let final_answer = ghost_text
+            .as_deref()
+            .and_then(crate::steps::proved_answer)
+            .or_else(|| answer.clone());
+        LiveFeedback { message, answer, wrong_text, wrong_span, ghost_text, ghost_changed, final_answer }
     }
 
     /// What the writer should learn from one checked line: the exact witness
@@ -4593,6 +5527,16 @@ impl App {
         previous: Option<&str>,
         current_text: Option<&str>,
     ) -> (String, Option<String>) {
+        let (message, answer, _) = self.state_message_with_repair(state, previous, current_text);
+        (message, answer)
+    }
+
+    fn state_message_with_repair(
+        &self,
+        state: &LineState,
+        previous: Option<&str>,
+        current_text: Option<&str>,
+    ) -> (String, Option<String>, Option<crate::hint::Repair>) {
         let number = |c: crate::math::Rational| {
             if c.denom() == 1 {
                 c.numer().to_string()
@@ -4667,28 +5611,28 @@ impl App {
                 " It holds on the claimed primitive's written domain.".to_string()
             }
         };
-        let trig_witness = |evidence: &TrigEvidence| match evidence {
+        let trig_witness = |evidence: &TrigEvidence, name: char| match evidence {
             TrigEvidence::Value { actual, claimed } => {
                 format!("the value is {}, not {}", actual.display(), claimed.display())
             }
             TrigEvidence::Identity { at, left, right } => format!(
-                "at x = {}, the sides are {} and {}",
+                "at {name} = {}, the sides are {} and {}",
                 at.display(),
                 left.display(),
                 right.display()
             ),
             TrigEvidence::Domain { at, left, right } => match (left, right) {
                 (None, Some(value)) => format!(
-                    "the left side is undefined at x = {}, where the right side is {}",
+                    "the left side is undefined at {name} = {}, where the right side is {}",
                     at.display(),
                     value.display()
                 ),
                 (Some(value), None) => format!(
-                    "the right side is undefined at x = {}, where the left side is {}",
+                    "the right side is undefined at {name} = {}, where the left side is {}",
                     at.display(),
                     value.display()
                 ),
-                _ => format!("the written domains differ at x = {}", at.display()),
+                _ => format!("the written domains differ at {name} = {}", at.display()),
             },
             TrigEvidence::IdentityPair(pair) => format!(
                 "at x = {}, y = {}, the sides are {} and {}",
@@ -4720,8 +5664,10 @@ impl App {
                 format!("the angle is {}, not {}", actual.display(), claimed.display())
             }
             TrigEvidence::Solutions { missing, extra } => match (missing, extra) {
-                (Some(at), _) => format!("x = {} is a solution, but it is missing", at.display()),
-                (None, Some(at)) => format!("x = {} is not a solution", at.display()),
+                (Some(at), _) => {
+                    format!("{name} = {} is a solution, but it is missing", at.display())
+                }
+                (None, Some(at)) => format!("{name} = {} is not a solution", at.display()),
                 _ => "the solution sets differ".to_string(),
             },
         };
@@ -4755,6 +5701,7 @@ impl App {
             _ => "True wherever both sides are defined.".to_string(),
         };
         let witness = |c: &crate::math::Counterexample| {
+            let name = c.written_name().unwrap_or('x');
             if let Some(evidence) = c.unit_evidence() {
                 return match evidence {
                     crate::math::UnitEvidence::Values { actual, claimed } => {
@@ -4769,7 +5716,7 @@ impl App {
                 };
             }
             if let Some(evidence) = c.trig_evidence() {
-                return trig_witness(evidence);
+                return trig_witness(evidence, name);
             }
             if let Some((actual, claimed)) = c.limit_pair() {
                 return match (actual, claimed) {
@@ -5335,18 +6282,18 @@ impl App {
                     crate::math::AlgebraicEvidence::Point {
                         at,
                         missing: true,
-                    } => format!("x = {} also solves the line above", at.written()),
+                    } => format!("{name} = {} also solves the line above", at.written()),
                     crate::math::AlgebraicEvidence::Point { at, missing: false } => {
-                        format!("x = {} does not solve the line above", at.written())
+                        format!("{name} = {} does not solve the line above", at.written())
                     }
                 };
             }
             if c.is_identity() {
                 if let Some(at) = c.domain_point() {
-                    return format!("one side is undefined at x = {}", number(at));
+                    return format!("one side is undefined at {name} = {}", number(at));
                 }
                 if let Some((_, value)) = c.values().first() {
-                    return format!("the sides differ at x = {}", number(*value));
+                    return format!("the sides differ at {name} = {}", number(*value));
                 }
                 return "the two sides are not the same".to_string();
             }
@@ -5359,10 +6306,11 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        match state {
-            LineState::Premise => ("Grey context: this is the starting line.".into(), None),
-            LineState::Proven => ("Proven from the last proven step.".into(), None),
-            LineState::Recovered => ("Recovered from the last proven step.".into(), None),
+        let mut repair_out = None;
+        let (message, answer) = match state {
+            LineState::Premise => ("Starting line.".into(), None),
+            LineState::Proven => ("Follows from the previous step.".into(), None),
+            LineState::Recovered => ("Back on track from the previous step.".into(), None),
             LineState::Limit { value, continuity } => (
                 format!("{}{}", limit_phrase(*value), continuity_note(*continuity)),
                 None,
@@ -5495,6 +6443,7 @@ impl App {
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
                     crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::IncompleteSolutions => "Grey: those solutions are correct, but the full set is not there yet.",
+                    crate::math::StepError::MixedBranches => "Grey: this ± claim does not hold on both the + and - readings, so it is not marked.",
                     crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
                     crate::math::StepError::UnclearPrecision => "Grey: write the rounded result as a decimal so its precision is clear.",
                     crate::math::StepError::ApproximateContext => "Grey: a rounded line cannot supply exact context.",
@@ -5523,6 +6472,10 @@ impl App {
                     crate::math::StepError::ConflictingGiven => "Grey: two definitions for this function disagree.",
                     crate::math::StepError::CircularGiven => "Grey: given definitions depend on each other.",
                     crate::math::StepError::UnsupportedGiven => "Grey: this given is outside the exact polynomial and rational forms.",
+                    crate::math::StepError::ConflictingQuantity => "Grey: two written values for this name disagree.",
+                    crate::math::StepError::CircularQuantity => "Grey: these quantity definitions depend on each other.",
+                    crate::math::StepError::UnresolvedQuantity => "Grey: a name here still has no exact value or formula.",
+                    crate::math::StepError::UnsupportedQuantity => "Grey: this quantity line is outside exact scalar formulas.",
                     crate::math::StepError::AbsForm => "Grey: write an absolute value as |expression| with one relation.",
                     crate::math::StepError::UnsupportedAbs => "Grey: absolute values are checked for linear expressions with a constant bound.",
                     crate::math::StepError::ApplicationForm => "Grey: write a tangent as `tangent of f at x = a is y = mx + b`, or an extremum claim with an explicit function and interval.",
@@ -5643,12 +6596,12 @@ impl App {
                             "Not the Taylor coefficient"
                         }
                         Some(crate::math::SeriesEvidence::Radius { .. }) => {
-                            "Not the radius of convergence"
+                            "Wrong radius"
                         }
                         Some(crate::math::SeriesEvidence::Endpoint { .. }) => {
-                            "Not the endpoint convergence"
+                            "Wrong endpoint check"
                         }
-                        _ => "Not the convergence verdict",
+                        _ => "Wrong convergence",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
                 } else if long_division_claim {
@@ -5662,7 +6615,7 @@ impl App {
                         Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
                         Some(ApplicationEvidence::MonotonicMissing { .. })
                         | Some(ApplicationEvidence::MonotonicExtra { .. }) => {
-                            "Not the monotonic interval"
+                            "Wrong interval"
                         }
                         _ => "Not the extremum",
                     };
@@ -5670,36 +6623,91 @@ impl App {
                 } else if trig_identity {
                     format!("Not identical: {}.", witness(counterexample))
                 } else if trig_solutions {
-                    format!("Not the same solution set: {}.", witness(counterexample))
+                    format!("Different solutions: {}.", witness(counterexample))
                 } else if trig_claim {
-                    format!("Not the trigonometric value: {}.", witness(counterexample))
+                    format!("Wrong trig value: {}.", witness(counterexample))
                 } else if discrete_claim {
                     format!("Not so: {}.", witness(counterexample))
                 } else if stats_claim {
-                    format!("Not the descriptive statistic: {}.", witness(counterexample))
+                    format!("Doesn't match: {}.", witness(counterexample))
                 } else if counterexample.is_identity() {
                     format!("Not identical: {}.", witness(counterexample))
                 } else if numeric {
                     format!("Not equal: {}.", witness(counterexample))
                 } else {
-                    format!("Not the same solutions: {}.", witness(counterexample))
+                    format!("Doesn't match for {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
+                // A claim is judged on its own, so the checker's exact answer
+                // can be written back even when no single-edit repair exists.
+                let corrected = current_text.and_then(|c| self.correction(c, counterexample));
                 let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current_text.and_then(|c| repair.apply(c));
                         let message = crate::hint::Hint::Repair(repair.clone()).message();
+                        repair_out = Some(repair);
                         (format!("{base} {message}"), answer)
                     }
                     Some(crate::hint::Hint::Generic) => (format!("{base} Check this step."), None),
-                    None => (base, None),
+                    None => (base, corrected),
                 }
             }
             LineState::Carried { root, counterexample } => {
-                (format!("Follows the error on step {}: {}.", root + 1, witness(counterexample)), None)
+                (format!("From the mistake on step {} ({}).", root + 1, witness(counterexample)), None)
             }
-        }
+        };
+        (message, answer, repair_out)
+    }
+
+    /// The proved correction for a wrong claim: the checker's own evidence
+    /// first, then exact polynomial division, then a differentiated candidate.
+    /// Every answer is proved again.
+    fn correction(&self, current: &str, c: &Counterexample) -> Option<String> {
+        self.evidence_correction(current, c)
+            .or_else(|| {
+                c.division_evidence()
+                    .and_then(|_| crate::math::division_proved_correction(current))
+            })
+            .or_else(|| crate::math::proved_correction(current))
+    }
+
+    /// A correction built only from evidence that names the whole written
+    /// side, proved again before it is shown.
+    fn evidence_correction(&self, current: &str, c: &Counterexample) -> Option<String> {
+        let number = |v: crate::math::Rational| {
+            if v.denom() == 1 {
+                v.numer().to_string()
+            } else {
+                format!("{}/{}", v.numer(), v.denom())
+            }
+        };
+        // Only evidence that names the whole written side can correct it. A
+        // value at one point (`at x = 0, the derivative is 2`) says nothing
+        // about the rest of the side, so it is never written as an answer.
+        let whole_derivative = |evidence: &DerivativeEvidence| match evidence {
+            DerivativeEvidence::Symbolic { expected, .. } => Some(expected.clone()),
+            _ => None,
+        };
+        let expected = if let Some(evidence) = c.derivative_evidence() {
+            whole_derivative(&evidence)?
+        } else {
+            match c.integral_evidence()? {
+                crate::math::IntegralEvidence::Antiderivative(evidence) => whole_derivative(evidence)?,
+                // A definite integral or an area is one whole value.
+                crate::math::IntegralEvidence::Value { actual, .. }
+                | crate::math::IntegralEvidence::Area { actual, .. } => number(*actual),
+                crate::math::IntegralEvidence::MethodSymbolic { expected, .. } => expected.clone(),
+                _ => return None,
+            }
+        };
+        // The evidence is written for people: `·` is a display product the
+        // parser does not read, so it goes back to the input spelling.
+        let expected = expected.replace(['·', '⋅'], "*");
+        let at = current.rfind('=')? + 1;
+        let fixed = format!("{} {}", current[..at].trim_end(), expected.trim_start_matches('+'));
+        // Show it only if the checker proves the corrected claim itself.
+        matches!(crate::math::check_step(&fixed, &fixed), crate::math::Step::Right).then_some(fixed)
     }
 
     /// Closes a typed hint once its line is fixed, gone, or no longer proven wrong.
@@ -5750,30 +6758,36 @@ impl App {
     fn word_hint_content(&self, text: &str, para: usize) -> Option<WordCard> {
         let source = words::paragraph(text, para)?.to_string();
         let state = words::checks(text).get(para).cloned().flatten();
-        if let Some((previous, current)) = words::context(text, para) {
-            if let Some(found) = crate::hint::hint(previous, current) {
+        if matches!(state, Some(LineState::Wrong { .. })) {
+            if let Some((previous, current)) = words::context(text, para) {
+                if let Some(found) = crate::hint::hint(previous, current) {
                 let answer = match &found {
                     crate::hint::Hint::Repair(r) => r.apply(current),
                     crate::hint::Hint::Generic => None,
                 };
-                // A generic hint gives way to the exact algebraic witness,
-                // which names the value the line leaves out or adds.
-                let algebraic = matches!(found, crate::hint::Hint::Generic)
+                // A generic hint gives way to the exact algebraic or trig
+                // witness, which names the value the line leaves out or adds.
+                let exact = matches!(found, crate::hint::Hint::Generic)
                     && matches!(
                         &state,
                         Some(LineState::Wrong { counterexample })
                             if counterexample.algebraic().is_some()
+                                || counterexample.trig_evidence().is_some()
                     );
-                if algebraic {
+                if exact {
                     let state = state.as_ref()?;
                     let (message, answer) =
                         self.state_message(state, Some(previous), Some(current));
+                    let evidence = match state {
+                        LineState::Wrong { counterexample } => Some(counterexample.clone()),
+                        _ => None,
+                    };
                     return Some(WordCard {
                         message,
                         answer,
                         source,
-                        previous: None,
-                        evidence: None,
+                        previous: Some(previous.to_string()),
+                        evidence,
                         domain: None,
                     });
                 }
@@ -5785,6 +6799,7 @@ impl App {
                     evidence: None,
                     domain: None,
                 });
+            }
             }
         }
         let state = state?;
@@ -5825,7 +6840,7 @@ impl App {
     fn open_word_hint(&mut self, k: usize, para: usize) {
         let Screen::Note(i) = self.screen else { return };
         let card = {
-            let item = &self.notes[i].items()[k];
+            let Some(item) = self.notes[i].items().get(k) else { return };
             let Body::Words { text, .. } = &item.body else { return };
             let Some(card) = self.word_hint_content(text, para) else { return };
             card
@@ -5858,6 +6873,22 @@ impl App {
     /// The visible live feedback, for tests and accessibility.
     pub fn shown_live_tip(&self) -> Option<&str> {
         self.live_tip.as_ref().map(|t| t.message.as_str())
+    }
+
+    /// The proved corrected equation shown when a wrong-step tip is expanded.
+    pub fn shown_live_equation(&self) -> Option<&str> {
+        self.live_tip
+            .as_ref()
+            .filter(|t| self.hint_open.to == 1.0 && t.reveal >= TipReveal::Equation)
+            .and_then(|t| t.ghost_text.as_deref())
+    }
+
+    /// The proved final answer shown after dragging down the corrected equation.
+    pub fn shown_live_answer(&self) -> Option<&str> {
+        self.live_tip
+            .as_ref()
+            .filter(|t| self.hint_open.to == 1.0 && t.reveal >= TipReveal::Answer)
+            .and_then(|t| t.final_answer.as_deref())
     }
 
     /// The short notice the app is showing, for tests and accessibility.
@@ -5901,12 +6932,6 @@ impl App {
     pub fn line_check(&self, q: usize, l: usize) -> Option<CheckState> {
         let Screen::Note(i) = self.screen else { return None };
         line_check(&self.notes[i], q, l, self.reader_seen)
-    }
-
-    /// Whether the checker has left a verdict on this line of work.
-    fn line_judged(&self, q: usize, l: usize) -> bool {
-        let Screen::Note(i) = self.screen else { return false };
-        self.notes[i].line_states().get(&q).and_then(|s| s.get(l)).is_some()
     }
 
     /// The confident transcript of one handwritten line, if it has been read.
@@ -6037,8 +7062,8 @@ impl App {
         let Some(dir) = self.store.clone() else { return };
         let path = self.next_export(&dir);
         let name = format!("{} question {}", self.notes[i].name, self.notes[i].number(q));
-        let note = self.notes[i].clone();
-        let text = self.scene.text.clone();
+        let note = self.notes[i].for_clean_copy(q);
+        let text = crate::draw::Text::metrics_only();
         let tx = self.export_sender();
         self.exports_pending += 1;
         let made = std::thread::Builder::new().spawn(move || {
@@ -6179,37 +7204,46 @@ impl App {
 
     // ---- moving around ----
 
-    /// Scroll wheel and trackpad.
-    pub fn scroll(&mut self, dx: f32, dy: f32) {
+    /// Scroll wheel and trackpad at a pointer position. Whatever the pointer
+    /// is over scrolls: a panel, the library sidebar, or the page.
+    pub fn scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.stop_moving();
-        self.slide(dx, dy);
+        self.slide(x, y, dx, dy);
     }
 
-    fn slide(&mut self, dx: f32, dy: f32) {
+    fn slide(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.live_ribbon = None;
         self.dirty = true;
+        let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
-        } else if self.screen == Screen::Library && self.touches.down.first().is_some_and(|t| t.2 < self.side_w) {
+        } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, (self.tall - self.h).max(0.0));
-        } else if self.panel && self.touches.down.first().is_some_and(|t| t.2 > self.w - PANEL) {
+        } else if self.panel && panel.has(x, y) {
             self.panel_y = (self.panel_y - dy).clamp(0.0, (self.panel_tall - self.h).max(0.0));
         } else {
-            self.camera.x += dx;
-            self.camera.y += dy;
-            self.dock.tuck.go(0.0, self.now, 0.22);
-            self.clamp();
+            self.glide_camera(dx, dy);
         }
     }
 
+    /// Moves the page itself, for a fling after the fingers have lifted.
+    fn glide_camera(&mut self, dx: f32, dy: f32) {
+        self.camera.x += dx;
+        self.camera.y += dy;
+        self.dock.tuck.go(0.0, self.now, 0.22);
+        self.clamp();
+    }
+
     pub fn zoom(&mut self, x: f32, y: f32, by: f32) {
-        if self.note().is_none() || self.shelf.prefs.still {
+        if !by.is_finite() || by <= 0.0 || self.note().is_none() || self.shelf.prefs.still {
             return;
         }
         if self.zoom_plot_at(x, y, by) {
             return;
         }
+        self.live_ribbon = None;
         self.stop_moving();
         let fit = self.fit();
         let c = self.camera;
@@ -6241,7 +7275,39 @@ impl App {
 
     /// Moves the page up or down, taking a moment over it.
     pub(crate) fn glide(&mut self, dy: f32) {
+        self.live_ribbon = None;
         self.travel = Some((self.camera, Camera { y: self.camera.y + dy, ..self.camera }, self.now));
+    }
+
+    fn camera_moving(&self) -> bool {
+        self.travel.is_some() || self.fling.is_some()
+    }
+
+    pub(crate) fn forget_tip_shown(&mut self) {
+        self.tip_shown = None;
+    }
+
+    /// Glides the page up if a live tip or expanded explanation extends under
+    /// the bottom tools (or focus stepper), once per `(q, line, stage)`.
+    pub(crate) fn reveal_live_tip(&mut self, key: (usize, usize, u8), top: f32, bottom: f32) {
+        if self.tip_shown == Some(key) || self.camera_moving() {
+            return;
+        }
+        let z = self.camera.zoom;
+        let top_screen = top * z + self.camera.y;
+        let bottom_screen = bottom * z + self.camera.y;
+        let mut low = self.floor() - 12.0;
+        if self.focus.is_some() {
+            low -= 88.0;
+        }
+        let mut dy = (low - bottom_screen).min(0.0);
+        dy = dy.max((self.head() + 8.0 - top_screen).min(0.0));
+        let y = self.clamped_y(self.camera.y + dy, z);
+        let dy = y - self.camera.y;
+        if dy.abs() >= 0.5 {
+            self.glide(dy);
+        }
+        self.tip_shown = Some(key);
     }
 
     fn touch_down(&mut self, p: &Pointer) {
@@ -6256,10 +7322,22 @@ impl App {
             t.most = t.most.max(t.down.len());
             t.speed = [0.0; 2];
         }
-        // A second finger astride a worksheet edge may be opening room;
-        // a third finger takes any such gesture away again.
+        // A second finger astride a worksheet edge or checked step may be
+        // opening room or expanding a step; a third finger hands it back.
         if self.touches.down.len() == 2 && p.kind == Kind::Finger {
             self.arm_pinch();
+            // Clear a single-finger press on page content so ordinary
+            // two-finger zoom starts immediately without an 18px dead zone.
+            if self.pinch.is_none()
+                && matches!(
+                    self.pressed,
+                    Some((_, Hit::LiveStep(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..) | Hit::Card(..), ..))
+                )
+            {
+                self.pressed = None;
+                self.pressed_path.clear();
+                self.held = None;
+            }
         } else if self.touches.down.len() > 2 {
             self.pinch_overflow();
         }
@@ -6268,6 +7346,15 @@ impl App {
     /// A claimed pinch opening room, as (question, space in page units).
     pub(crate) fn pinch_opening(&self) -> Option<(usize, f32)> {
         self.pinch.filter(|pr| pr.kind == PinchKind::Room && pr.claimed).map(|pr| (pr.q, pr.extra))
+    }
+
+    /// A claimed pinch expanding or closing a checked step, as
+    /// `(question, line, progress 0..=1, opening)`.
+    pub(crate) fn step_pinch_preview(&self) -> Option<(usize, usize, f32, bool)> {
+        self.pinch.filter(|pr| pr.kind == PinchKind::Step && pr.claimed).map(|pr| {
+            let p = (pr.extra.abs() / crate::room::PINCH_STEP_TRAVEL).clamp(0.0, 1.0);
+            (pr.q, pr.line, p, pr.extra >= 0.0)
+        })
     }
 
     /// Takes hold of the edge two fingers landed astride, if there is one:
@@ -6379,6 +7466,14 @@ impl App {
             }
             StepArm::CloseTip => {
                 if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) {
+                    if let Some(note) = self.notes.get(i) {
+                        if let Some(text) = note.line_texts.get(&q).and_then(|ts| ts.get(l)) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                self.dismissed_tips.insert((note.id, q, l, trimmed.to_string()));
+                            }
+                        }
+                    }
                     self.hint_open.go(0.0, self.now, 0.25);
                     self.dirty = true;
                 }
@@ -6414,7 +7509,7 @@ impl App {
         // press — a button, a card, consent's Send — guards the gesture.
         let pressed_live = match self.pressed {
             None => None,
-            Some((_, Hit::LiveStep(q, l), _, _)) => Some((q, l)),
+            Some((_, Hit::LiveStep(q, l) | Hit::LiveTipCard(q, l) | Hit::LiveTipGhost(q, l), ..)) => Some((q, l)),
             Some(_) => return None,
         };
         let Screen::Note(i) = self.screen else { return None };
@@ -6425,6 +7520,7 @@ impl App {
             return None;
         }
         let margin = 24.0 / cam.zoom.max(0.05);
+        let v_margin = 12.0 / cam.zoom.max(0.05);
         let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
         let mid_y = (wa[1] + wb[1]) / 2.0;
         let open_tip = self
@@ -6446,13 +7542,18 @@ impl App {
                 continue;
             }
             for (l, line) in n.lines(q).iter().enumerate() {
-                if !matches!(line.state, State::Right | State::Wrong) || pressed_live.is_some_and(|p| p != (q, l)) {
-                    continue;
-                }
-                if !(lo < line.bottom && hi >= line.bottom) {
+                if !matches!(line.state, State::Right | State::Wrong | State::DomainOnly) || pressed_live.is_some_and(|p| p != (q, l)) {
                     continue;
                 }
                 let is_open = open_tip == Some((q, l));
+                let band_bottom = line.bottom + v_margin;
+                if is_open {
+                    if !(lo <= band_bottom && hi > line.bottom) {
+                        continue;
+                    }
+                } else if !(lo < line.bottom + v_margin && hi >= line.bottom - v_margin) {
+                    continue;
+                }
                 let (open, close) = if is_open {
                     match &self.live_tip.as_ref().unwrap().explain {
                         None => (
@@ -6472,11 +7573,8 @@ impl App {
                     if hi > line.bottom + 340.0 {
                         continue;
                     }
-                } else {
-                    let (lx, lx1) = (line.left - 16.0 - margin, line.right + 32.0 + margin);
-                    if !(lx <= wa[0] && wa[0] <= lx1 && lx <= wb[0] && wb[0] <= lx1) || hi > frame.bottom() + margin {
-                        continue;
-                    }
+                } else if hi > frame.bottom() + margin {
+                    continue;
                 }
                 let d = (mid_y - line.bottom).abs();
                 if best.is_none_or(|(bd, _)| d < bd) {
@@ -6520,7 +7618,7 @@ impl App {
         let dist = (pts[0][0] - pts[1][0]).hypot(pts[0][1] - pts[1][1]).max(20.0);
         let by = dist / pr.start_dist.max(20.0);
         self.zoom(mid[0], mid[1], by);
-        self.scroll(mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
+        self.scroll(mid[0], mid[1], mid[0] - pr.start_mid[0], mid[1] - pr.start_mid[1]);
     }
 
     fn touch_move(&mut self, p: &Pointer) {
@@ -6540,7 +7638,7 @@ impl App {
                 let dt = (now - t.last).max(0.004) as f32;
                 t.speed = [t.speed[0] * 0.6 + dx / dt * 0.4, t.speed[1] * 0.6 + dy / dt * 0.4];
                 t.last = now;
-                self.scroll(dx, dy);
+                self.scroll(p.x, p.y, dx, dy);
             }
             2 => {
                 let o = t.down[1 - i];
@@ -6558,6 +7656,8 @@ impl App {
                         }
                         if pr.kind == PinchKind::Room {
                             pr.extra = ((span_y - pr.start_span_y) / zoom.max(0.05)).clamp(0.0, pr.max_extra);
+                        } else {
+                            pr.extra = span_y - pr.start_span_y;
                         }
                         self.pinch = Some(pr);
                         self.dirty = true;
@@ -6578,6 +7678,8 @@ impl App {
                                 pr.claimed = true;
                                 if pr.kind == PinchKind::Room {
                                     pr.extra = extra;
+                                } else {
+                                    pr.extra = span_y - pr.start_span_y;
                                 }
                                 pr.last_span_y = span_y;
                                 pr.last_time = now;
@@ -6609,7 +7711,7 @@ impl App {
                         let by = d((p.id, p.kind, p.x, p.y)) / d(was);
                         let mid = [(p.x + o.2) / 2.0, (p.y + o.3) / 2.0];
                         self.zoom(mid[0], mid[1], by);
-                        self.scroll(dx / 2.0, dy / 2.0);
+                        self.scroll(mid[0], mid[1], dx / 2.0, dy / 2.0);
                     }
                 }
             }
@@ -6698,8 +7800,16 @@ impl App {
         Camera { x: MARGIN, y: self.head() + MARGIN, zoom: self.fit() }
     }
 
-    fn clamp(&mut self) {
+    fn clamped_y(&self, y: f32, z: f32) -> f32 {
         let low = self.note().map_or(0.0, |n| n.bottom());
+        let top = self.head() + MARGIN;
+        y.clamp((self.h - self.foot() - 42.0 - low * z).min(top), top)
+    }
+
+    fn clamp(&mut self) {
+        if !self.camera.zoom.is_finite() || self.camera.zoom < 0.1 {
+            self.camera.zoom = self.fit();
+        }
         let z = self.camera.zoom;
         let wide = PAGE_W * z;
         self.camera.x = if wide + 2.0 * MARGIN <= self.w + 1.0 {
@@ -6707,13 +7817,20 @@ impl App {
         } else {
             self.camera.x.clamp(self.w - wide - MARGIN, MARGIN)
         };
-        let top = self.head() + MARGIN;
-        self.camera.y = self.camera.y.clamp((self.h - self.foot() - 42.0 - low * z).min(top), top);
+        self.camera.y = self.clamped_y(self.camera.y, z);
     }
 
     pub(crate) fn go_page(&mut self, p: usize) {
-        let z = self.fit();
-        let to = Camera { y: self.head() + MARGIN - p as f32 * STRIDE * z, ..self.rest() };
+        self.live_ribbon = None;
+        let still = self.shelf.prefs.still;
+        let z = if still { self.camera.zoom } else { self.fit() };
+        let mut to = self.rest();
+        if still {
+            let wide = PAGE_W * z;
+            to.zoom = z;
+            to.x = if wide + 2.0 * MARGIN <= self.w + 1.0 { (self.w - wide) / 2.0 } else { self.camera.x };
+        }
+        to.y = self.head() + MARGIN - p as f32 * STRIDE * z;
         self.focus = None;
         self.focus_fade.go(0.0, self.now, 0.2);
         self.travel = Some((self.camera, to, self.now));
@@ -6723,14 +7840,19 @@ impl App {
     pub fn look_at(&mut self, q: Option<usize>) {
         let was = self.focus;
         self.focus = q;
+        let still = self.shelf.prefs.still;
         let Some(n) = self.note() else { return };
         let to = match q.or(was) {
             Some(k) if q.is_some() && k < n.questions.len() => {
                 let f = n.questions[k].frame;
                 // The stepper and the tools sit below it.
                 let (head, foot) = (self.head(), self.foot() + 76.0);
-                let (w, h) = (self.w - 112.0, self.h - head - foot - 32.0);
-                let zoom = (w / f.w).min(h / f.h).min(self.fit() * 2.2);
+                let (w, h) = ((self.w - 112.0).max(1.0), (self.h - head - foot - 32.0).max(1.0));
+                let zoom = if still {
+                    self.camera.zoom
+                } else {
+                    (w / f.w.max(1.0)).min(h / f.h.max(1.0)).min(self.fit() * 2.2).max(0.1)
+                };
                 Camera {
                     x: (self.w - f.w * zoom) / 2.0 - f.x * zoom,
                     y: head + (self.h - head - foot - f.h * zoom) / 2.0 - f.y * zoom,
@@ -6738,11 +7860,25 @@ impl App {
                 }
             }
             Some(k) => {
-                let r = self.rest();
+                let mut r = self.rest();
+                if still {
+                    r.zoom = self.camera.zoom;
+                    let wide = PAGE_W * r.zoom;
+                    r.x = if wide + 2.0 * MARGIN <= self.w + 1.0 { (self.w - wide) / 2.0 } else { self.camera.x };
+                }
                 let y = n.questions.get(k).map_or(0.0, |q| q.frame.y);
                 Camera { y: (r.y - (y - 44.0).max(0.0) * r.zoom), ..r }
             }
-            None => self.rest(),
+            None => {
+                let mut r = self.rest();
+                if still {
+                    r.zoom = self.camera.zoom;
+                    let wide = PAGE_W * r.zoom;
+                    r.x = if wide + 2.0 * MARGIN <= self.w + 1.0 { (self.w - wide) / 2.0 } else { self.camera.x };
+                    r.y = self.camera.y;
+                }
+                r
+            }
         };
         self.travel = Some((self.camera, to, self.now));
         self.fling = None;
@@ -6774,11 +7910,13 @@ impl App {
             let k = ((now - start) / len).clamp(0.0, 1.0);
             let points = s.points();
             let shown = ((points.len() as f64 * k) as usize).max(1);
+            self.live_ribbon = None;
             self.live = Some((-1, Live::replay(points[..shown].to_vec())));
             self.chrome.go(0.0, now, 0.16);
             if k >= 1.0 {
                 let (s, ..) = p.writing.take().unwrap();
                 self.live = None;
+                self.live_ribbon = None;
                 self.chrome_at = Some(now + CHROME_BACK);
                 if let Some(n) = self.note_mut() {
                     n.add(s);
@@ -6788,6 +7926,7 @@ impl App {
             }
         } else {
             self.live = None;
+            self.live_ribbon = None;
         }
         while p.writing.is_none() && now >= p.at {
             match p.steps.next() {
@@ -6828,12 +7967,145 @@ mod tests {
         dir
     }
 
+    fn warm_live(app: &mut App, n: usize) -> f64 {
+        if app.live.is_some() {
+            app.end();
+        }
+        let mut t = app.now.max(1.0) + 0.1;
+        let mut p = Pointer { id: 1, kind: Kind::Pen, phase: Phase::Down, x: 600.0, y: 400.0, pressure: 0.5, time: t };
+        app.pointer(&p);
+        for i in 1..n {
+            t += 0.005;
+            p.time = t;
+            p.phase = Phase::Move;
+            p.x = 100.0 + (i % 500) as f32 * 2.0;
+            p.y = 300.0 + (i / 500) as f32 * 16.0;
+            app.pointer(&p);
+        }
+        app.frame(t + 0.001);
+        t
+    }
+
+    #[test]
+    fn a_reader_verdict_starts_the_solved_animation() {
+        use crate::check::LineState;
+        use crate::read::Job;
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        let mut item = crate::model::Item::ink(
+            vec![
+                crate::model::Point { x: 300.0, y: 300.0, r: 2.0 },
+                crate::model::Point { x: 420.0, y: 300.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            INK,
+        );
+        item.question = Some(0);
+        app.notes[i].questions.push(crate::model::Question {
+            frame: crate::draw::rect(0.0, 0.0, PAGE_W, crate::model::PAGE_H),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        app.notes[i].items_mut().push(item);
+        assert_eq!(app.notes[i].lines(0).len(), 1);
+        let job = Job {
+            note: app.notes[i].id,
+            question: 0,
+            top: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+            right: 0.0,
+            fingerprint: 0,
+            stamp: crate::read::stamp(&app.notes[i], 0),
+        };
+        assert!(!app.solved.contains_key(&0));
+        assert!(app.apply_read(&job, vec![LineState::Proven]));
+        assert!(app.solved.contains_key(&0), "a solved question starts its closing animation");
+    }
+
+    #[test]
+    fn a_non_finite_zoom_factor_is_ignored() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+        let before = app.camera;
+        app.zoom(600.0, 400.0, f32::NAN);
+        app.zoom(600.0, 400.0, f32::INFINITY);
+        assert_eq!(app.camera, before);
+    }
+
+    #[test]
+    fn a_live_stroke_reuses_its_prefix_and_forgets_it_on_reset() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+
+        let t = warm_live(&mut app, 300);
+        let p = Pointer { id: 1, kind: Kind::Pen, phase: Phase::Move, x: 500.0, y: 420.0, pressure: 0.5, time: t + 0.005 };
+        app.pointer(&p);
+        app.frame(t + 0.006);
+        let cache = app.live_ribbon.as_ref().expect("a live ring is cached");
+        assert!(cache.built <= 2, "the last redraw built {} segments", cache.built);
+        assert_eq!(cache.layer, app.scene.live.shapes.len(), "the cached layer is the layer drawn");
+
+        // Every reset event drops the cache. A transform is covered by the
+        // key: the next draw must rebuild the whole known prefix.
+        app.zoom(600.0, 400.0, 1.1);
+        assert!(app.live_ribbon.is_none(), "zoom kept a stale cache");
+        warm_live(&mut app, 80);
+        app.resize(1200.0, 800.0, 2.0);
+        assert!(app.live_ribbon.is_none(), "resize kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        let nib = app.shelf.kit.nib as usize;
+        app.shelf.kit.sizes[nib] = (app.shelf.kit.sizes[nib] + 1) % 5;
+        app.shelf_changed();
+        assert!(app.live_ribbon.is_none(), "a pen change kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.undo();
+        assert!(app.live_ribbon.is_none(), "undo kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.redo();
+        assert!(app.live_ribbon.is_none(), "redo kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.open(0);
+        assert!(app.live_ribbon.is_none(), "a note change kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.go_page(1);
+        assert!(app.live_ribbon.is_none(), "a page change kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        let stale = app.live_ribbon.take();
+        app.end();
+        app.live_ribbon = stale;
+        let down = Pointer { id: 2, kind: Kind::Pen, phase: Phase::Down, x: 300.0, y: 300.0, pressure: 0.5, time: app.now + 0.1 };
+        app.pointer(&down);
+        assert!(app.live_ribbon.is_none(), "stroke start kept a stale cache");
+        app.end();
+        let _ = warm_live(&mut app, 80);
+        app.end();
+        assert!(app.live_ribbon.is_none(), "end kept a stale cache");
+        let _ = warm_live(&mut app, 80);
+        app.cancel();
+        assert!(app.live_ribbon.is_none(), "cancel kept a stale cache");
+
+        let t = warm_live(&mut app, 80);
+        app.camera.x += 10.0;
+        app.frame(t + 0.002);
+        let cache = app.live_ribbon.as_ref().expect("the transformed stroke is cached");
+        assert_eq!(cache.built, cache.points - 1, "a transform reused a stale prefix");
+    }
+
     #[test]
     fn typeset_cache_is_bounded() {
         let dir = folder("cache-bound");
         let mut app = App::load(1200.0, 750.0, 2.0, &dir);
         let mut note = Note::blank(91, "cache test", crate::theme::INK);
-        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         note.line_texts
             .insert(0, (0..MAX_TYPESET + 40).map(|n| format!("x+{n}")).collect());
         app.notes.push(note);
@@ -6868,7 +8140,7 @@ mod tests {
         let dir = folder("rename-rows");
         let mut app = App::load(1200.0, 750.0, 2.0, &dir);
         let mut note = Note::blank(92, "rows", crate::theme::INK);
-        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        note.questions.push(Question { frame: crate::draw::rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut ink = crate::model::Item::ink(
             vec![crate::model::Point { x: 30.0, y: 40.0, r: 1.5 }, crate::model::Point { x: 80.0, y: 45.0, r: 1.5 }],
             crate::model::Nib::Ball,
@@ -6887,6 +8159,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A wrong derivative or antiderivative shows the checker's own
+    /// correction, leaving the left side as written.
+    #[test]
+    fn a_wrong_claim_shows_its_proved_correction() {
+        let app = App::new(1200.0, 750.0, 2.0);
+        let wrong = |text: &str| match crate::math::check_step(text, text) {
+            crate::math::Step::Wrong { counterexample } => LineState::Wrong { counterexample },
+            _ => panic!("{text} is proved wrong"),
+        };
+        for (line, fixed) in [
+            ("d/dx (2^x) = 2^x", "d/dx (2^x) = 2^x*ln(2)"),
+            ("int_0^1 x^2 dx = 1/2", "int_0^1 x^2 dx = 1/3"),
+            ("d/dx (e^(2x)) = e^(2x)", "d/dx (e^(2x)) = 2e^(2x)"),
+            ("d/dx (sin(2x)) = cos(2x)", "d/dx (sin(2x)) = 2cos(2x)"),
+            ("d/dx (x^2 sin(x)) = 2x cos(x)", "d/dx (x^2 sin(x)) = 2x sin(x) + x^2 cos(x)"),
+            ("int x dx = x^2 + C", "int x dx = x^2/2 + C"),
+        ] {
+            let (_, answer) = app.state_message(&wrong(line), None, Some(line));
+            assert_eq!(answer.as_deref(), Some(fixed), "{line}");
+            assert!(!answer.unwrap().contains("= +"), "no correction starts with a leading plus");
+        }
+        // Nothing whole is known or can be rebuilt here: no answer.
+        let line = "int sin(x) dx = cos(x)";
+        let (_, answer) = app.state_message(&wrong(line), None, Some(line));
+        assert_eq!(answer, None, "{line}");
+    }
+
     #[test]
     fn a_dead_export_channel_clears_pending() {
         let dir = folder("export-dead");
@@ -6899,5 +8198,342 @@ mod tests {
         assert_eq!(app.exports_pending, 0, "a vanished worker must not strand the count");
         assert!(app.export_rx.is_none(), "the dead channel is dropped");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two buttons can share one `Hit` (Add page in the panel and at the
+    /// page end). Tapping both before the next layout must run both.
+    #[test]
+    fn two_buttons_with_one_hit_both_act() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.hits.clear();
+        app.hit(crate::draw::rect(10.0, 10.0, 100.0, 40.0), Hit::AddPage);
+        app.hit(crate::draw::rect(200.0, 10.0, 100.0, 40.0), Hit::AddPage);
+        let pages = app.note().unwrap().pages.len();
+        let mut t = app.now + 0.1;
+        for (x, y) in [(60.0, 30.0), (250.0, 30.0)] {
+            for phase in [Phase::Down, Phase::Up] {
+                t += 0.008;
+                app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x, y, pressure: 0.5, time: t });
+            }
+        }
+        assert_eq!(app.note().unwrap().pages.len(), pages + 2, "each Add page button acts once");
+    }
+
+    /// The dot cue counts the proved steps left, and says nothing when a
+    /// line is not proved or the answer is already written.
+    #[test]
+    fn the_steps_cue_counts_down_as_lines_are_proved() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(20.0, 20.0, 600.0, 400.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        let q = app.notes[i].questions.len() - 1;
+        let texts = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise]));
+        // Settle the page first, then the cue must add no wake of its own.
+        let mut t = app.now;
+        for _ in 0..600 {
+            if app.wake().is_none() {
+                break;
+            }
+            t += 1.0 / 60.0;
+            app.frame(t);
+        }
+        assert_eq!(app.steps_left(q), Some(2), "isolate, then divide");
+        assert_eq!(app.wake(), None, "a settled cue schedules no wake");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        assert_eq!(app.steps_left(q), Some(1), "one step left");
+
+        // A valid continuation the checker has not proved is not planned
+        // over; a stale cache or a missing state guard would say Some(1).
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Unsupported(crate::math::StepError::NoContext)]));
+        assert_eq!(app.steps_left(q), None, "no cue over an unproved line");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        assert_eq!(app.steps_left(q), Some(1), "proved again, planned again");
+
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "2x = 8", "x = 4"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven, LineState::Proven]));
+        assert_eq!(app.steps_left(q), None, "the answer is written");
+
+        // A different but valid method replans, and writes no verdict.
+        app.notes[i].line_texts.insert(q, texts(&["2x + 6 = 14", "x + 3 = 7"]));
+        assert!(app.notes[i].set_line_states(q, vec![LineState::Premise, LineState::Proven]));
+        let before = app.notes[i].line_states().get(&q).cloned();
+        assert_eq!(app.steps_left(q), Some(1), "divide first, one step left");
+        assert_eq!(app.notes[i].line_states().get(&q).cloned(), before, "the cue writes no verdict");
+    }
+
+    /// A tap, then a hold on the same button before the next layout: the
+    /// tap is spent, but the hold is a new gesture and still opens its menu.
+    #[test]
+    fn a_hold_right_after_a_tap_still_opens_its_menu() {
+        fn press(app: &mut App, t: &mut f64, phase: Phase) {
+            *t += 0.008;
+            app.pointer(&Pointer { id: 1, kind: Kind::Pen, phase, x: 150.0, y: 120.0, pressure: 0.5, time: *t });
+        }
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.hits.clear();
+        app.hit(crate::draw::rect(100.0, 100.0, 120.0, 40.0), Hit::GoPage(1));
+        let mut t = app.now + 0.1;
+        press(&mut app, &mut t, Phase::Down);
+        press(&mut app, &mut t, Phase::Up);
+        press(&mut app, &mut t, Phase::Down);
+        app.frame(t + 0.6);
+        assert_eq!(app.menu, Some(Menu::Page(1)), "the hold opens the page menu");
+    }
+
+    /// Narrow-window regression test (#292): every menu, palette, tool strip,
+    /// stepper, header, selection bar, and lock pad must keep all hit boxes
+    /// inside the viewport without overflowing off screen.
+    #[test]
+    fn narrow_windows_keep_all_menus_and_controls_in_bounds() {
+        use crate::model::{Clip, Point};
+        for (w, h) in [(280.0f32, 440.0f32), (260.0, 340.0), (320.0, 480.0)] {
+            let mut app = App::new(w, h, 2.0);
+            app.new_note();
+            let Screen::Note(i) = app.screen else { panic!("note open") };
+            app.notes[i].questions.push(Question {
+                frame: crate::draw::rect(40.0, 40.0, 400.0, 300.0),
+                alive: true,
+                script: None,
+                completed: false,
+                formatted: false,
+                premise: None,
+                division: None,
+                auto: false,
+            });
+            app.notes[i].clips.push(Clip { id: 1, seconds: 12 });
+            app.notes[i].items_mut().push(Item::ink(
+                vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 200.0, y: 120.0, r: 2.0 }],
+                Nib::Ball,
+                INK,
+            ));
+            let mut t = 1.0;
+            app.frame(t);
+
+            let check_hits = |app: &App, ctx: &str| {
+                for (area, hit) in &app.hits {
+                    if matches!(
+                        hit,
+                        Hit::Dismiss
+                            | Hit::AddPage
+                            | Hit::Question(_)
+                            | Hit::LiveStep(..)
+                            | Hit::Line(..)
+                            | Hit::PrintLine(..)
+                    ) {
+                        continue;
+                    }
+                    match area {
+                        Area::Box(r) => {
+                            assert!(
+                                r.x >= -0.5 && r.right() <= w + 0.5 && r.y >= -0.5 && r.bottom() <= h + 0.5,
+                                "{ctx} on {w}x{h}: {hit:?} box {r:?} overflows viewport"
+                            );
+                        }
+                        Area::Hex(pts) => {
+                            for p in pts {
+                                assert!(
+                                    p[0] >= -0.5 && p[0] <= w + 0.5 && p[1] >= -0.5 && p[1] <= h + 0.5,
+                                    "{ctx} on {w}x{h}: {hit:?} hex point {p:?} overflows viewport"
+                                );
+                            }
+                        }
+                    }
+                }
+            };
+
+            for tool in [Tool::Pen, Tool::Marker, Tool::Eraser, Tool::Lasso, Tool::Words, Tool::Shape] {
+                app.tool = tool;
+                app.menu = None;
+                app.focus = None;
+                app.selection = None;
+                t += 0.5;
+                app.frame(t);
+                check_hits(&app, &format!("tool {tool:?}"));
+            }
+            for menu in [
+                Menu::Pen,
+                Menu::Marker,
+                Menu::Eraser,
+                Menu::Lasso,
+                Menu::Shape,
+                Menu::Words,
+                Menu::Style,
+                Menu::Recolor,
+                Menu::Colors,
+                Menu::Clips,
+                Menu::More,
+                Menu::Insert,
+                Menu::Info(i),
+            ] {
+                app.menu = Some(menu);
+                app.pop.go(1.0, t, 0.12);
+                t += 0.5;
+                app.frame(t);
+                check_hits(&app, &format!("menu {menu:?}"));
+            }
+            // Focused question stepper at narrow width.
+            app.menu = None;
+            app.focus = Some(0);
+            t += 0.5;
+            app.frame(t);
+            check_hits(&app, "stepper");
+
+            // Selection action bar at narrow width.
+            app.focus = None;
+            app.selection = Some(crate::tools::Selection {
+                ids: vec![0],
+                bounds: crate::draw::rect(100.0, 100.0, 100.0, 20.0),
+            });
+            t += 0.5;
+            app.frame(t);
+            check_hits(&app, "selection");
+
+            // PIN lock pad at narrow width.
+            app.selection = None;
+            app.ask_pin(crate::lock::Goal::Set);
+            t += 0.5;
+            app.frame(t);
+            check_hits(&app, "lock pad");
+        }
+    }
+
+    #[test]
+    fn glyph_atlas_spill_and_focus_fade_settle_properly() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let mut t = 0.0;
+        for _ in 0..120 {
+            t += 1.0 / 60.0;
+            app.frame(t);
+        }
+        let rev_before = app.scene.ink_rev;
+        app.scene.text.spilled = true;
+        app.dirty = true;
+        t += 1.0 / 60.0;
+        app.frame(t);
+        assert!(app.scene.ink_rev > rev_before, "glyph atlas spill must force scene.ink rebuild");
+
+        // Focus fade must execute its final settling frame so ink_faded reaches exact target.
+        let Screen::Note(i) = app.screen else { panic!("note open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(40.0, 40.0, 500.0, 300.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        app.focus = Some(0);
+        app.focus_fade.go(1.0, t, 0.2);
+        app.dirty = true;
+        // Jump straight past animation duration in a single frame.
+        t += 1.0;
+        app.frame(t);
+        assert!((app.ink_faded - 1.0).abs() < 1e-5, "ink_faded reached final target: {}", app.ink_faded);
+    }
+
+    #[test]
+    fn kit_sanitizes_marker_nib_and_clamps_sizes_and_destroy_prunes_state() {
+        use crate::model::{Point, PAGE_GAP, PAGE_H};
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.shelf.kit.nib = Nib::Marker;
+        app.shelf.kit.tidy();
+        assert_eq!(app.shelf.kit.nib, Nib::Ball);
+
+        app.new_note();
+        app.tap(Hit::Nib(Nib::Marker));
+        assert_eq!(app.shelf.kit.nib, Nib::Ball, "Hit::Nib(Marker) must be ignored");
+        app.tap(Hit::Size(9));
+        assert_eq!(app.shelf.kit.sizes[app.shelf.kit.nib as usize % 4], 9);
+        app.shelf.prefs.pens.push(crate::settings::Saved { nib: Nib::Marker, size: 99, color: INK });
+        let idx = (app.shelf.prefs.pens.len() - 1) as u8;
+        app.tap(Hit::UsePen(idx));
+        assert_eq!(app.shelf.kit.nib, Nib::Ball, "UsePen sanitizes Nib::Marker");
+        assert!((app.shelf.kit.sizes[Nib::Ball as usize] as usize) < SIZES.len(), "UsePen clamps size");
+
+        // Two-finger step pinch recognizes DomainOnly.
+        let Screen::Note(i) = app.screen else { panic!("note open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(40.0, 40.0, 500.0, 300.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        let domain_claim = "tan(x) * cot(x) = 1";
+        let checked = crate::check::check(&[domain_claim]).lines;
+        assert!(
+            matches!(checked.first(), Some(LineState::TrigDomainOnly { .. })),
+            "expected DomainOnly verdict, got {checked:?}"
+        );
+        app.notes[i].line_texts.insert(0, vec![domain_claim.into()]);
+        app.notes[i].set_line_states(0, checked);
+        app.notes[i].items_mut().push(Item::ink(
+            vec![Point { x: 100.0, y: 120.0, r: 2.0 }, Point { x: 300.0, y: 120.0, r: 2.0 }],
+            Nib::Ball,
+            INK,
+        ));
+        app.notes[i].items_mut()[0].question = Some(0);
+        let pa = app.camera.to_screen(crate::draw::rect(200.0, 110.0, 1.0, 1.0));
+        let pb = app.camera.to_screen(crate::draw::rect(200.0, 145.0, 1.0, 1.0));
+        assert!(
+            app.step_pinch_target([pa.x, pa.y], [pb.x, pb.y]).is_some(),
+            "DomainOnly lines must be pinchable"
+        );
+
+        // add_drawn_ink caps pages at MAX_PAGES and rejects non-finite coordinates.
+        let mut cap_note = Note::blank(503, "cap", INK);
+        cap_note.add_drawn_ink(Item::ink(vec![Point { x: 10.0, y: f32::NAN, r: 2.0 }], Nib::Ball, INK), [10.0, 0.0]);
+        assert_eq!(cap_note.pages.len(), 1);
+        let far_y = 1050.0 * (PAGE_H + PAGE_GAP);
+        cap_note.add_drawn_ink(Item::ink(vec![Point { x: 10.0, y: far_y, r: 2.0 }], Nib::Ball, INK), [10.0, far_y]);
+        assert!(cap_note.pages.len() <= 1001, "pages capped cleanly, got {}", cap_note.pages.len());
+
+        // Destroying a note prunes self.names.
+        let doomed_id = app.notes[i].id;
+        app.names.borrow_mut().insert(doomed_id, ("cached".into(), std::sync::Arc::from("cached")));
+        app.leave();
+        assert!(app.premise_pick.is_none() && app.pressed.is_none() && app.held.is_none());
+        app.destroy(i);
+        assert!(!app.names.borrow().contains_key(&doomed_id), "destroy prunes cached names");
+    }
+
+    #[test]
+    fn graph_zoom_rejects_invalid_scale_and_shifted_wave_autoscales() {
+        let b = crate::draw::rect(0.0, 0.0, 400.0, 300.0);
+        // Entirely negative small-amplitude wave (low < 0, high == 0): must zoom y-axis
+        // (tall < 0.5) instead of skipping autoscale when high == 0.
+        let mut g = crate::model::Graph::of("y = 0.2*sin(x) - 0.5", INK, b).expect("valid wave graph");
+        assert!(g.tall.is_finite() && g.tall < 0.5, "negative-only wave autoscales y-axis: tall={}", g.tall);
+        let before = (g.half, g.tall);
+        g.zoom(b, [200.0, 150.0], 0.0);
+        g.zoom(b, [200.0, 150.0], -2.0);
+        g.zoom(b, [200.0, 150.0], f32::NAN);
+        g.zoom(b, [200.0, 150.0], f32::INFINITY);
+        assert_eq!((g.half, g.tall), before, "non-positive/non-finite graph zoom is ignored");
     }
 }

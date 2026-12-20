@@ -8,29 +8,39 @@
 
 use app::reader::{Batch, BatchSink, Outcome, TextFormat};
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-use app::reader::Read;
+use app::reader::{outcome_from_batch_cached, Read};
+#[cfg(feature = "onnx-reader")]
+use app::reader::{transcript, LineReadCache};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
-
-#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-use app::reader::outcome_from_batch_cached;
-#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
 use std::thread;
 
-/// A worker handle. `send` is non-blocking and accepts one batch at a time.
-/// `cancel` marks the in-flight batch stale whenever newer ink is handed
-/// over; the worker polls it between decode steps. `enabled` is the
-/// writer's handwriting-reading switch: off releases the session and
-/// answers every batch unsure until it is back on.
+#[derive(Default)]
+struct Shared {
+    enabled: bool,
+    pending: Option<Batch>,
+    /// Highest batch id marked stale via `cancel()` or `set_enabled(false)`.
+    cancelled_through: u64,
+    /// Most recent batch id accepted by `send()`.
+    last_sent: u64,
+    /// Set whenever `set_enabled(true)` is called so load backoff resets immediately.
+    reset_retry: bool,
+    /// True while the worker currently holds an open ONNX session or is executing a batch.
+    session_loaded: bool,
+    busy: bool,
+    stopped: bool,
+}
+
+/// A worker handle. `send` is non-blocking and stores the next batch under a
+/// mutex/condvar separate from the `enabled` control state, so `set_enabled`
+/// never contends with the batch slot or fails `send` with `Full`. `cancel`
+/// marks any in-flight batch stale; the worker polls it between decode steps.
 #[derive(Clone)]
 pub(crate) struct Reader {
-    jobs: SyncSender<Batch>,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
     format: TextFormat,
     cancel: Arc<AtomicBool>,
-    enabled: Arc<AtomicBool>,
 }
 
 impl BatchSink for Reader {
@@ -51,50 +61,89 @@ impl BatchSink for Reader {
                 .collect();
             log_line(&format!("submit batch {} lines={} fps={}", batch.id, batch.lines.len(), fps.join(",")));
         }
-        self.cancel.store(true, Ordering::Relaxed);
-        self.jobs.try_send(batch).is_ok()
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stopped {
+            return false;
+        }
+        s.last_sent = batch.id;
+        s.pending = Some(batch);
+        cv.notify_one();
+        true
+    }
+
+    fn cancel(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.cancelled_through = s.last_sent;
+        self.cancel.store(true, Ordering::Release);
+        cv.notify_one();
     }
 }
 
 impl Reader {
     /// Turns reading on or off. Off marks any in-flight batch stale and
-    /// wakes the worker with an empty control batch so it drops its
-    /// session straight away instead of holding the model in memory.
-    /// The `allow` is for host test binaries, where only the worker
-    /// side of the switch is compiled (lib.rs calls this on Android).
+    /// wakes the worker directly via the condvar so it drops its session
+    /// without ever touching or blocking the batch queue.
     #[allow(dead_code)]
     pub(crate) fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::Relaxed);
-        if !on {
-            self.cancel.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.enabled = on;
+        if on {
+            s.reset_retry = true;
+        } else {
+            s.cancelled_through = s.last_sent;
+            self.cancel.store(true, Ordering::Release);
         }
-        let _ = self.jobs.try_send(Batch { id: u64::MAX, lines: Vec::new(), premise: None, scaffold: None });
+        cv.notify_all();
+    }
+
+    /// Disables the reader, cancels any in-flight batch, and waits (up to
+    /// `timeout`) for the worker to drop its ONNX session and exit any active
+    /// file-open before the caller deletes bundle files on disk.
+    #[allow(dead_code)]
+    pub(crate) fn disable_and_wait(&self, timeout: std::time::Duration) {
+        let (lock, cv) = &*self.shared;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.enabled = false;
+        s.pending = None;
+        s.cancelled_through = s.last_sent;
+        self.cancel.store(true, Ordering::Release);
+        cv.notify_all();
+        let _ = cv.wait_timeout_while(s, timeout, |s| !s.stopped && (s.session_loaded || s.busy));
     }
 
     #[cfg(feature = "reader-fixture")]
     pub(crate) fn new(reply: impl Fn(u64, Outcome) + Send + 'static, _note: impl Fn(String) + Send + 'static) -> Option<Self> {
-        let (jobs, requests) = sync_channel(1);
-        let enabled = Arc::new(AtomicBool::new(true));
-        let worker_enabled = enabled.clone();
+        let shared = Arc::new((
+            Mutex::new(Shared { enabled: true, ..Default::default() }),
+            Condvar::new(),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_shared = shared.clone();
+        let worker_cancel = cancel.clone();
         thread::Builder::new()
             .name("smartnotes-reader".into())
-            .spawn(move || run(templates(), requests, reply, worker_enabled))
+            .spawn(move || run(templates(), worker_shared, reply, worker_cancel))
             .ok()?;
-        Some(Reader { jobs, format: TextFormat::Exact, cancel: Arc::new(AtomicBool::new(false)), enabled })
+        Some(Reader { shared, format: TextFormat::Exact, cancel })
     }
 
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     pub(crate) fn new(reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static) -> Option<Self> {
-        let (jobs, requests) = sync_channel(1);
+        let shared = Arc::new((
+            Mutex::new(Shared { enabled: true, ..Default::default() }),
+            Condvar::new(),
+        ));
         let cancel = Arc::new(AtomicBool::new(false));
-        let enabled = Arc::new(AtomicBool::new(true));
+        let worker_shared = shared.clone();
         let worker_cancel = cancel.clone();
-        let worker_enabled = enabled.clone();
         thread::Builder::new()
             .name("smartnotes-reader".into())
-            .spawn(move || run_onnx(requests, reply, note, worker_cancel, worker_enabled))
+            .spawn(move || run_onnx(worker_shared, reply, note, worker_cancel))
             .ok()?;
-        Some(Reader { jobs, format: TextFormat::Latex, cancel, enabled })
+        Some(Reader { shared, format: TextFormat::Latex, cancel })
     }
 
     #[cfg(not(any(feature = "reader-fixture", feature = "onnx-reader")))]
@@ -104,8 +153,12 @@ impl Reader {
 }
 
 /// App stderr never reaches logcat, so reader timing goes through liblog.
+/// These lines carry what the reader read, so only a test build writes them.
 #[cfg(all(any(feature = "reader-fixture", feature = "onnx-reader"), target_os = "android"))]
 fn log_line(message: &str) {
+    if !crate::chatty() {
+        return;
+    }
     let mut msg = message.as_bytes().to_vec();
     msg.push(0);
     unsafe {
@@ -136,88 +189,187 @@ extern "C" {
 /// reader for the life of the process. Attempts happen only when a batch
 /// arrives, so retrying never keeps the app awake.
 #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
-fn run_onnx(jobs: std::sync::mpsc::Receiver<Batch>, reply: impl Fn(u64, Outcome) + Send + 'static, note: impl Fn(String) + Send + 'static, cancel: Arc<AtomicBool>, enabled: Arc<AtomicBool>) {
-    let mut reader: Option<app::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
-    let mut retry = app::reader::LoadRetry::new();
-    let mut cache = app::check::CheckCache::new();
-    let mut last_key: Option<(std::ffi::OsString, Option<std::ffi::OsString>)> = None;
-    while let Ok(batch) = jobs.recv() {
-        // The empty control batch only carries the enabled switch: off
-        // drops the session here, on makes the next load immediate.
-        if batch.id == u64::MAX {
-            if enabled.load(Ordering::Relaxed) {
-                retry.reset();
-            } else {
-                reader = None;
-            }
-            continue;
-        }
-        cancel.store(false, Ordering::Relaxed);
-        if !enabled.load(Ordering::Relaxed) {
-            reader = None;
-        }
-        if reader.is_none() && enabled.load(Ordering::Relaxed) {
-            if let Some(dir) = std::env::var_os("SMARTNOTES_READER_DIR") {
-                let lib = std::env::var_os("SMARTNOTES_READER_LIB");
-                let key = (dir.clone(), lib.clone());
-                if last_key.as_ref() != Some(&key) {
-                    retry.reset();
-                    last_key = Some(key);
-                }
-                if retry.due(std::time::Instant::now()) {
-                    let started = std::time::Instant::now();
-                    match smartnotes_onnx_reader::open_reader(std::path::Path::new(&dir), lib.as_deref().map(std::path::Path::new)) {
-                        Ok(mut r) => {
-                            retry.succeeded();
-                            r.set_cancel(cancel.clone());
-                            log_line(&format!("bundle loaded in {} ms", started.elapsed().as_millis()));
-                            note(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16]));
-                            reader = Some(r);
-                        }
-                        Err(e) => {
-                            retry.failed(std::time::Instant::now());
-                            log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
-                            note(format!("Line reader unavailable: {e}"));
-                        }
-                    }
-                }
-            }
-        }
-        let reads: Vec<Read> = batch
-            .lines
-            .iter()
-            .map(|line| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Read::unsure();
-                }
-                match (line, &mut reader) {
-                    (Some(input), Some(reader)) => {
-                        let started = std::time::Instant::now();
-                        let d = reader.read_detailed(input);
-                        log_line(&format!("text={:?} min_p={:?} calibrated={:?} why={:?} ms={}", d.text, d.min_prob, d.calibrated, d.why, started.elapsed().as_millis()));
-                        d.read()
-                    }
-                    _ => Read::unsure(),
-                }
-            })
-            .collect();
-        // Checking runs here, on the worker; the render thread only
-        // applies the outcome.
-        let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Latex, &mut cache);
-        log_line(&format!("reply batch {} texts={:?} states={:?}", batch.id, outcome.texts, outcome.states));
-        reply(batch.id, outcome);
+fn current_reader_paths() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    #[cfg(target_os = "android")]
+    {
+        crate::reader_paths()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        (
+            std::env::var_os("SMARTNOTES_READER_DIR").map(std::path::PathBuf::from),
+            std::env::var_os("SMARTNOTES_READER_LIB").map(std::path::PathBuf::from),
+        )
     }
 }
 
-/// One predetermined fixture line: the raster the generated ink builds
+#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+fn run_onnx(
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+    reply: impl Fn(u64, Outcome) + Send + 'static,
+    note: impl Fn(String) + Send + 'static,
+    cancel: Arc<AtomicBool>,
+) {
+    let mut reader: Option<app::reader_onnx::OnnxReader<smartnotes_onnx_reader::Session>> = None;
+    let mut retry = app::reader::LoadRetry::new();
+    let mut cache = app::check::CheckCache::new();
+    let mut line_cache = LineReadCache::new();
+    let mut last_key: Option<(std::path::PathBuf, Option<std::path::PathBuf>)> = None;
+    let (lock, cv) = &*shared;
+    loop {
+        let (batch, enabled, pre_cancelled) = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if s.stopped {
+                    drop(reader);
+                    s.session_loaded = false;
+                    s.busy = false;
+                    cv.notify_all();
+                    return;
+                }
+                if s.reset_retry {
+                    s.reset_retry = false;
+                    retry.reset();
+                }
+                if !s.enabled && reader.is_some() {
+                    reader = None;
+                    line_cache.clear();
+                    s.session_loaded = false;
+                    cv.notify_all();
+                }
+                if let Some(batch) = s.pending.take() {
+                    let pre_cancelled = !s.enabled || batch.id <= s.cancelled_through;
+                    cancel.store(pre_cancelled, Ordering::Release);
+                    s.busy = true;
+                    break (batch, s.enabled, pre_cancelled);
+                }
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let batch_id = batch.id;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !enabled {
+                reader = None;
+                line_cache.clear();
+            }
+            if pre_cancelled {
+                let unsure = vec![Read::unsure(); batch.lines.len()];
+                return outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache);
+            }
+            if reader.is_none() && enabled {
+                let (dir, lib) = current_reader_paths();
+                if let Some(dir) = dir {
+                    let key = (dir.clone(), lib.clone());
+                    if last_key.as_ref() != Some(&key) {
+                        retry.reset();
+                        last_key = Some(key);
+                    }
+                    if retry.due(std::time::Instant::now()) {
+                        let started = std::time::Instant::now();
+                        match smartnotes_onnx_reader::open_reader(&dir, lib.as_deref()) {
+                            Ok(mut r) => {
+                                retry.succeeded();
+                                r.set_cancel(cancel.clone());
+                                line_cache.set_key(&r.bundle.digest);
+                                log_line(&format!(
+                                    "bundle {} loaded in {} ms",
+                                    &r.bundle.digest[..16],
+                                    started.elapsed().as_millis()
+                                ));
+                                // Clears what an earlier failed load said.
+                                note(String::new());
+                                reader = Some(r);
+                            }
+                            Err(e) => {
+                                retry.failed(std::time::Instant::now());
+                                log_line(&format!("bundle load failed in {} ms: {e}", started.elapsed().as_millis()));
+                                note(format!("The reader couldn't start, so written lines stay grey: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            let read_all_lines = batch.scaffold.is_some() || batch.freeform;
+            let mut reads = vec![Read::unsure(); batch.lines.len()];
+            for (idx, line) in batch.lines.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(input) = line else {
+                    if !read_all_lines {
+                        break;
+                    }
+                    continue;
+                };
+                let read = if let Some(cached) = line_cache.get(input.fingerprint) {
+                    cached.clone()
+                } else if let Some(active) = &mut reader {
+                    let started = std::time::Instant::now();
+                    let d = active.read_detailed(input);
+                    log_line(&format!(
+                        "text={:?} min_p={:?} calibrated={:?} why={:?} ms={}",
+                        d.text,
+                        d.min_prob,
+                        d.calibrated,
+                        d.why,
+                        started.elapsed().as_millis()
+                    ));
+                    let read = d.read();
+                    if !matches!(
+                        d.why,
+                        Some(app::reader_onnx::Why::Cancelled | app::reader_onnx::Why::Session)
+                    ) && !cancel.load(Ordering::Acquire)
+                    {
+                        line_cache.insert(input.fingerprint, read.clone());
+                    }
+                    read
+                } else {
+                    Read::unsure()
+                };
+                let stop_here = !read_all_lines && transcript(&read, TextFormat::Latex).is_none();
+                reads[idx] = read;
+                if stop_here {
+                    break;
+                }
+            }
+            // Checking runs here, on the worker; the render thread only
+            // applies the outcome.
+            outcome_from_batch_cached(&batch, &reads, TextFormat::Latex, &mut cache)
+        }));
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                log_line(&format!("worker panic on batch {batch_id}; recovering unsure"));
+                reader = None;
+                line_cache.clear();
+                cache = app::check::CheckCache::new();
+                let unsure = vec![Read::unsure(); batch.lines.len()];
+                outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache)
+            }
+        };
+        {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.enabled && reader.is_some() {
+                reader = None;
+                line_cache.clear();
+            }
+            s.session_loaded = reader.is_some();
+            s.busy = false;
+            cv.notify_all();
+        }
+        log_line(&format!("reply batch {} texts={:?} states={:?}", batch_id, outcome.texts, outcome.states));
+        reply(batch_id, outcome);
+    }
+}
+
+/// One predetermined fixture line: the rasters the generated ink builds
+/// (raw and default-neatened, since pen replay through `App` neatens on lift)
 /// and the transcript it must read as.
 #[cfg(feature = "reader-fixture")]
 struct Template {
-    pixels: Vec<u8>,
+    /// `(pixels, stroke_bounds)` variants for this exact generated line.
+    variants: Vec<(Vec<u8>, String)>,
     read: Read,
-    /// Mapped-stroke bounds, for lane logs comparing replayed ink to the
-    /// template it should match.
-    bounds: String,
 }
 
 #[cfg(feature = "reader-fixture")]
@@ -273,21 +425,31 @@ const TEMPLATE_MARGIN: f64 = 0.05;
 fn template_read(templates: &[Template], input: &app::line_input::Input) -> Read {
     let (mut best, mut second) = (0usize, 0.0f64);
     let mut best_iou = 0.0f64;
+    let mut best_bounds = "";
     for (i, template) in templates.iter().enumerate() {
-        let iou = ink_iou(&input.pixels, &template.pixels);
+        let mut iou = 0.0f64;
+        let mut bounds = "";
+        for (pixels, b) in &template.variants {
+            let v = ink_iou(&input.pixels, pixels);
+            if v >= iou {
+                iou = v;
+                bounds = b.as_str();
+            }
+        }
         if iou > best_iou {
             second = best_iou;
             best_iou = iou;
             best = i;
+            best_bounds = bounds;
         } else if iou > second {
             second = iou;
         }
     }
     if best_iou >= TEMPLATE_MIN_IOU && best_iou - second >= TEMPLATE_MARGIN {
-        log_line(&format!("fixture match fp={:x} iou={:.3} text={:?} input[{}] template[{}]", input.fingerprint, best_iou, templates[best].read.text, stroke_bounds(&input.strokes), templates[best].bounds));
+        log_line(&format!("fixture match fp={:x} iou={:.3} text={:?} input[{}] template[{}]", input.fingerprint, best_iou, templates[best].read.text, stroke_bounds(&input.strokes), best_bounds));
         templates[best].read.clone()
     } else {
-        log_line(&format!("fixture no-match fp={:x} best_iou={:.3} second={:.3} input[{}] best_template[{}]", input.fingerprint, best_iou, second, stroke_bounds(&input.strokes), templates[best].bounds));
+        log_line(&format!("fixture no-match fp={:x} best_iou={:.3} second={:.3} input[{}] best_template[{}]", input.fingerprint, best_iou, second, stroke_bounds(&input.strokes), best_bounds));
         Read::unsure()
     }
 }
@@ -295,34 +457,57 @@ fn template_read(templates: &[Template], input: &app::line_input::Input) -> Read
 #[cfg(feature = "reader-fixture")]
 fn run(
     templates: Vec<Template>,
-    jobs: std::sync::mpsc::Receiver<Batch>,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
     reply: impl Fn(u64, Outcome) + Send + 'static,
-    enabled: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
 ) {
     let mut cache = app::check::CheckCache::new();
-    while let Ok(batch) = jobs.recv() {
-        if batch.id == u64::MAX {
-            continue;
-        }
-        let on = enabled.load(Ordering::Relaxed);
-        let reads: Vec<Read> = batch
-            .lines
-            .iter()
-            .map(|line| match line {
-                Some(input) if on => template_read(&templates, input),
-                _ => Read::unsure(),
-            })
-            .collect();
-        // Checking runs here, on the worker; the render thread only
-        // applies the outcome.
-        let outcome = outcome_from_batch_cached(&batch, &reads, TextFormat::Exact, &mut cache);
-        log_line(&format!("reply batch {} texts={:?} states={:?}", batch.id, outcome.texts, outcome.states));
+    let (lock, cv) = &*shared;
+    loop {
+        let (batch, on, pre_cancelled) = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if s.stopped {
+                    return;
+                }
+                if let Some(batch) = s.pending.take() {
+                    let pre_cancelled = !s.enabled || batch.id <= s.cancelled_through;
+                    cancel.store(pre_cancelled, Ordering::Release);
+                    break (batch, s.enabled, pre_cancelled);
+                }
+                s = cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let batch_id = batch.id;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let reads: Vec<Read> = if pre_cancelled || !on {
+                vec![Read::unsure(); batch.lines.len()]
+            } else {
+                batch
+                    .lines
+                    .iter()
+                    .map(|line| match line {
+                        Some(input) => template_read(&templates, input),
+                        _ => Read::unsure(),
+                    })
+                    .collect()
+            };
+            // Checking runs here, on the worker; the render thread only
+            // applies the outcome.
+            outcome_from_batch_cached(&batch, &reads, TextFormat::Exact, &mut cache)
+        }))
+        .unwrap_or_else(|_| {
+            cache = app::check::CheckCache::new();
+            let unsure = vec![Read::unsure(); batch.lines.len()];
+            outcome_from_batch_cached(&batch, &unsure, TextFormat::Exact, &mut cache)
+        });
+        log_line(&format!("reply batch {} texts={:?} states={:?}", batch_id, outcome.texts, outcome.states));
         // The fixture pauses before replying, as a slow real reader would,
         // so lane runs can edit, navigate away or supersede the batch while
         // it is in flight and watch the outcome land (or be dropped). The
         // delay is the fixture's own; transport timing is in the logs.
         std::thread::sleep(std::time::Duration::from_millis(3000));
-        reply(batch.id, outcome);
+        reply(batch_id, outcome);
     }
 }
 
@@ -332,18 +517,24 @@ fn run(
 /// altered ink is never guessed.
 #[cfg(feature = "reader-fixture")]
 pub(crate) fn fixture_note() -> app::model::Note {
+    fixture_note_neatened(0)
+}
+
+#[cfg(feature = "reader-fixture")]
+fn fixture_note_neatened(level: u8) -> app::model::Note {
     use app::draw::rect;
     use app::hand::write;
     use app::model::{Item, Nib, Question};
     use app::theme::INK;
 
     let mut note = app::model::Note::blank(9, "reader", INK);
-    note.questions.push(Question { frame: rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    note.questions.push(Question { frame: rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     let expected = ["2x+6=14", "2x=8", "x=4"];
     for (row, text) in expected.iter().enumerate() {
         let y = 100.0 + row as f32 * 100.0;
         for (_, strokes) in write(text, 40.0, y, 48.0, 7 + row as u32) {
             for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                let points = app::neaten::neaten(&points, level);
                 let mut item = Item::ink(points, Nib::Ball, INK);
                 item.question = Some(0);
                 note.items_mut().push(item);
@@ -358,15 +549,24 @@ fn templates() -> Vec<Template> {
     use app::line_input::build;
     use app::lines::group;
 
-    let note = fixture_note();
-    let strokes: Vec<&app::model::Item> = note.in_question(0).collect();
     let texts = ["2x+6=14", "2x=8", "x=4"];
-    group(&strokes)
+    let raw = fixture_note_neatened(0);
+    let neat = fixture_note_neatened(app::neaten::DEFAULT);
+    let raw_strokes: Vec<&app::model::Item> = raw.in_question(0).collect();
+    let neat_strokes: Vec<&app::model::Item> = neat.in_question(0).collect();
+    let raw_groups = group(&raw_strokes);
+    let neat_groups = group(&neat_strokes);
+    texts
         .iter()
-        .zip(texts.iter())
-        .map(|(line, text)| {
-            let input = build(&strokes, line).expect("fixture line input");
-            Template { pixels: input.pixels, read: Read::sure(*text), bounds: stroke_bounds(&input.strokes) }
+        .enumerate()
+        .map(|(i, text)| {
+            let a = build(&raw_strokes, &raw_groups[i]).expect("fixture line input");
+            let b = build(&neat_strokes, &neat_groups[i]).expect("neatened fixture line input");
+            let variants = vec![
+                (a.pixels, stroke_bounds(&a.strokes)),
+                (b.pixels, stroke_bounds(&b.strokes)),
+            ];
+            Template { variants, read: Read::sure(*text) }
         })
         .collect()
 }

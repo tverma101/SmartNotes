@@ -74,6 +74,8 @@ How to read a row:
 | 2x + 6 = 14 → 2x = 20 | red |
 | 2x + 6 = 14 → x = 4 | green |
 | 2x + 6 = 14 → x = 5 | red |
+| 2n + 3 = 11 → n = 4 | green |
+| 2n + 3 = 11 → n = 5 | red |
 
 ## Quadratic equations
 
@@ -122,6 +124,36 @@ negative and compound inequalities. **Next step:** none.
 | 1 < x + 2 < 4 → -1 < x < 2 | green |
 | 1 < x + 2 < 4 → -1 < x < 6 | red |
 | \|x\| < 3 → -3 < x < 3 | green |
+
+## Proportions and percent
+
+**Summary:** covered for one unknown in a colon proportion, in any slot,
+and for exact `a% of b`, percent-change, and increase/decrease claims. Two
+names or an unknown on both sides stay grey. **Next step:** none; a bare
+`a% of b` has nothing to judge.
+
+| Step | Verdict today |
+| --- | --- |
+| 2:3 = x:6, then x = 4 | green |
+| 2:3 = x:6, then x = 5 | red |
+| 3:x = 4:8, then x = 6 | green |
+| x:3 = 4:6, then x = 2 | green |
+| 2:3 = x/6, then x = 4 | green |
+| x/6 = 2:3, then x = 4 | green |
+| 2/3 = 4:x, then x = 6 | green |
+| a:3 = 4:6, then a = 2 | green |
+| theta:3 = 4:6, then theta = 2 | green |
+| 2:x = x:8, then x = 4 | grey |
+| a:3 = b:6, then a = 2 | grey |
+| y:3 = 4:6, then y = 2 | grey |
+| 25% of 80 = 20 | green |
+| 25% of 80 = 25 | red |
+| percent change from 80 to 100 = 25% | green |
+| percent change from 100 to 80 = -20% | green |
+| percent change from 80 to 100 = 20% | red |
+| increase 80 by 25% = 100 | green |
+| increase 80 by 25% = 110 | red |
+| decrease 80 by 25% = 60 | green |
 
 ## Polynomials and rational expressions
 
@@ -251,9 +283,12 @@ no general term and stays grey. **Next step:** none.
 ## Trigonometry
 
 **Summary:** partly covered. Special-angle values (radians and degrees),
-bounded equations with complete solution sets, and two-angle sum and
-difference identities written as one line
+exact one-angle givens (one value for a named angle proves the magnitudes of
+the other five functions; a wrong magnitude is red and a quadrant-decided
+negative sign is grey), bounded equations with complete solution sets, and
+two-angle sum and difference identities written as one line
 ([#148](https://github.com/tverma101/SmartNotes/issues/148)) are covered.
+A bounded equation may name its angle with any one free letter or `theta`.
 Writing only an expansion under a bare `sin(x+y)` is not an identity claim
 and stays grey. One true angle alone is grey (incomplete), not red; see
 [Notable findings](#notable-findings). Domain-only rewrites such as
@@ -280,6 +315,19 @@ named in the tip; a false twin stays red.
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = 5pi/6 | green |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 | grey |
 | sin(x) = 1/2 for 0 <= x <= 2pi → x = pi/6 or x = pi/2 | red |
+| sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 or theta = 5pi/6 | green |
+| sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 | grey |
+| sin(theta) = 1/2 for 0 <= theta <= 2pi → theta = pi/6 or theta = 7pi/6 | red |
+| sin(a)=3/5 → cos(a)=4/5 | grey |
+| sin(a)=3/5 → cos(a)=3/5 | red |
+| sin(a)=3/5 → tan(a)=3/4 | grey |
+| sin(a)=3/5 → cos(a)=-4/5 | grey |
+| sin(a)=3/5 → csc(a)=5/3 | green |
+| sin A = 3/5 → cos(a)=4/5 | grey |
+| sin θ = 3/5 → cos(theta)=4/5 | grey |
+| sin(a)=1/2 → cos(a)=sqrt(3)/2 | grey |
+| sin(a)=1/2 → cos(a)=sqrt(3)/3 | red |
+| sin(a)=1/2 → cos(a)=0.866 | grey |
 
 ## Coordinate geometry
 
@@ -315,25 +363,33 @@ points, conics that are not circles, and polar coordinates stay grey.
 
 ## Right triangles and Pythagoras
 
-**Summary:** partly covered. The unknown must be written as `x`: with `a`
-the same work is grey. The positive root alone is grey (incomplete), not
-red; see [Notable findings](#notable-findings). **Next step:** none.
+**Summary:** partly covered. Any one free letter that is not reserved,
+and `theta`, may name the unknown, so ordinary algebra in `a` is judged
+exactly as in `x`. A box with a given, unit, series, sequence, statistics,
+probability, discrete, matrix, vector, coordinate or written-differential
+claim keeps its written names. Either root alone is still grey
+(incomplete), not red; see [Notable findings](#notable-findings).
+**Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
 | 3^2 + 4^2 = 5^2 | green |
 | x^2 + 3^2 = 5^2 → x = 4 or x = -4 | green |
+| a^2 + 3^2 = 5^2 → a = 4 or a = -4 | green |
+| a^2 + 3^2 = 5^2 → a = 5 or a = -4 | red |
 | x^2 + 3^2 = 5^2 → x = 4 | grey |
 | x^2 + 3^2 = 5^2 → x = 6 or x = -6 | red |
 | a^2 + 3^2 = 5^2 → a = 4 | grey |
+| a^2 + 3^2 = 5^2 → a = -4 | grey |
 
 ## Area, perimeter and volume
 
 **Summary:** partly covered. Unit arithmetic is covered (including a lone
 unit claim, fixed in the audit PR). Claims whose value is a polynomial in
 `pi` with exact rational coefficients are green or red by their
-coefficients, with `pi` never replaced by a decimal; generic formula
-claims with a named radius stay grey.
+coefficients, with `pi` never replaced by a decimal. A named formula is
+checked when the names it uses have exact values from earlier lines; a
+formula on its own is a definition and stays grey.
 
 | Step | Verdict today |
 | --- | --- |
@@ -344,7 +400,34 @@ claims with a named radius stay grey.
 | pi*2^2*5 = 20pi | green |
 | pi*2^2*5 = 21pi | red |
 | A = pi*r^2 | grey |
+| A = pi*r^2 → r = 3 → A = 9pi | green |
+| A = pi*r^2 → r = 3 → A = 18pi | red |
+| C = 2*pi*r → r = 3 → C = 6pi | green |
+| V = l*w*h → l = 2 → w = 3 → h = 4 → V = 24 | green |
+| V = l*w*h → l = 2 → V = 24 | grey |
+| r = 3 m → m = 2 → A = pi*r^2 → A = 36pi | grey |
+| A = 2x+1 → A = pi*r^2 → r = 3 → A = 9pi | grey |
+| A = sqrt(2) → A = pi*r^2 → r = 3 → A = 9pi | grey |
+| m = 2 → 2 m = 10 | grey |
 | 2*3 + 2*4 = 14 | green |
+
+## Customary units and temperature
+
+**Summary:** covered exactly. US-customary length, mass and liquid volume
+convert with exact rational factors, and °C, °F and K convert as affine
+temperatures. A wrong value is red; a mass-to-volume conversion stays grey
+because the claim states no density. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| 5 ft = 60 in | green |
+| 1 lb = 16 oz | green |
+| 1 gal = 128 fl oz | green |
+| 1 fl oz = 29.5735295625 mL | green |
+| 100 °C = 212 °F | green |
+| 32 °F = 0 °C | green |
+| 5 ft = 2 m | red |
+| 1 kg = 1 L | grey |
 
 ## Complex numbers
 

@@ -52,10 +52,17 @@ pub(crate) struct Aid {
     lift: Option<(i32, usize, f32, f32, f64)>,
     carry: Option<Carry>,
     checks: Vec<(usize, Check)>,
-    checked: Option<(Id, u32)>,
+    checked: Option<(Id, u32, Template)>,
+    /// Cached per-page sketch presence for `offer_graph` while typing equations.
+    sketch_present: Option<(Id, u32, usize, bool)>,
+    /// Cached graph geometry for unchanged plots, avoiding 600-sample root
+    /// finding and label collision sweeps on every frame.
+    plot_cache: std::collections::HashMap<PlotKey, std::rc::Rc<Vec<Drawn>>>,
     /// What's being typed is to be graphed.
     pub equation: bool,
 }
+
+type PlotKey = (String, [u32; 2], u32, u32, Rgba, [u32; 4], Rgba);
 
 impl Aid {
     pub fn moving(&self) -> bool {
@@ -76,6 +83,28 @@ impl Aid {
     /// Fingers are moving the open graph.
     pub(crate) fn holding(&self) -> bool {
         !self.fingers.is_empty()
+    }
+    pub(crate) fn draw_graph_cached(&mut self, l: &mut Layer, t: &mut Text, g: &Graph, b: Rect, paper: Rgba) {
+        let key: PlotKey = (
+            g.text.clone(),
+            [g.mid[0].to_bits(), g.mid[1].to_bits()],
+            g.half.to_bits(),
+            g.tall.to_bits(),
+            g.color,
+            [b.x.to_bits(), b.y.to_bits(), b.w.to_bits(), b.h.to_bits()],
+            paper,
+        );
+        let marks = if let Some(hit) = self.plot_cache.get(&key) {
+            std::rc::Rc::clone(hit)
+        } else {
+            let built = std::rc::Rc::new(g.marks(t, b, paper));
+            if self.plot_cache.len() >= 32 {
+                self.plot_cache.clear();
+            }
+            self.plot_cache.insert(key, std::rc::Rc::clone(&built));
+            built
+        };
+        Graph::draw_marks(&marks, l, t);
     }
 
     /// A graph is open, for moving about in it.
@@ -117,6 +146,7 @@ pub(crate) fn between(from: &[Point], to: &[Point], k: f32) -> Vec<Point> {
 // ---- a graph on the page ----
 
 /// What a graph is made of, for the screen and for a PDF.
+#[derive(Clone)]
 pub(crate) enum Drawn {
     /// Filled, and outlined.
     Box(Rect, Rgba, Rgba),
@@ -155,7 +185,7 @@ impl Graph {
             let need = (high - low) / 2.0 + more * 0.5;
             y = (low + high) / 2.0;
             tall = if need > reach { nice(need / reach) } else { 1.0 };
-        } else if waves && low.max(high.abs()) > 1e-3 {
+        } else if waves && low.abs().max(high.abs()) > 1e-3 {
             tall = nice(marks.iter().fold(0.0, |m, p| p[1].abs().max(m)) * 1.1 / reach).min(1.0);
         }
         Some(Graph { text: text.trim().into(), mid: [((lo + hi) / 2.0) as f32, y as f32], half: half as f32, tall: tall as f32, color })
@@ -180,6 +210,9 @@ impl Graph {
 
     /// Zooms about a point on the page.
     pub fn zoom(&mut self, b: Rect, at: P, by: f32) {
+        if !by.is_finite() || by <= 0.0 {
+            return;
+        }
         let [x, y] = self.view(b).read(at);
         let half = (self.half / by).clamp(0.05, 2000.0);
         let k = half / self.half;
@@ -214,6 +247,13 @@ impl Graph {
         // Numbers go wherever the curve doesn't.
         let clear = |r: &Rect| {
             let hit = |s: &[P]| {
+                if s[0][0].max(s[1][0]) < r.x
+                    || s[0][0].min(s[1][0]) > r.right()
+                    || s[0][1].max(s[1][1]) < r.y
+                    || s[0][1].min(s[1][1]) > r.bottom()
+                {
+                    return false;
+                }
                 let n = ((s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]) / 3.0).ceil() as i32;
                 (0..=n).any(|i| {
                     let t = i as f32 / n.max(1) as f32;
@@ -267,17 +307,22 @@ impl Graph {
         out
     }
 
-    pub fn draw(&self, l: &mut Layer, t: &mut Text, b: Rect, paper: Rgba) {
-        for m in self.marks(t, b, paper) {
+    pub(crate) fn draw_marks(marks: &[Drawn], l: &mut Layer, t: &mut Text) {
+        for m in marks {
             match m {
-                Drawn::Box(r, c, e) => l.round(r, 6.0, 1.5, c, e),
-                Drawn::Path(p, w, c) => l.path(&p, w, c),
-                Drawn::Dot(p, r, c, e) => l.round(rect(p[0] - r, p[1] - r, 2.0 * r, 2.0 * r), r, r * 0.45, c, e),
+                Drawn::Box(r, c, e) => l.round(*r, 6.0, 1.5, *c, *e),
+                Drawn::Path(p, w, c) => l.path(p, *w, *c),
+                Drawn::Dot(p, r, c, e) => l.round(rect(p[0] - r, p[1] - r, 2.0 * r, 2.0 * r), *r, r * 0.45, *c, *e),
                 Drawn::Word(p, size, c, s) => {
-                    l.text(t, Face::Regular, size, p[0], p[1], c, &s);
+                    l.text(t, Face::Regular, *size, p[0], p[1], *c, s);
                 }
             }
         }
+    }
+
+    pub fn draw(&self, l: &mut Layer, t: &mut Text, b: Rect, paper: Rgba) {
+        let marks = self.marks(t, b, paper);
+        Self::draw_marks(&marks, l, t);
     }
 }
 
@@ -365,12 +410,29 @@ impl App {
         if let Some((id, k, x, y, _)) = self.aid.lift.filter(|l| now >= l.4 + LIFT) {
             self.aid.lift = None;
             let Some(n) = self.note() else { return };
-            let onto = sketch::find(&strokes(n, page_at(n.items()[k].bounds.y)));
+            let Some(item) = n.items().get(k).filter(|i| i.alive) else { return };
+            let onto = sketch::find(&strokes(n, page_at(item.bounds.y)));
             self.cancel();
             self.forget_touches();
             self.aid.carry = Some(Carry { id, k, at: [x, y], onto });
             self.dirty = true;
         }
+    }
+
+    /// Aborts any active graph drag, equation lift/carry, or tidy offer so
+    /// undo/redo/leave/back never index stale items or commit corrupted swaps.
+    pub(crate) fn cancel_aid(&mut self) {
+        if let (Some(k), Some(was)) = (self.aid.open, self.aid.was.take()) {
+            if let Some(n) = self.note_mut() {
+                if let Some(slot) = n.items_mut().get_mut(k) {
+                    *slot = was;
+                }
+            }
+        }
+        self.aid.fingers.clear();
+        self.aid.lift = None;
+        self.aid.carry = None;
+        self.aid.forget();
     }
 
     fn tidy_graphs(&mut self) {
@@ -417,7 +479,11 @@ impl App {
     fn free_spot(&self, n: &Note, by: Rect, w: f32, h: f32) -> Rect {
         let page = page_at(by.y);
         let taken: Vec<Rect> = n.live_items().filter(|i| !matches!(i.body, Body::Link { .. })).map(|i| self.written(i)).collect();
-        let frames: Vec<Rect> = n.alive().map(|q| n.questions[q].frame).collect();
+        let frames: Vec<Rect> = n
+            .alive()
+            .filter(|&q| !n.questions[q].auto)
+            .map(|q| n.questions[q].frame)
+            .collect();
         let free = |r: &Rect| {
             let room = page_rect(page_at(r.y)).grow(-16.0);
             let on = r.x >= room.x && r.right() <= room.right() && r.y >= room.y && r.bottom() <= room.bottom();
@@ -551,6 +617,16 @@ impl App {
             if let Some(n) = self.note_mut() {
                 n.items_mut()[k] = was;
             }
+        }
+    }
+
+    /// Cancels an active plot interaction only when `id` participated in it.
+    pub(crate) fn drop_plot_pointer(&mut self, id: i32) {
+        if self.aid.fingers.iter().any(|f| f.0 == id)
+            || self.aid.lift.is_some_and(|l| l.0 == id)
+            || self.aid.carry.as_ref().is_some_and(|c| c.id == id)
+        {
+            self.drop_plot();
         }
     }
 
@@ -775,7 +851,7 @@ impl App {
     /// Looks again at every graph that has an equation, if anything changed.
     pub(crate) fn check_graphs(&mut self, id: usize) {
         let n = &self.notes[id];
-        if self.aid.checked == Some((n.id, n.rev())) {
+        if self.aid.checked == Some((n.id, n.rev(), n.template)) {
             return;
         }
         let mut out = Vec::new();
@@ -798,7 +874,7 @@ impl App {
             };
             out.push((k, sketch::check(&all, &s, &f, drop, *worth, square)));
         }
-        self.aid.checked = Some((n.id, n.rev()));
+        self.aid.checked = Some((n.id, n.rev(), n.template));
         self.aid.checks = out;
     }
 
@@ -846,13 +922,25 @@ impl App {
         if self.equation(k).is_none() {
             return;
         }
-        let Some(n) = self.note() else { return };
-        let i = &n.items()[k];
+        let Some((note_id, note_rev, page, written_box)) = self.note().and_then(|n| {
+            let i = n.items().get(k)?;
+            Some((n.id, n.rev(), page_at(i.bounds.y), self.written(i).grow(10.0)))
+        }) else {
+            return;
+        };
+        let has_sketch = match self.aid.sketch_present {
+            Some((nid, rev, p, present)) if nid == note_id && rev == note_rev && p == page => present,
+            _ => {
+                let present = self.note().is_some_and(|n| !sketch::find(&strokes(n, page)).is_empty());
+                self.aid.sketch_present = Some((note_id, note_rev, page, present));
+                present
+            }
+        };
         let mut all = vec![(GRAPH, "Graph it", Hit::GraphIt(k))];
-        if !sketch::find(&strokes(n, page_at(i.bounds.y))).is_empty() {
+        if has_sketch {
             all.push((CHECK, "Check my graph", Hit::CheckIt(k)));
         }
-        let b = self.camera.to_screen(self.written(i).grow(10.0));
+        let b = self.camera.to_screen(written_box);
         let wide: f32 = all.iter().map(|a| self.scene.text.width(Face::SemiBold, 16.0, a.1) + 62.0 + 10.0).sum();
         let mut x = b.x.clamp(12.0, (self.w - wide - 12.0).max(12.0));
         for (glyph, name, hit) in all {
@@ -949,9 +1037,27 @@ impl App {
                 continue;
             }
             let known = !c.right.is_empty();
+            let max_w = (self.w - 24.0).max(80.0);
+            let fixed = 44.0 + 14.0 + if known { 46.0 + 24.0 } else { 0.0 } + 42.0;
+            let (said_text, worth_text) = {
+                let t = &self.scene.text;
+                let said_w = t.width(Face::SemiBold, 15.0, &c.said);
+                let scale_w = if known { t.width(Face::Regular, 15.0, &worth) } else { 0.0 };
+                if fixed + said_w + scale_w <= max_w {
+                    (c.said.clone(), worth)
+                } else {
+                    let avail = (max_w - fixed).max(20.0);
+                    let worth_room = if known { (avail * 0.42).min(scale_w) } else { 0.0 };
+                    let said_room = (avail - worth_room).max(16.0);
+                    (
+                        t.fit(Face::SemiBold, 15.0, &c.said, said_room).to_string(),
+                        if known { t.fit(Face::Regular, 15.0, &worth, worth_room).to_string() } else { worth },
+                    )
+                }
+            };
             let t = &self.scene.text;
-            let (said, scale) = (t.width(Face::SemiBold, 15.0, &c.said), t.width(Face::Regular, 15.0, &worth));
-            let w = 44.0 + said + 14.0 + if known { 46.0 + scale + 24.0 } else { 0.0 } + 42.0;
+            let (said, scale) = (t.width(Face::SemiBold, 15.0, &said_text), t.width(Face::Regular, 15.0, &worth_text));
+            let w = (fixed + said + if known { scale } else { 0.0 }).min(max_w);
             // Below it, or on it if there's no room below.
             let y = (b.bottom() + 12.0).min(floor - 44.0).max(top);
             let r = rect((b.x + b.w / 2.0 - w / 2.0).clamp(12.0, (self.w - w - 12.0).max(12.0)), y, w, 44.0);
@@ -962,7 +1068,7 @@ impl App {
             let l = &mut self.scene.ui;
             l.raised(r, 14.0, CARD);
             l.round(rect(r.x + 18.0, r.y + 16.0, 12.0, 12.0), 3.0, 0.0, color, color);
-            let mut x = l.text(&mut self.scene.text, Face::SemiBold, 15.0, r.x + 40.0, r.y + 27.0, TEXT, &c.said) + 14.0;
+            let mut x = l.text(&mut self.scene.text, Face::SemiBold, 15.0, r.x + 40.0, r.y + 27.0, TEXT, &said_text) + 14.0;
             let rule = |l: &mut Layer, x: f32| l.fill(rect(x, r.y + 12.0, 1.0, 20.0), LINE);
             rule(l, x);
             let mut spots = vec![(r, Hit::Chrome)];
@@ -971,13 +1077,13 @@ impl App {
                 spots.push((rect(x, r.y, 46.0, r.h), Hit::Peek(k)));
                 x += 46.0;
                 rule(l, x);
-                let end = l.text(&mut self.scene.text, Face::Regular, 15.0, x + 12.0, r.y + 27.0, TEXT, &worth) + 12.0;
+                let end = l.text(&mut self.scene.text, Face::Regular, 15.0, x + 12.0, r.y + 27.0, TEXT, &worth_text) + 12.0;
                 spots.push((rect(x, r.y, end - x, r.h), Hit::Worth(k)));
                 x = end;
                 rule(l, x);
             }
             icon(l, CLOSE, x + 21.0, r.y + 22.0, 0.65, SOFT);
-            spots.push((rect(x, r.y, r.right() - x, r.h), Hit::Unlink(k)));
+            spots.push((rect(x, r.y, (r.right() - x).max(1.0), r.h), Hit::Unlink(k)));
             spots.into_iter().for_each(|(r, h)| self.hit(r, h));
         }
     }

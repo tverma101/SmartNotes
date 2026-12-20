@@ -84,6 +84,19 @@ working bundle installed, an absent or refused import keeps every line
 grey and says so on the AI page. Sessions are created once and reused, inference runs off
 the UI thread, and an idle app still draws nothing.
 
+Android packed reader: `SMARTNOTES_READER_BUNDLE=<bundle-dir>
+./android/build.sh` does the same build with the bundle inside the APK
+(`assets/reader/`, about 28 MB more), so a fresh install reads handwriting
+with nothing to push. On launch the app unpacks it to a staging folder
+unless the installed bundle already has the same manifest, and core verifies
+and installs it like any other offer; a pushed bundle still comes first. It
+is for a copy on your own tablet: a Play bundle refuses the option, and so
+does a build with a download address. Where nothing can be downloaded,
+Settings → SmartNotes AI turns reading off and on and has no delete row.
+
+What the reader read is logged only by test builds: a debuggable one, or one
+with its own `SMARTNOTES_APP_ID`.
+
 Android opt-in download: a build with `SMARTNOTES_READER_URL=<base>` baked
 in (and the `onnx-reader` feature) offers **Download reader** in Settings →
 SmartNotes AI. Tapping it downloads the bundle files from `<base>` on a
@@ -120,18 +133,24 @@ Opt in with these environment variables:
   (`\cdot`/`\times`, `\div`, `\le`/`\leq`, `\ge`/`\geq`, `\ne`/`\neq`,
   `\approx`, `\to`), `\left`/`\right` brackets including `[...]`,
   absolute value bars and `\lvert`/`\rvert`, degree signs (`^\circ`,
-  `\degree`), primes (`'`, `\prime`), spacing (`\,`, `\;`, `\!`, `\quad`)
-  as one space, word-only `\mathrm`/`\operatorname`/`\text` wrappers
-  spelled as their bare contents (checker syntax inside a wrapper
+  `\degree`), primes (`'`, `\prime`, and raised `^{\prime}` as `'`),
+  spacing (`\,`, `\;`, `\!`, `\quad`) as one space, word-only
+  `\mathrm`/`\operatorname`/`\text` wrappers spelled as their bare
+  contents (a wrapper holding only `or` or `and` gets spaces around it,
+  since a reader cannot write them; checker syntax inside a wrapper
   refuses), and `\begin{array}` rows with `&` as one space and `\\`
   spelled `;`. Commands with no checker lane yet (`\prod`, `\binom`,
-  `\pm`, `\partial`, `\iint`, `\sqrt[3]{}`, Greek variables) keep that
+  `\partial`, `\iint`, Greek variables) keep that
   honest spelling, which the checker refuses, so those lines stay grey.
-  Anything ambiguous refuses the whole line instead: a bare function
-  argument the next token would extend (`\sin x^2`, `\sin 2x`), digits run
-  together where LaTeX binds one token, an integer written against a
-  fraction in braces or after a slash (a mixed number cannot be told
-  from a product; a script after a fraction instead groups the whole
+  `\pm` becomes `±`, which the checker judges on both signed readings,
+  and `\sqrt[3]{8}` spells `sqrt[3](8)`, the exact cube root of a perfect
+  power (the same verdict as `8^(1/3)`). A plain mixed number such as
+  `2 1/2` keeps its spacing and reads as `5/2`; a letter before a
+  fraction is not a whole part. Anything ambiguous refuses the whole line
+  instead: a bare function argument the next token would extend
+  (`\sin x^2`, `\sin 2x`), digits run together where LaTeX binds one
+  token, an integer written against a braced `\frac` (that form cannot be
+  told from a product; a script after a fraction instead groups the whole
   fraction, and `\frac{\sin(x)}{x}` spells `sin(x)/x`), an unknown
   command, a stray or unbalanced brace, an unbalanced `array`
   environment, a third script after `\int`/`\sum` bounds, a wrapper
@@ -142,7 +161,7 @@ Opt in with these environment variables:
   carries no notation of its own, so shells cannot read the same transcript
   differently. Any other value disables the reader.
 
-No weights are bundled. The reader is your own local program and model;
+No weights are in this repo. The reader is your own local program and model;
 this pilot only wires it to generated and handwritten lines so its output
 can be checked. Passing the smoke test is not a qualification of any model.
 

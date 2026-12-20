@@ -66,7 +66,7 @@ impl GivenScope {
             ..Default::default()
         };
         for (at, line) in lines.iter().enumerate() {
-            if !is_definition_line(line) {
+            if line.trim().len() > MAX_LINE_BYTES || !is_definition_line(line) {
                 continue;
             }
             scope.given_lines[at] = true;
@@ -207,6 +207,31 @@ impl GivenScope {
         self.issues.get(at).copied().flatten()
     }
 
+    /// Every function name this scope defines, including two-argument names.
+    pub fn names(&self) -> HashSet<char> {
+        let mut out: HashSet<char> = self.names.iter().flatten().copied().collect();
+        out.extend(self.two_var.keys().copied());
+        out
+    }
+
+    /// Whether `line` calls a function explicitly defined (or conflicting) in
+    /// this box's `given` declarations (1-arg or 2-arg), so `given C(x, y)` or
+    /// `given P(x)` takes precedence over default discrete/probability shapes.
+    pub fn claims_line(&self, line: &str) -> bool {
+        if let Some((name, _, _, _)) = multivar::call(line) {
+            if self.two_var.contains_key(&name) || self.two_var_conflicts.contains(&name) {
+                return true;
+            }
+        }
+        let defined = self.names();
+        if defined.is_empty() {
+            return false;
+        }
+        called_names(line, 'x')
+            .into_iter()
+            .any(|name| defined.contains(&name))
+    }
+
     /// Checks one claim that uses a function from this scope. The expression
     /// is fully expanded before it is judged, so definitions cannot smuggle a
     /// proposed answer into the checker as if it were a fresh fact.
@@ -332,6 +357,10 @@ impl GivenScope {
         let expanded = rewrite_param(&expanded, param);
         let expr = parse(&expanded).map_err(StepError::Parse)?;
         if expr.has_special() {
+            return Err(StepError::UnsupportedGiven);
+        }
+        let rf = RationalFunction::from_expr(&expr).map_err(|_| StepError::UnsupportedGiven)?;
+        if !rf.exclusions.is_empty() {
             return Err(StepError::UnsupportedGiven);
         }
         let body = Polynomial::from_expr(&expr).map_err(|_| StepError::UnsupportedGiven)?;
@@ -522,18 +551,39 @@ fn outside_branch(
         let argument: String = chars[open + 1..close].iter().collect();
         // Scan inside the argument too, so a nested restricted call is seen.
         at = open + 1;
-        // An argument with x, or with this definition's own parameter,
-        // belongs to the exact function comparison, which judges it as an
-        // identity in that letter.
+        // A bare parameter argument (`f(x)` or `f(t)` for `given f(t) = ...`)
+        // belongs to the exact function comparison over that parameter's own
+        // branch. Any other expression containing `x` or `param` cannot safely
+        // drop the branch restriction: if it simplifies to a constant (e.g.
+        // `x - x - 3`), check that point against the branch; otherwise refuse
+        // as grey rather than proving a domain-violating identity like
+        // `f(-x^2 - 1) = ...`.
         let param = params.get(&name).copied().unwrap_or('x');
-        if argument.contains('x')
-            || argument.contains(param)
-            || argument.contains(param.to_ascii_uppercase())
-        {
+        let trimmed_arg = argument.trim();
+        let is_bare_param = trimmed_arg == "x"
+            || (trimmed_arg.len() == 1
+                && trimmed_arg
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == param || c == param.to_ascii_uppercase()));
+        if is_bare_param {
             continue;
         }
-        let Some(point) = read_rational(&argument) else {
-            return Err(StepError::UnsupportedGiven);
+        let point = if let Some(point) = read_rational(&argument) {
+            point
+        } else {
+            let rewritten = rewrite_param(&argument, param);
+            let expr = parse(&rewritten).map_err(|_| StepError::UnsupportedGiven)?;
+            if expr.has_special() {
+                return Err(StepError::UnsupportedGiven);
+            }
+            let rf = RationalFunction::from_expr(&expr).map_err(|_| StepError::UnsupportedGiven)?;
+            if rf.numerator.degree().unwrap_or(0) > 0 || rf.denominator.degree().unwrap_or(0) > 0 {
+                return Err(StepError::UnsupportedGiven);
+            }
+            let num = rf.numerator.coeff(0);
+            let den = rf.denominator.coeff(0);
+            num.over(den).ok_or(StepError::UnsupportedGiven)?
         };
         match branch.contains(point) {
             Some(true) => {}

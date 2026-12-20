@@ -138,14 +138,24 @@ pub(super) fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
         Expr::Sub(left, right) => evaluate_term(left, at)?.minus(evaluate_term(right, at)?)?,
         Expr::Mul(left, right) => evaluate_term(left, at)?.times(evaluate_term(right, at)?)?,
         Expr::Div(left, right) => evaluate_term(left, at)?.over(evaluate_term(right, at)?)?,
-        Expr::Pow(base, by) => evaluate_term(base, at)?.pow(*by)?,
+        Expr::Pow(base, by) => {
+            let value = evaluate_term(base, at)?;
+            if *by == 0 && value.is_zero() {
+                return None;
+            }
+            value.pow(*by)?
+        }
         Expr::Exp(base, by) => {
             let exponent = evaluate_term(by, at)?;
             if exponent.denom() != 1 {
                 return None;
             }
             let exponent = i32::try_from(exponent.numer()).ok()?;
-            evaluate_term(base, at)?.pow(exponent)?
+            let value = evaluate_term(base, at)?;
+            if exponent == 0 && value.is_zero() {
+                return None;
+            }
+            value.pow(exponent)?
         }
         Expr::Sqrt(_)
         | Expr::Log { .. }
@@ -444,6 +454,9 @@ fn monomial(expression: &Expr) -> Option<(Rational, i32)> {
         }
         Expr::Pow(base, by) => {
             let (value, exponent) = monomial(base)?;
+            if *by == 0 && value.is_zero() {
+                return None;
+            }
             (value.pow(*by)?, exponent.checked_mul(*by)?)
         }
         _ => return None,
@@ -544,6 +557,11 @@ fn split_rational_geometric(expression: &Expr) -> Option<RationalTimesGeometric>
         }
         Expr::Pow(base, by) => {
             let split = split_rational_geometric(base)?;
+            if *by == 0
+                && (split.geometric.coefficient.is_zero() || split.geometric.ratio.is_zero())
+            {
+                return None;
+            }
             Some(RationalTimesGeometric {
                 rational: split.rational.pow(*by).ok()?,
                 geometric: Geometric {
@@ -775,6 +793,9 @@ fn geometric(expression: &Expr) -> Option<Geometric> {
         }
         Expr::Pow(base, by) => {
             let base = geometric(base)?;
+            if *by == 0 && (base.coefficient.is_zero() || base.ratio.is_zero()) {
+                return None;
+            }
             Geometric {
                 coefficient: base.coefficient.pow(*by)?,
                 ratio: base.ratio.pow(*by)?,
@@ -1156,6 +1177,10 @@ fn closed_form_poly(text: &str, letter: char) -> Result<Polynomial, StepError> {
         return Err(StepError::SeriesForm);
     }
     let expr = parse(&rewritten).map_err(|_| StepError::UnsupportedSeries)?;
+    let rf = RationalFunction::from_expr(&expr).map_err(|_| StepError::UnsupportedSeries)?;
+    if !rf.exclusions.is_empty() {
+        return Err(StepError::UnsupportedSeries);
+    }
     Polynomial::from_expr(&expr).map_err(|_| StepError::UnsupportedSeries)
 }
 

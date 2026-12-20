@@ -171,7 +171,7 @@ fn main() {
             (580.0, STRIDE + 60.0, 480.0, 560.0),
         ];
         for &(x, y, w, h) in &rects {
-            n.questions.push(Question { frame: smartnotes::draw::rect(x, y, w, h), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+            n.questions.push(Question { frame: smartnotes::draw::rect(x, y, w, h), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         }
         // Ink inside every box: hand-generated strokes, 30 per box.
         for (q, &(x, y, _, _)) in rects.iter().enumerate() {

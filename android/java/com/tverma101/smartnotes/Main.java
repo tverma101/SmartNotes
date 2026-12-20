@@ -5,6 +5,7 @@ import android.app.KeyguardManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
@@ -21,8 +22,7 @@ import android.print.PrintDocumentAdapter;
 import android.print.PrintDocumentInfo;
 import android.print.PrintManager;
 import android.provider.MediaStore;
-import android.system.ErrnoException;
-import android.system.Os;
+import android.util.SparseArray;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager.LayoutParams;
@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class Main extends Activity {
     /** The window on screen. Replies from Rust outlive any one of them. */
+    private static final Object TOP_LOCK = new Object();
     private static volatile Main top;
     private static boolean listening;
     /** BASE in theme.rs, light and dimmed. */
@@ -55,34 +56,42 @@ public final class Main extends Activity {
         p.layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         getWindow().setAttributes(p);
         getWindow().setDecorFitsSystemWindows(false);
-        try {
-            // Older builds handed the explainer key over as a plaintext
-            // file, and a call killed mid-flight leaves its step and reply
-            // files; sweep exactly those handoff names at startup.
-            sweepExplainerHandoffs();
-            Os.setenv("SMARTNOTES_DIR", getFilesDir().getPath(), true);
-            int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
-            Os.setenv("SMARTNOTES_TZ", Integer.toString(minutes), true);
-            boolean camera = getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
-                    && new Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(getPackageManager()) != null;
-            Os.setenv("SMARTNOTES_CAMERA", camera ? "1" : "0", true);
-            boolean secure = getSystemService(KeyguardManager.class).isDeviceSecure();
-            Os.setenv("SMARTNOTES_SECURE", secure ? "1" : "0", true);
-            // The explainer's plain settings for Rust; the key itself never
-            // leaves the Keystore store in this process.
-            Os.setenv("SMARTNOTES_EXPLAIN_URL", ExplainerKeys.setting(this, "base_url"), true);
-            Os.setenv("SMARTNOTES_EXPLAIN_MODEL", ExplainerKeys.setting(this, "model"), true);
-            Os.setenv("SMARTNOTES_EXPLAIN_KEY_SAVED", ExplainerKeys.hasKey(this) ? "1" : "0", true);
-            // Whether this build carries a reader download address at all
-            // (baked in by build.sh, never committed). Rust offers the
-            // Settings download only when one is set.
-            Os.setenv("SMARTNOTES_READER_URL_SET", ReaderUrl.BASE_URL.isEmpty() ? "0" : "1", true);
-        } catch (ErrnoException e) {
-            throw new IllegalStateException(e);
+        // Older builds handed the explainer key over as a plaintext
+        // file, and a call killed mid-flight leaves its step and reply
+        // files; sweep those handoff names at startup. On a fresh process
+        // start also prune leftover export/ask temps from earlier launches.
+        sweepStartupFiles(saved == null && !listening);
+        // Only a test build may log what the reader read: one that is
+        // debuggable, or that sits beside the app under its own id.
+        boolean test = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                || !getPackageName().equals("com.tverma101.smartnotes");
+        int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
+        boolean camera = getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+                && new Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(getPackageManager()) != null;
+        boolean secure = getSystemService(KeyguardManager.class).isDeviceSecure();
+        File readerDst = new File(getFilesDir(), "reader");
+        File readerLib = new File(getApplicationInfo().nativeLibraryDir, "libonnxruntime.so");
+        // Push all shell paths and flags into Rust memory under a mutex
+        // instead of calling POSIX Os.setenv concurrently with Rust threads.
+        Pad.configure(
+                getFilesDir().getPath(),
+                test,
+                minutes,
+                camera,
+                secure,
+                ExplainerKeys.setting(this, "base_url"),
+                ExplainerKeys.setting(this, "model"),
+                ExplainerKeys.hasKey(this),
+                !ReaderUrl.BASE_URL.isEmpty(),
+                readerDst.getPath(),
+                readerLib.isFile() ? readerLib.getPath() : "");
+        synchronized (TOP_LOCK) {
+            top = this;
+            TOP_LOCK.notifyAll();
         }
-        top = this;
         pad = new Pad(this);
-        Pad.setContext(this);
+        // Pass application context so Rust's static GlobalRef never leaks an Activity.
+        Pad.setContext(getApplicationContext());
         frame = new FrameLayout(this);
         frame.addView(pad);
         // The clock stays in view; the page runs under the gesture bar.
@@ -122,8 +131,9 @@ public final class Main extends Activity {
 
     /**
      * If this build carries libonnxruntime.so, hand Rust the bundle in
-     * the app-specific external files dir (files/reader/) and the
-     * internal install dir, off the UI thread. Core stages the import,
+     * the app-specific external files dir (files/reader/), or else the
+     * one packed in this APK (PackedReader), and the internal install
+     * dir, off the UI thread. Core stages the import,
      * verifies it against the pinned manifest digests, and only then
      * swaps it in, so a partial or corrupt import keeps the last working
      * bundle; Java only passes the paths and the library. An absent
@@ -138,32 +148,35 @@ public final class Main extends Activity {
     private void provisionReader() {
         File lib = new File(getApplicationInfo().nativeLibraryDir, "libonnxruntime.so");
         if (!lib.isFile() || !provisioning.compareAndSet(false, true)) return;
+        android.content.Context appContext = getApplicationContext();
         new Thread(() -> {
             try {
-                File ext = getExternalFilesDir(null);
-                File src = ext == null ? null : new File(ext, "reader");
-                File dst = new File(getFilesDir(), "reader");
-                try {
-                    Os.setenv("SMARTNOTES_READER_DIR", dst.getPath(), true);
-                    Os.setenv("SMARTNOTES_READER_LIB", lib.getPath(), true);
-                    Os.setenv("SMARTNOTES_READER_SRC_DIR", src == null ? "" : src.getPath(), true);
-                } catch (ErrnoException e) {
-                    throw new IllegalStateException(e);
+                synchronized (ReaderDownload.OP_LOCK) {
+                    File ext = appContext.getExternalFilesDir(null);
+                    File src = ext == null ? null : new File(ext, "reader");
+                    File dst = new File(appContext.getFilesDir(), "reader");
+                    // 0 installed, 1 no import offered, 2 refused (the
+                    // installed bundle stays), 3 failed, -1 no reader here.
+                    int provisioned = Pad.provisionReader(src == null ? "" : src.getPath(), dst.getPath());
+                    if (provisioned > 0) {
+                        File packed = PackedReader.unpack(appContext, dst);
+                        if (packed != null) {
+                            provisioned = Pad.provisionReader(packed.getPath(), dst.getPath());
+                            PackedReader.sweep(appContext);
+                        }
+                    }
+                    if (provisioned == 2) {
+                        android.util.Log.w("SmartNotes", "reader bundle import refused; keeping the installed bundle");
+                    } else if (provisioned < 0 || provisioned > 1) {
+                        android.util.Log.w("SmartNotes", "reader provisioning failed");
+                    }
+                    boolean ready = new File(dst, "encoder_int8.onnx").isFile()
+                            && new File(dst, "decoder_step_int8.onnx").isFile();
+                    // loadReader reports the outcome on the AI page, including
+                    // the not-found note when nothing was provisioned.
+                    Pad.loadReader();
+                    if (!ready) android.util.Log.i("SmartNotes", "no reader bundle provisioned; lines stay grey");
                 }
-                // 0 installed, 1 no import offered, 2 refused (the
-                // installed bundle stays), 3 failed, -1 no reader here.
-                int provisioned = Pad.provisionReader();
-                if (provisioned == 2) {
-                    android.util.Log.w("SmartNotes", "reader bundle import refused; keeping the installed bundle");
-                } else if (provisioned < 0 || provisioned > 1) {
-                    android.util.Log.w("SmartNotes", "reader provisioning failed");
-                }
-                boolean ready = new File(dst, "encoder_int8.onnx").isFile()
-                        && new File(dst, "decoder_step_int8.onnx").isFile();
-                // loadReader reports the outcome on the AI page, including
-                // the not-found note when nothing was provisioned.
-                Pad.loadReader();
-                if (!ready) android.util.Log.i("SmartNotes", "no reader bundle provisioned; lines stay grey");
             } catch (Exception e) {
                 android.util.Log.w("SmartNotes", "reader provisioning failed", e);
             } finally {
@@ -172,16 +185,26 @@ public final class Main extends Activity {
         }, "reader-provision").start();
     }
 
-    /** Deletes leftover explainer handoff files: `explain-save.json` from
-     * older builds, plus `explain-{id}.json` and `explain-{id}-result.json`
-     * from a call the process did not live to finish. Exact names only, so
-     * no note file can ever be swept. */
-    private void sweepExplainerHandoffs() {
+    /** Deletes leftover explainer handoff files and, on fresh process start, stale export/ask temps. */
+    private void sweepStartupFiles(boolean freshStart) {
+        if (freshStart) Out.prune(this);
         File[] files = getFilesDir().listFiles();
         if (files == null) return;
         for (File f : files) {
-            if (isExplainerHandoff(f.getName())) f.delete();
+            String name = f.getName();
+            if (isExplainerHandoff(name)) {
+                f.delete();
+            } else if (freshStart && isTransientExportFile(name)) {
+                f.delete();
+            }
         }
+    }
+
+    private static boolean isTransientExportFile(String name) {
+        return (name.startsWith("export-") && (name.endsWith(".pdf") || name.endsWith(".new")))
+                || (name.startsWith("ask-name-") && name.endsWith(".txt"))
+                || (name.startsWith("ask-path-") && name.endsWith(".txt"))
+                || (name.startsWith("ask-page-") && name.endsWith(".txt"));
     }
 
     private static boolean isExplainerHandoff(String name) {
@@ -213,11 +236,19 @@ public final class Main extends Activity {
         handOver(i);
     }
 
+    @SuppressWarnings("deprecation")
+    private static Uri streamUri(Intent i) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return i.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class);
+        }
+        return i.getParcelableExtra(Intent.EXTRA_STREAM);
+    }
+
     private void handOver(Intent i) {
         if (i == null) return;
         boolean send = Intent.ACTION_SEND.equals(i.getAction());
         if (!send && !Intent.ACTION_VIEW.equals(i.getAction())) return;
-        Uri u = send ? i.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class) : i.getData();
+        Uri u = send ? streamUri(i) : i.getData();
         if (u == null) return;
         String type = i.getType() != null ? i.getType() : getContentResolver().getType(u);
         if (!"application/pdf".equals(type)) return;
@@ -226,10 +257,27 @@ public final class Main extends Activity {
     }
 
     private static void listen() {
-        while (true) {
-            long ask = Pad.next();
-            Main m = top;
-            m.runOnUiThread(() -> m.answer((int) (ask & 255), ask >> 8));
+        long[] pair = new long[2];
+        while (Pad.nextAsk(pair)) {
+            int what = (int) pair[0];
+            long id = pair[1];
+            Main m;
+            synchronized (TOP_LOCK) {
+                while ((m = top) == null) {
+                    try {
+                        TOP_LOCK.wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+            Main target = m;
+            target.runOnUiThread(() -> {
+                if (!target.isFinishing() && !target.isDestroyed()) {
+                    target.answer(what, id);
+                }
+            });
         }
     }
 
@@ -252,18 +300,18 @@ public final class Main extends Activity {
                 break;
             case Pad.EXPORT:
                 pick(what, id, new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/pdf")
-                        .putExtra(Intent.EXTRA_TITLE, Files.name(this, id) + ".pdf"));
+                        .putExtra(Intent.EXTRA_TITLE, Files.takeName(this, id) + ".pdf"));
                 break;
             case Pad.RECORD:
                 if (checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED) {
                     Sound.record(this, id);
                 } else {
-                    // Say yes, then press record again.
+                    pendingRecord = id;
                     requestPermissions(new String[] {"android.permission.RECORD_AUDIO"}, what);
-                    Pad.done(Pad.RECORD, id, 0);
                 }
                 break;
             case Pad.STOP_RECORDING:
+                pendingRecord = -1;
                 Sound.stopRecording();
                 break;
             case Pad.PLAY:
@@ -331,6 +379,7 @@ public final class Main extends Activity {
     public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
         Pad.night(night(c));
+        if (pad != null) pad.refreshDensity();
     }
 
     /** Light icons on the clock and gesture bars over a dark app, dark ones over a light one. */
@@ -348,7 +397,7 @@ public final class Main extends Activity {
                     toast("Couldn't share the PDF");
                     return;
                 }
-                Uri u = Out.uri(name);
+                Uri u = Out.uri(this, name);
                 Intent send = new Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM, u)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 send.setClipData(ClipData.newRawUri(name, u));
@@ -358,49 +407,60 @@ public final class Main extends Activity {
     }
 
     private void print(long id) {
-        String name = Files.name(this, id);
-        File pdf = new File(Out.dir(this), "print-" + id + ".pdf");
-        try {
-            java.nio.file.Files.copy(Files.source(this, id).toPath(), pdf.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            toast("Couldn't print");
-            return;
-        }
-        getSystemService(PrintManager.class).print(name, new PrintDocumentAdapter() {
-            @Override
-            public void onLayout(PrintAttributes old, PrintAttributes now, CancellationSignal stop, LayoutResultCallback done, Bundle extras) {
-                if (stop.isCanceled()) {
-                    done.onLayoutCancelled();
+        new Thread(() -> {
+            Files.PrintJob job = Files.preparePrint(this, id);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    if (job != null) job.pdf.delete();
                     return;
                 }
-                done.onLayoutFinished(new PrintDocumentInfo.Builder(name + ".pdf")
-                        .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT).build(), !now.equals(old));
-            }
-
-            @Override
-            public void onWrite(PageRange[] pages, ParcelFileDescriptor to, CancellationSignal stop, WriteResultCallback done) {
-                try (InputStream in = java.nio.file.Files.newInputStream(pdf.toPath());
-                        OutputStream out = new FileOutputStream(to.getFileDescriptor())) {
-                    Files.copy(in, out);
-                    done.onWriteFinished(new PageRange[] {PageRange.ALL_PAGES});
-                } catch (IOException e) {
-                    done.onWriteFailed(e.getMessage());
+                if (job == null) {
+                    toast("Couldn't print");
+                    return;
                 }
-            }
-        }, null);
+                getSystemService(PrintManager.class).print(job.name, new PrintDocumentAdapter() {
+                    @Override
+                    public void onLayout(PrintAttributes old, PrintAttributes now, CancellationSignal stop, LayoutResultCallback done, Bundle extras) {
+                        if (stop.isCanceled()) {
+                            done.onLayoutCancelled();
+                            return;
+                        }
+                        done.onLayoutFinished(new PrintDocumentInfo.Builder(job.name + ".pdf")
+                                .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT).build(), !now.equals(old));
+                    }
+
+                    @Override
+                    public void onWrite(PageRange[] pages, ParcelFileDescriptor to, CancellationSignal stop, WriteResultCallback done) {
+                        try (InputStream in = java.nio.file.Files.newInputStream(job.pdf.toPath());
+                                OutputStream out = new FileOutputStream(to.getFileDescriptor())) {
+                            Files.copy(in, out);
+                            done.onWriteFinished(new PageRange[] {PageRange.ALL_PAGES});
+                        } catch (IOException e) {
+                            done.onWriteFailed(e.getMessage());
+                        }
+                    }
+
+                    @Override
+                    public void onFinish() {
+                        job.pdf.delete();
+                    }
+                }, null);
+            });
+        }, "files").start();
     }
 
     private void camera(long id) {
         File f = new File(Out.dir(this), "camera.jpg");
         f.delete();
-        Uri u = Out.uri(f.getName());
+        Uri u = Out.uri(this, f.getName());
         Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, u)
                 .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         i.setClipData(ClipData.newRawUri("", u));
-        picking = id;
+        pickIds.put(Pad.CAMERA, id);
         try {
             startActivityForResult(i, Pad.CAMERA);
         } catch (ActivityNotFoundException e) {
+            pickIds.remove(Pad.CAMERA);
             toast("There's no camera app");
         }
     }
@@ -430,28 +490,73 @@ public final class Main extends Activity {
 
     // ---- choosing files ----
 
-    private long picking;
+    /** Active picker IDs keyed by request code so concurrent asks never clobber each other. */
+    private final SparseArray<Long> pickIds = new SparseArray<>();
+    /** The recording waiting for a yes to the microphone. Static, so a new
+     * window still has it; gone with the process, as Rust's side of it is. */
+    private static long pendingRecord = -1;
 
     private void pick(int what, long id, Intent i) {
-        picking = id;
-        startActivityForResult(i.addCategory(Intent.CATEGORY_OPENABLE), what);
+        pickIds.put(what, id);
+        try {
+            startActivityForResult(i.addCategory(Intent.CATEGORY_OPENABLE), what);
+        } catch (ActivityNotFoundException e) {
+            pickIds.remove(what);
+            toast("There's no app to choose files with");
+            if (what == Pad.PDF) Pad.cancelled(what, id);
+            if (what == Pad.EXPORT) {
+                new Thread(() -> Files.dropExport(this, id), "files").start();
+                Pad.cancelled(what, id);
+            }
+        }
     }
 
     @Override
     protected void onSaveInstanceState(Bundle b) {
         super.onSaveInstanceState(b);
-        b.putLong("picking", picking);
+        int n = pickIds.size();
+        int[] keys = new int[n];
+        long[] vals = new long[n];
+        for (int i = 0; i < n; i++) {
+            keys[i] = pickIds.keyAt(i);
+            vals[i] = pickIds.valueAt(i);
+        }
+        b.putIntArray("pickKeys", keys);
+        b.putLongArray("pickVals", vals);
     }
 
     @Override
     protected void onRestoreInstanceState(Bundle b) {
         super.onRestoreInstanceState(b);
-        picking = b.getLong("picking");
+        pickIds.clear();
+        int[] keys = b.getIntArray("pickKeys");
+        long[] vals = b.getLongArray("pickVals");
+        if (keys != null && vals != null && keys.length == vals.length) {
+            for (int i = 0; i < keys.length; i++) {
+                pickIds.put(keys[i], vals[i]);
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int what, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(what, permissions, grants);
+        if (what != Pad.RECORD) return;
+        long id = pendingRecord;
+        pendingRecord = -1;
+        if (id < 0) return;
+        if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) {
+            Sound.record(this, id);
+        } else {
+            Pad.done(Pad.RECORD, id, 0);
+        }
     }
 
     @Override
     protected void onActivityResult(int what, int result, Intent data) {
-        long id = picking;
+        Long boxed = pickIds.get(what);
+        pickIds.remove(what);
+        long id = boxed != null ? boxed : 0L;
         if (what == Pad.CAMERA) {
             // The photo is where we said to put it, so there's no Uri back.
             if (result == RESULT_OK) new Thread(() -> Files.photo(this, id), "files").start();
@@ -459,7 +564,11 @@ public final class Main extends Activity {
         }
         Uri from = data == null ? null : data.getData();
         if (result != RESULT_OK || from == null) {
-            if (what == Pad.PDF) Pad.cancelled(Pad.PDF, id);
+            if (what == Pad.PDF) Pad.cancelled(what, id);
+            if (what == Pad.EXPORT) {
+                new Thread(() -> Files.dropExport(this, id), "files").start();
+                Pad.cancelled(what, id);
+            }
             return;
         }
         new Thread(() -> {
@@ -482,14 +591,28 @@ public final class Main extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
+        Pad.setTimezone(minutes);
         Pad.show();
     }
 
     @Override
     protected void onStop() {
+        if (Sound.isRecording()) {
+            long rid = Sound.stopRecording();
+            if (rid >= 0) Pad.done(Pad.STOP_RECORDING, rid, 0);
+        }
         Sound.stopPlaying();
         Pad.done(Pad.PLAY, 0, 0);
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        synchronized (TOP_LOCK) {
+            if (top == this) top = null;
+        }
+        super.onDestroy();
     }
 
     // Pre-Android 13 path (and key events there): on Android 13+ with the

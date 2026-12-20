@@ -25,14 +25,21 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     private static final int FINGER = 0, PEN = 1, ERASER = 2, MOUSE = 3, BUTTON = 4;
     private static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
 
+    static native void configure(String dir, boolean chatty, int tzMinutes, boolean camera,
+                                 boolean secure, String explainUrl, String explainModel,
+                                 boolean explainKeySaved, boolean readerUrlSet,
+                                 String readerDir, String readerLib);
+    static native void setTimezone(int tzMinutes);
     static native void surface(Surface s, int w, int h, float density);
     static native void gone();
     static native void touch(int id, int kind, int phase, float x, float y, float pressure, float age);
     static native void hover();
-    /** Opens the provisioned line reader bundle; paths ride in environment variables set by Main. */
+    /** Opens the provisioned line reader bundle using paths configured in Rust. */
     static native void loadReader();
-    /** Stages, verifies and installs the offered reader bundle; paths ride in environment variables set by Main. Returns 0 installed, 1 no import, 2 refused, 3 failed, -1 no reader in this build. */
-    static native int provisionReader();
+    /** Stages, verifies and installs the offered reader bundle into dstDir. Returns 0 installed, 1 no import, 2 refused, 3 failed, -1 no reader in this build. */
+    static native int provisionReader(String srcDir, String dstDir);
+    /** Synchronously disables the reader and waits for it to drop its ONNX session. */
+    static native void dropReader();
     /** Download progress for the opt-in reader, whole percent. */
     static native void readerProgress(int percent);
     /** How the reader download ended: 0 installed, 1 failed, 2 cancelled. */
@@ -54,9 +61,10 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void cancelled(int what, long id);
     /** An online explainer reply is ready in its result file. */
     static native void explained(long id);
-    /** Rust keeps this context to hand explainer saves over JNI in memory. */
+    /** Rust keeps the application context to hand explainer saves over JNI in memory. */
     static native void setContext(Context c);
-    static native long next();
+    /** Waits for the next ask, writing [what, full 64-bit id] into out[0..1]. */
+    static native boolean nextAsk(long[] out);
 
     // Both directions. lib.rs has the same numbers.
     static final int KEYBOARD = 1, PICTURE = 2, PDF = 3, EXPORT = 4;
@@ -68,7 +76,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
 
     private static final int BACKSPACE = 8, ESCAPE = 27;
 
-    private final float density;
+    private float density;
     private boolean typing, keyboard, literal;
     /** What has been typed since the keyboard opened, so it can guess the next word. */
     private final StringBuilder typed = new StringBuilder();
@@ -180,13 +188,28 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
             @Override
             public boolean deleteSurroundingText(int before, int after) {
                 finishComposingText();
-                for (int i = 0; i < before; i++) press(BACKSPACE);
+                if (before <= 0) return true;
+                int len = typed.length();
+                int count;
+                if (len > 0) {
+                    int start = Math.max(0, len - before);
+                    // Avoid splitting a UTF-16 surrogate pair at the boundary.
+                    if (start > 0 && start < len && Character.isLowSurrogate(typed.charAt(start))) {
+                        start--;
+                    }
+                    count = typed.codePointCount(start, len);
+                } else {
+                    count = before;
+                }
+                for (int i = 0; i < count; i++) press(BACKSPACE);
                 return true;
             }
 
             @Override
             public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-                return deleteSurroundingText(before, after);
+                finishComposingText();
+                for (int i = 0; i < before; i++) press(BACKSPACE);
+                return true;
             }
 
             @Override
@@ -241,11 +264,23 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
 
     // ---- the screen and the pen ----
 
+    void refreshDensity() {
+        float next = getResources().getDisplayMetrics().density;
+        if (next > 0f && next != density) {
+            density = next;
+            Surface s = getHolder().getSurface();
+            if (s != null && s.isValid() && getWidth() > 0 && getHeight() > 0) {
+                surface(s, getWidth(), getHeight(), density);
+            }
+        }
+    }
+
     @Override
     public void surfaceCreated(SurfaceHolder h) {}
 
     @Override
     public void surfaceChanged(SurfaceHolder h, int format, int w, int hh) {
+        density = getResources().getDisplayMetrics().density;
         h.getSurface().setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
         surface(h.getSurface(), w, hh, density);
     }
@@ -298,7 +333,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
                 send(e, at, (e.getFlags() & MotionEvent.FLAG_CANCELED) != 0 ? CANCEL : UP);
                 break;
             case MotionEvent.ACTION_CANCEL:
-                send(e, at, CANCEL);
+                for (int i = 0; i < e.getPointerCount(); i++) send(e, i, CANCEL);
                 break;
             default:
                 return super.onTouchEvent(e);

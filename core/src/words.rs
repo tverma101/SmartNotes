@@ -1,5 +1,5 @@
 //! Lays out a text box: lists, sides, sums, and typed math checks.
-use crate::check::{check_with_cache, CheckCache, LineState};
+use crate::check::{check_with_cache_no_quantities, CheckCache, LineState};
 use crate::draw::{Face, Rect, Text};
 use crate::math::{
     is_application_claim, is_bounded_trig_equation, is_coord_formula, is_coord_value_claim,
@@ -7,13 +7,14 @@ use crate::math::{
     is_discrete_set_claim, is_division_claim, is_equation, is_given_claim, is_identity,
     is_integral_claim, is_method_claim, is_multivar_claim, is_sequence_claim,
     is_two_var_identity, is_vector_claim, is_matrix_claim,
-    is_constant_claim, is_complex_claim, is_probability_claim, is_radical_claim, is_relation,
+    is_constant_claim, is_complex_claim, is_mat172_claim, is_percent_claim, is_radical_claim,
+    is_relation,
     is_series_claim,
     is_stats_claim,
-    is_trig_claim, is_unit_claim,
+    is_trig_claim, is_one_sided_unit_line, is_unit_claim,
     Counterexample, DiscreteCheck, DiscreteScope, GivenScope, ProbabilityCheck,
-    ProbabilityScope, Rational, SequenceScope, SequenceVerdict, SeriesResult, StatsScope, Step,
-    StepError, MAX_LINE_BYTES,
+    ProbabilityScope, QuantityLine, QuantityScope, Rational, SequenceScope, SequenceVerdict,
+    SeriesResult, StatsScope, Step, StepError, MAX_LINE_BYTES,
 };
 use std::cell::RefCell;
 use crate::model::{List, Look, Side};
@@ -150,7 +151,8 @@ fn relation(para: &str) -> bool {
             || is_coord_formula(line)
             || is_identity(line)
             || is_two_var_identity(line)
-            || is_division_claim(line))
+            || is_division_claim(line)
+            || crate::math::parse_partial_context(line, None).is_some())
 }
 
 /// Whether a paragraph is past the per-line input budget.
@@ -207,17 +209,28 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     if !matches!(states.get(para), Some(Some(LineState::Wrong { .. } | LineState::Carried { .. }))) {
         return None;
     }
+    // A quantity claim is judged against the box's definitions, not against
+    // the line above it, so it never supplies a derivation hint.
+    let givens = GivenScope::new(&paras);
+    let discrete = DiscreteScope::new(&paras);
+    let probs = ProbabilityScope::new(&paras);
+    let mut reserved = givens.names();
+    reserved.extend(discrete.names());
+    reserved.extend(probs.names());
+    let quantities = QuantityScope::with_reserved(&paras, &reserved);
+    if quantities.owns(para) {
+        return None;
+    }
     // Transparent lines carry no algebra context but do not break it: the
     // same set definitions and claims, discrete claims, givens and data
     // declarations that `checks` splices around the derivation. The scan
     // skips them instead of stopping, so a wrong line after one still
     // finds its proven predecessor.
-    let givens = GivenScope::new(&paras);
-    let discrete = DiscreteScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
     let transparent = |at: usize| -> bool {
-        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+        quantities.owns(at)
+            || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_claim(paras[at].trim()))
             || givens.is_definition(at)
             || (is_given_claim(paras[at].trim())
@@ -234,7 +247,8 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
         .find(|&i| !equation(paras[i]) && !transparent(i))
         .map_or(0, |i| i + 1);
     let previous = (start..para).rev().find(|&i| {
-        equation(paras[i])
+        !transparent(i)
+            && equation(paras[i])
             && matches!(states.get(i), Some(Some(LineState::Premise | LineState::Proven | LineState::Recovered)))
     })?;
     Some((paras[previous].trim(), current))
@@ -268,7 +282,25 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let probs = ProbabilityScope::new(&paras);
     let sequences = SequenceScope::new(&paras);
     let stats = StatsScope::new(&paras);
+    let mut reserved = givens.names();
+    reserved.extend(discrete.names());
+    reserved.extend(probs.names());
+    let quantities = QuantityScope::with_reserved(&paras, &reserved);
     let mut out = vec![None; paras.len()];
+    // A quantity definition is context and a quantity claim is judged
+    // against it. Both stay out of the algebra chain below, exactly like a
+    // given, so neither breaks a surrounding derivation.
+    for (at, slot) in out.iter_mut().enumerate() {
+        *slot = match quantities.line(at) {
+            Some(QuantityLine::Context) => None,
+            Some(QuantityLine::Right) => Some(LineState::Proven),
+            Some(QuantityLine::Wrong { counterexample }) => Some(LineState::Wrong {
+                counterexample: counterexample.clone(),
+            }),
+            Some(QuantityLine::Grey(error)) => Some(LineState::Unsupported(*error)),
+            None => continue,
+        };
+    }
     // A finite-set definition is context for its own box, not a graded
     // claim; a malformed or conflicting declaration is grey in place. A
     // set claim is judged with this box's definitions and universe. Both
@@ -298,11 +330,19 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     // Lines left out of the derivation group: a valid set definition and a
     // scoped set claim. A malformed definition still breaks the chain.
     let transparent = |at: usize| -> bool {
-        (discrete.is_definition(at) && discrete.definition_error(at).is_none())
+        quantities.owns(at)
+            || is_one_sided_unit_line(paras[at])
+            || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
     };
     let mut at = 0;
     while at < paras.len() {
+        // Quantity lines are self-contained: definitions are context and
+        // claims were judged above, so no other lane sees them.
+        if quantities.owns(at) {
+            at += 1;
+            continue;
+        }
         // A probability model is context for its own box, not a graded
         // claim. A malformed, out-of-range or conflicting model is grey
         // where it is written.
@@ -319,7 +359,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // any other lane sees the line, so it is never judged twice. A bare
         // `E(x)` or `P(x)` call with no model belongs to the givens lane.
         let line = paras[at].trim();
-        if probs.claims_line(line) {
+        if probs.claims_line(line) && (probs.has_model_for_line(line) || !givens.claims_line(line)) {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -367,7 +407,11 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // such as `n(n+1)`, which are not function calls, and a discrete
         // claim keeps its lane first, so a counting call such as `C(5,2)`
         // is never read as a given-function call.
-        if is_given_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_given_claim(line)
+            && !quantities.owns(at)
+            && !is_series_claim(line)
+            && (!is_discrete_claim(line) || givens.claims_line(line))
+        {
             out[at] = Some(if over_budget(line) {
                 LineState::Unsupported(StepError::Overflow)
             } else {
@@ -395,7 +439,11 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // sequence, exactly like a givens claim: it neither supplies nor
         // breaks the algebra chain around it. A stated term or parameter
         // line no other line decides stays unmarked context.
-        if is_sequence_claim(line) && !is_series_claim(line) && !is_discrete_claim(line) {
+        if is_sequence_claim(line)
+            && sequences.claims_line(at)
+            && !is_series_claim(line)
+            && !is_discrete_claim(line)
+        {
             out[at] = if over_budget(line) {
                 Some(LineState::Unsupported(StepError::Overflow))
             } else {
@@ -428,21 +476,29 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
         // own without breaking the algebra chain around them.
         let end = (at..paras.len())
             .find(|&i| {
+                let p = paras[i].trim();
                 !transparent(i)
                     && ((!relation(paras[i]) && !stats.is_declaration(i))
                         || givens.is_definition(i)
                         || discrete.is_definition(i)
                         || probs.is_model(i)
                         || sequences.is_list(i)
-                        || is_probability_claim(paras[i].trim())
-                        || (is_given_claim(paras[i].trim())
-                            && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim()))
-                        || (is_sequence_claim(paras[i].trim())
-                            && !is_series_claim(paras[i].trim())
-                            && !is_discrete_claim(paras[i].trim())))            })
+                        || (probs.claims_line(p)
+                            && (probs.has_model_for_line(p) || !givens.claims_line(p)))
+                        || (is_given_claim(p)
+                            && !is_series_claim(p)
+                            && (!is_discrete_claim(p) || givens.claims_line(p)))
+                        || (is_sequence_claim(p)
+                            && sequences.claims_line(i)
+                            && !is_series_claim(p)
+                            && !is_discrete_claim(p)))
+            })
             .unwrap_or(paras.len());
         let group: Vec<usize> = (at..end).filter(|&i| !transparent(i)).collect();
+        if group.is_empty() {
+            at = end.max(at + 1);
+            continue;
+        }
         // One equation is a premise, not a step; leave it and lone graph
         // equations unmarked. A lone limit, derivative, application,
         // integral, division, trigonometric claim, bounded trigonometric
@@ -463,11 +519,13 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
             || is_series_claim(paras[group[0]])
             || is_stats_claim(paras[group[0]])
             || is_unit_claim(paras[group[0]])
+            || is_percent_claim(paras[group[0]])
             || is_trig_claim(paras[group[0]])
             || is_bounded_trig_equation(paras[group[0]])
             || is_radical_claim(paras[group[0]])
             || is_constant_claim(paras[group[0]])
             || is_complex_claim(paras[group[0]])
+            || is_mat172_claim(paras[group[0]])
             || is_discrete_claim(paras[group[0]])
             || over_budget(paras[group[0]])
         {
@@ -486,7 +544,7 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
                         .map(|(_, s)| s.trim()),
                 );
             }
-            let checked = CHECK_STEPS.with(|cache| check_with_cache(&lines, &mut cache.borrow_mut()));
+            let checked = CHECK_STEPS.with(|cache| check_with_cache_no_quantities(&lines, &mut cache.borrow_mut()));
             for (slot, state) in checked.lines.into_iter().enumerate() {
                 if slot >= segment_len {
                     continue;
@@ -751,7 +809,7 @@ mod tests {
     use crate::draw::Text;
     use crate::model::Look;
     use crate::check::LineState;
-    use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict};
+    use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict, StepError};
 
     #[test]
     fn consecutive_equations_get_per_line_states() {
@@ -1401,6 +1459,194 @@ mod tests {
     }
 
     #[test]
+    fn named_quantities_take_exact_values_from_earlier_lines() {
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+        assert_eq!(states[2], Some(LineState::Proven));
+
+        let states = checks("A=pi*r^2\nr=3\nA=18*pi");
+        assert!(matches!(states[2], Some(LineState::Wrong { .. })));
+
+        // `C` is a quantity name here, not a counting call.
+        let states = checks("C=2*pi*r\nr=3\nC=6*pi");
+        assert_eq!(states[2], Some(LineState::Proven));
+        let states = checks("P=2*pi*r\nr=3\nP=6*pi");
+        assert_eq!(states[2], Some(LineState::Proven));
+
+        let states = checks("V=l*w*h\nl=2\nw=3\nh=4\nV=24");
+        assert_eq!(states[4], Some(LineState::Proven));
+        let states = checks("V=l*w*h\nl=2\nw=3\nh=4\nV=25");
+        assert!(matches!(states[4], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
+    fn named_quantities_refuse_two_unknowns_and_conflicting_values() {
+        let states = checks("V=l*w*h\nl=2\nV=24");
+        assert_eq!(
+            states[2],
+            Some(LineState::Unsupported(StepError::UnresolvedQuantity))
+        );
+
+        let states = checks("r=3\nr=4\nA=pi*r^2\nA=9*pi");
+        assert_eq!(
+            states[0],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[3],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        // A bare `r = 3` can be sequence context, but a second value for `r`
+        // is a quantity conflict.
+        let states = checks("r=3\nr=4");
+        assert!(matches!(
+            states[0],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        ));
+        assert!(matches!(
+            states[1],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        ));
+    }
+
+    #[test]
+    fn an_algebra_unknown_is_not_a_quantity() {
+        let states = checks("a^2 + 3^2 = 5^2\na = 4");
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(StepError::IncompleteSolutions))
+        );
+    }
+
+    #[test]
+    fn named_quantities_refuse_other_meanings() {
+        // A unit, an algebra body or a function body gives the name another
+        // meaning, so no later formula claim can use an earlier scalar value.
+        for text in [
+            "r=3 m\nm=2\nA=pi*r^2\nA=36*pi",
+            "r=3m\nm=2\nA=pi*r^2\nA=36*pi",
+            "r=3 m/s\nm=2\nA=pi*r^2\nA=36*pi",
+            "A=2x+1\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=(x+1)^2\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=exp(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=log(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=sqrt(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=2x+1 m\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=2 m x\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=2 m log(2)\nA=pi*r^2\nr=3\nA=9*pi",
+            "A=1/0\nA=pi*r^2\nr=3\nA=9*pi",
+        ] {
+            let states = checks(text);
+            assert!(
+                states
+                    .iter()
+                    .all(|state| !matches!(state, Some(LineState::Proven | LineState::Wrong { .. }))),
+                "{text:?} => {states:?}"
+            );
+        }
+        // A unit-shaped line is not a red quantity claim.
+        let states = checks("m=2\n2 m=10");
+        assert!(!matches!(states[1], Some(LineState::Wrong { .. })));
+    }
+
+    #[test]
+    fn named_quantities_leave_structured_lanes_alone() {
+        // A counting call with C keeps the discrete lane.
+        let states = checks("C(5,2) = 10");
+        assert_eq!(states[0], Some(LineState::Discrete));
+        // A coordinate point with A keeps the coordinate lane.
+        let states = checks("A = (1, 2)");
+        assert_eq!(states[0], None);
+        // A system in x and y is unchanged.
+        let states = checks("x+y=3 and x-y=1\nx=2 and y=1");
+        assert_eq!(states[0], Some(LineState::Premise));
+        assert_eq!(states[1], Some(LineState::Proven));
+        // A coordinate value claim is still proven on its own.
+        let states = checks("r=3\ndistance((1, 2), (4, 6)) = 5");
+        assert_eq!(states[1], Some(LineState::Proven));
+        // Structured lines keep their lanes even when a quantity box is
+        // active and its value line exists.
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi\n1 m = 1 m");
+        assert_eq!(states[3], Some(LineState::Unit));
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi\nC(5,2) = 10");
+        assert_eq!(states[3], Some(LineState::Discrete));
+        let states = checks("A=pi*r^2\nr=3\nA=9*pi\ndistance((1, 2), (4, 6)) = 5");
+        assert_eq!(states[3], Some(LineState::Proven));
+        let states = checks(
+            "A=pi*r^2\nr=3\nA=9*pi\nx+y=3 and x-y=1\nx=2 and y=1",
+        );
+        assert_eq!(states[3], Some(LineState::Premise));
+        assert_eq!(states[4], Some(LineState::Proven));
+        // A C/P system is unchanged: this lane reads neither line.
+        let states = checks("C+P=5 and C-P=1\nC=3 and P=2");
+        assert_eq!(states[0], None);
+        assert_eq!(states[1], None);
+    }
+
+    #[test]
+    fn a_given_scalar_value_supplies_quantity_context() {
+        let states = checks("given r = 3\nA=pi*r^2\nA=9*pi");
+        assert_eq!(states[0], None);
+        assert_eq!(states[2], Some(LineState::Proven));
+    }
+
+    #[test]
+    fn a_quantity_claim_never_supplies_an_algebra_hint() {
+        let text = "2x=4\nA=pi*r^2\nr=3\nA=9*pi\n2x=5";
+        assert_eq!(context(text, 4), Some(("2x=4", "2x=5")));
+    }
+
+    #[test]
+    fn a_given_after_a_formula_is_a_definition_conflict() {
+        let states = checks("A=pi*r^2\nr=3\ngiven A=18*pi\nA=9*pi");
+        assert_eq!(
+            states[2],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[3],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        let states = checks("r=3\ngiven r=4\nA=pi*r^2\nA=9*pi");
+        assert_eq!(
+            states[0],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[1],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+        assert_eq!(
+            states[3],
+            Some(LineState::Unsupported(StepError::ConflictingQuantity))
+        );
+    }
+
+    #[test]
+    fn a_structured_name_is_not_a_scalar_quantity() {
+        for text in [
+            "U={1,2,3}\nr=3\nU=pi*r^2\nU=9*pi",
+            "given A(x)=x^2\nr=3\nA=pi*r^2\nA=9*pi",
+            "B ~ Bernoulli(1/3)\nr=3\nB=pi*r^2\nB=9*pi",
+        ] {
+            let states = checks(text);
+            assert!(
+                !matches!(states[2], Some(LineState::Proven | LineState::Wrong { .. })),
+                "{text:?}"
+            );
+            assert!(
+                !matches!(states[3], Some(LineState::Proven | LineState::Wrong { .. })),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn typed_domain_only_trig_identities_are_yellow() {
         // A domain-only rewrite is yellow in a typed box too, in both the
         // one-angle and two-angle lanes; its false twin stays red.
@@ -1416,5 +1662,24 @@ mod tests {
             checks("tan(x)cos(x) = cos(x)")[0],
             Some(LineState::Wrong { .. })
         ));
+    }
+
+    #[test]
+    fn given_c_and_p_take_precedence_over_discrete_and_unmodeled_probability() {
+        let c_right = checks("given C(x, y) = x + y\nC(2, 3) = 5");
+        assert_eq!(c_right[0], None);
+        assert_eq!(c_right[1], Some(LineState::Given));
+        let c_wrong = checks("given C(x, y) = x + y\nC(2, 3) = 0");
+        assert!(matches!(c_wrong[1], Some(LineState::Wrong { .. })));
+
+        let p_right = checks("given P(x, y) = x + y\nP(5, 2) = 7");
+        assert_eq!(p_right[1], Some(LineState::Given));
+        let p_wrong = checks("given P(x, y) = x + y\nP(5, 2) = 20");
+        assert!(matches!(p_wrong[1], Some(LineState::Wrong { .. })));
+
+        let p_one = checks("given P(x) = 2x + 1\nP(5) = 11\nP(x) + P(x) = 4x + 2");
+        assert_eq!(p_one[0], None);
+        assert_eq!(p_one[1], Some(LineState::Given));
+        assert_eq!(p_one[2], Some(LineState::Given));
     }
 }

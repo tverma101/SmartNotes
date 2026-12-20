@@ -87,6 +87,7 @@ enum Msg {
     ReaderNote(String),
     /// A verified reader bundle is installed (or is not), as reported on
     /// launch and after provisioning.
+    #[cfg_attr(not(feature = "onnx-reader"), allow(dead_code))]
     ReaderInstalled(bool),
     /// The reader download reached this whole percent.
     ReaderProgress(u8),
@@ -118,18 +119,55 @@ const EXPLAIN: i64 = 18;
 const EXPLAIN_SAVE: i64 = 19;
 const READER_DOWNLOAD: i64 = 20;
 const READER_CANCEL: i64 = 21;
+#[allow(dead_code)]
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
 
-/// What Java should do next: a number above, and an id in the bits over it.
-static ASKS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+/// What Java should do next: `(what, full 64-bit id)`.
+static ASKS: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
 static ASKED: Condvar = Condvar::new();
 
-/// The notes folder, set by Main.java.
+#[derive(Clone, Default)]
+struct AndroidConfig {
+    dir: PathBuf,
+    chatty: bool,
+    camera: bool,
+    secure: bool,
+    explain_url: String,
+    explain_model: String,
+    explain_key_saved: bool,
+    reader_url_set: bool,
+    reader_dir: Option<PathBuf>,
+    reader_lib: Option<PathBuf>,
+}
+
+/// Process-wide configuration pushed over JNI by `Main.onCreate`, replacing
+/// `Os.setenv` so Java threads never mutate POSIX `environ` while Rust
+/// threads read it.
+static CONFIG: OnceLock<Mutex<AndroidConfig>> = OnceLock::new();
+
+fn config() -> std::sync::MutexGuard<'static, AndroidConfig> {
+    CONFIG
+        .get_or_init(|| Mutex::new(AndroidConfig::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The notes folder, configured by Main.java.
 fn dir() -> PathBuf {
+    let d = config().dir.clone();
+    if !d.as_os_str().is_empty() {
+        return d;
+    }
     std::env::var_os("SMARTNOTES_DIR")
         .unwrap_or_default()
         .into()
+}
+
+#[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
+pub(crate) fn reader_paths() -> (Option<PathBuf>, Option<PathBuf>) {
+    let c = config();
+    (c.reader_dir.clone(), c.reader_lib.clone())
 }
 
 /// One export request's name, PDF and page, keyed by a token Java receives.
@@ -161,9 +199,11 @@ fn pass_on(asks: Vec<Ask>) {
     let mut out = ASKS.lock().unwrap();
     // Closing one box to open another shouldn't drop the keyboard in between.
     let keyboard = asks.iter().rposition(|a| matches!(a, Ask::Keyboard(_)));
+    let reader_enabled = asks.iter().rposition(|a| matches!(a, Ask::ReaderEnabled(_)));
     for (i, ask) in asks.into_iter().enumerate() {
         let (what, id) = match ask {
             Ask::Keyboard(_) if keyboard != Some(i) => continue,
+            Ask::ReaderEnabled(_) if reader_enabled != Some(i) => continue,
             Ask::Keyboard(keys) => (
                 KEYBOARD,
                 match keys {
@@ -202,10 +242,18 @@ fn pass_on(asks: Vec<Ask>) {
             }
             Ask::ReaderDownload => (READER_DOWNLOAD, 0),
             Ask::ReaderDownloadCancel => (READER_CANCEL, 0),
-            Ask::ReaderEnabled(on) => (READER_ENABLED, on as u64),
+            // Apply the reader switch synchronously on the app thread instead
+            // of bouncing asynchronously through the Java UI thread so quick
+            // Disable -> Enable toggles cannot race behind a newly sent batch.
+            Ask::ReaderEnabled(on) => {
+                if let Some(reader) = READER.get() {
+                    reader.set_enabled(on);
+                }
+                continue;
+            }
             Ask::ReaderDelete => (READER_DELETE, 0),
         };
-        out.push(what | (id as i64) << 8);
+        out.push((what, id));
     }
     ASKED.notify_one();
 }
@@ -366,6 +414,14 @@ fn send(m: Msg) {
     let _ = tx.send(m);
 }
 
+/// Whether this is a test build, which may log frames and what the reader
+/// read. What someone writes never reaches the log of an ordinary build.
+/// Main.java sets it via `Pad.configure` before the library starts.
+#[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
+pub(crate) fn chatty() -> bool {
+    config().chatty
+}
+
 fn log(s: &str) {
     if let Ok(s) = CString::new(s) {
         unsafe { __android_log_write(6, c"SmartNotes".as_ptr(), s.as_ptr()) };
@@ -400,6 +456,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
     let mut due: Option<f64> = None;
     let mut night = false;
     let mut waiting = false;
+    // The reader's report can beat the first surface, so it is kept.
+    let mut installed: Option<bool> = None;
     #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
     let mut frames_drawn: u64 = 0;
     loop {
@@ -421,11 +479,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     h,
                     density,
                 } => {
-                    drop(out.take());
+                    let same_window = out.as_ref().is_some_and(|(_, cur)| cur.0 == window.0);
                     let (dw, dh) = (w as f32 / density, h as f32 / density);
                     match &mut app {
                         Some(a) => a.resize(dw, dh, density),
                         None => {
+                            let cfg = config().clone();
                             // Older builds left a plaintext key file here
                             // when the process died mid-handoff, and a call
                             // killed mid-flight leaves its step and reply
@@ -440,9 +499,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             if reader.is_some() {
                                 a.reader_available();
                             }
-                            let yes = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
                             #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
-                            let can_download = yes("SMARTNOTES_READER_URL_SET");
+                            let can_download = cfg.reader_url_set;
                             #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
                             let can_download = false;
                             a.can = Can {
@@ -453,41 +511,52 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                                 share: true,
                                 shot: true,
                                 print: true,
-                                camera: yes("SMARTNOTES_CAMERA"),
+                                camera: cfg.camera,
                                 dark: true,
                                 awake: true,
                                 backup: true,
-                                owner: yes("SMARTNOTES_SECURE"),
+                                owner: cfg.secure,
                                 reader_download: can_download,
                             };
                             a.apply_explainer_settings(ExplainerSettings {
-                                base_url: std::env::var("SMARTNOTES_EXPLAIN_URL")
-                                    .unwrap_or_default(),
-                                model: std::env::var("SMARTNOTES_EXPLAIN_MODEL")
-                                    .unwrap_or_default(),
+                                base_url: cfg.explain_url,
+                                model: cfg.explain_model,
                                 // Main.java re-verifies this from the Keystore
                                 // store on every start; it is never trusted
                                 // from a file.
-                                key_saved: yes("SMARTNOTES_EXPLAIN_KEY_SAVED"),
+                                key_saved: cfg.explain_key_saved,
                                 key_from_environment: false,
                             });
                             a.set_night(night);
                             if std::mem::take(&mut waiting) {
                                 a.worksheet_in();
                             }
+                            if let Some(installed) = installed {
+                                a.set_reader_installed(installed);
+                                if let Some(r) = &reader {
+                                    r.set_enabled(a.reader_active());
+                                }
+                            }
                             app = Some(a);
                         }
                     }
-                    out = match show(&instance, &window, w, h) {
-                        Ok(s) => {
-                            app.as_mut().unwrap().scene.text.changed = true;
-                            Some((s, window))
+                    if same_window {
+                        if let Some((screen, _)) = &mut out {
+                            screen.resize(w, h);
                         }
-                        Err(e) => {
-                            log(&e);
-                            None
-                        }
-                    };
+                    } else {
+                        drop(out.take());
+                        out = match show(&instance, &window, w, h) {
+                            Ok(s) => {
+                                app.as_mut().unwrap().scene.text.changed = true;
+                                Some((s, window))
+                            }
+                            Err(e) => {
+                                log(&e);
+                                None
+                            }
+                        };
+                    }
                 }
                 Msg::Gone(done) => {
                     out = None;
@@ -522,7 +591,15 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                             a.pdf_ready(id, count, count, &name);
                         }
                         EXPLAIN_SAVE => a.explainer_saved(count != 0),
-                        RECORD => a.recording_failed(),
+                        RECORD => {
+                            if count == 0 {
+                                a.recording_failed(id);
+                            } else {
+                                let at = now();
+                                a.recording_started(id, at);
+                            }
+                        }
+                        STOP_RECORDING => a.recording_stopped(),
                         PLAY => a.played(),
                         _ => {}
                     }
@@ -544,6 +621,8 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     if let Some(a) = &mut app {
                         if what as i64 == PDF {
                             a.pdf_cancelled(id);
+                        } else if what as i64 == EXPORT {
+                            a.export_cancelled();
                         }
                     }
                 }
@@ -570,21 +649,26 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 Msg::InkChecked(id, outcome) => {
                     if let Some(a) = &mut app {
                         #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-                        log(&format!("apply batch {id} texts={:?} states={:?}", outcome.texts, outcome.states));
-                        let applied = a.apply_checked_batch(id, outcome);
+                        if chatty() {
+                            log(&format!("apply batch {id} texts={:?} states={:?}", outcome.texts, outcome.states));
+                        }
+                        let _applied = a.apply_checked_batch(id, outcome);
                         #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-                        log(&format!("apply batch {id} applied={applied}"));
+                        if chatty() {
+                            log(&format!("apply batch {id} applied={_applied}"));
+                        }
                         send_reads(a, reader.as_ref());
                     }
                 }
                 Msg::ReaderNote(note) => {
                     if let Some(a) = &mut app {
-                        a.set_reader_note(Some(note));
+                        a.set_reader_note(Some(note).filter(|n| !n.is_empty()));
                     }
                 }
-                Msg::ReaderInstalled(installed) => {
+                Msg::ReaderInstalled(yes) => {
+                    installed = Some(yes);
                     if let Some(a) = &mut app {
-                        a.set_reader_installed(installed);
+                        a.set_reader_installed(yes);
                         if let Some(r) = &reader {
                             r.set_enabled(a.reader_active());
                         }
@@ -626,7 +710,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         if a.wake().is_some_and(|w| w <= t) {
             screen.draw(a.frame(t));
             #[cfg(any(feature = "reader-fixture", feature = "onnx-reader"))]
-            {
+            if chatty() {
                 frames_drawn += 1;
                 log(&format!("frame {frames_drawn} t={t:.3} wake={:?}", a.wake()));
             }
@@ -664,7 +748,7 @@ impl ExplainerSink for ExplainSink {
             .to_string(),
         );
         let mut asks = ASKS.lock().unwrap();
-        asks.push(EXPLAIN | (request.id as i64) << 8);
+        asks.push((EXPLAIN, request.id));
         ASKED.notify_one();
         true
     }
@@ -726,7 +810,72 @@ pub extern "system" fn JNI_OnLoad(
     }
 }
 
-/// Keeps the activity context and the ExplainerKeys class alive for later
+fn jstring_opt(env: &mut jni::JNIEnv, s: jni::objects::JString) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    let out = env
+        .get_string(&s)
+        .ok()
+        .map(|v| v.to_string_lossy().into_owned());
+    clear_pending_exception(env);
+    out.filter(|v| !v.is_empty())
+}
+
+/// Pushes process-wide shell paths, capabilities and timezone offset into Rust
+/// memory under a mutex instead of calling POSIX `setenv`.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_configure(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    dir: jni::objects::JString,
+    chatty: jni::sys::jboolean,
+    tz_minutes: c_int,
+    camera: jni::sys::jboolean,
+    secure: jni::sys::jboolean,
+    explain_url: jni::objects::JString,
+    explain_model: jni::objects::JString,
+    explain_key_saved: jni::sys::jboolean,
+    reader_url_set: jni::sys::jboolean,
+    reader_dir: jni::objects::JString,
+    reader_lib: jni::objects::JString,
+) {
+    let dir = jstring_opt(&mut env, dir).unwrap_or_default();
+    let explain_url = jstring_opt(&mut env, explain_url).unwrap_or_default();
+    let explain_model = jstring_opt(&mut env, explain_model).unwrap_or_default();
+    let reader_dir = jstring_opt(&mut env, reader_dir).map(PathBuf::from);
+    let reader_lib = jstring_opt(&mut env, reader_lib).map(PathBuf::from);
+    app::store::set_timezone_offset(tz_minutes as i64);
+    let mut cfg = config();
+    if !dir.is_empty() {
+        cfg.dir = PathBuf::from(dir);
+    }
+    cfg.chatty = chatty != 0;
+    cfg.camera = camera != 0;
+    cfg.secure = secure != 0;
+    cfg.explain_url = explain_url;
+    cfg.explain_model = explain_model;
+    cfg.explain_key_saved = explain_key_saved != 0;
+    cfg.reader_url_set = reader_url_set != 0;
+    if reader_dir.is_some() {
+        cfg.reader_dir = reader_dir;
+    }
+    if reader_lib.is_some() {
+        cfg.reader_lib = reader_lib;
+    }
+}
+
+/// Updates the local UTC offset in minutes without touching `environ`.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_setTimezone(
+    _: *mut c_void,
+    _: *mut c_void,
+    tz_minutes: c_int,
+) {
+    app::store::set_timezone_offset(tz_minutes as i64);
+}
+
+/// Keeps the application context and the ExplainerKeys class alive for later
 /// JNI calls from Rust threads. Runs on a Java thread, where FindClass
 /// sees the app classloader.
 #[no_mangle]
@@ -812,11 +961,10 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_hover(_: *mut c_void, _
     send(Msg::Hover);
 }
 
-/// Reports whether a provisioned bundle is present. Paths arrive in the
-/// SMARTNOTES_READER_DIR and SMARTNOTES_READER_LIB environment variables,
-/// set by Java on its provisioning thread. Nothing is opened here: the
+/// Reports whether a provisioned bundle is present. Paths come from Rust's
+/// mutex-guarded `CONFIG` set by `Pad.configure`. Nothing is opened here: the
 /// reader worker loads the bundle lazily on its first read, so startup
-/// stays fast. The worker replaces this note once loading finishes.
+/// stays fast. The worker says so on the AI page if loading fails.
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
     _: *mut c_void,
@@ -824,48 +972,39 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_loadReader(
 ) {
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     {
-        let found = std::env::var_os("SMARTNOTES_READER_DIR")
+        let found = reader_paths()
+            .0
             .map(|dir| {
-                std::path::Path::new(&dir)
-                    .join("encoder_int8.onnx")
-                    .is_file()
+                dir.join("encoder_int8.onnx").is_file()
+                    && dir.join("decoder_step_int8.onnx").is_file()
             })
             .unwrap_or(false);
-        let note = if found {
-            "v2.1 line reader bundle found; loads on first read".to_string()
-        } else {
-            "Line reader bundle not found; lines stay grey".to_string()
-        };
+        // The page already says whether reading is on; only a load that
+        // fails later has more to say.
         send(Msg::ReaderInstalled(found));
-        send(Msg::ReaderNote(note));
-    }
-    #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
-    {
-        send(Msg::ReaderNote(
-            "Line reader unavailable in this build".to_string(),
-        ));
     }
 }
 
-/// Stages, verifies and installs the reader bundle offered in
-/// SMARTNOTES_READER_SRC_DIR (empty when none was offered) into
-/// SMARTNOTES_READER_DIR, both set by Main on its provisioning thread.
+/// Stages, verifies and installs the reader bundle offered in `src_dir`
+/// (null or empty when none was offered) into `dst_dir`.
 /// Core owns the staging, verification and swap, so a partial or corrupt
 /// import keeps the last working bundle installed. Returns 0 installed,
 /// 1 no import offered, 2 refused, 3 failed, -1 no reader in this build.
 #[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(
-    _: *mut c_void,
-    _: *mut c_void,
+    mut env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    src_dir: jni::objects::JString,
+    dst_dir: jni::objects::JString,
 ) -> c_int {
+    let src = jstring_opt(&mut env, src_dir);
+    let dst = jstring_opt(&mut env, dst_dir);
     #[cfg(all(feature = "onnx-reader", not(feature = "reader-fixture")))]
     {
         use app::reader_onnx::{install_bundle, InstallError, InstallOutcome};
-        let dst = std::env::var_os("SMARTNOTES_READER_DIR").unwrap_or_default();
-        if dst.is_empty() {
+        let Some(dst) = dst else {
             return 3;
-        }
-        let src = std::env::var_os("SMARTNOTES_READER_SRC_DIR").filter(|s| !s.is_empty());
+        };
         match install_bundle(src.as_deref().map(Path::new), Path::new(&dst)) {
             Ok(InstallOutcome::Installed) => 0,
             Ok(InstallOutcome::NoSource) => 1,
@@ -875,7 +1014,20 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_provisionReader(
     }
     #[cfg(not(all(feature = "onnx-reader", not(feature = "reader-fixture"))))]
     {
+        let _ = (src, dst);
         -1
+    }
+}
+
+/// Synchronously disables the reader worker and waits for it to drop its
+/// loaded ONNX session before Java unlinks bundle files on disk.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_dropReader(
+    _: *mut c_void,
+    _: *mut c_void,
+) {
+    if let Some(reader) = READER.get() {
+        reader.disable_and_wait(Duration::from_secs(2));
     }
 }
 
@@ -1043,14 +1195,22 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_explained(
     send(Msg::Explained(id as u64));
 }
 
-/// Waits for the app to want something.
+/// Waits for the app to want something, writing `[what, full_64bit_id]` into
+/// `out` so 64-bit IDs are never truncated to 56 bits.
 #[no_mangle]
-pub extern "system" fn Java_com_tverma101_smartnotes_Pad_next(
-    _: *mut c_void,
-    _: *mut c_void,
-) -> i64 {
-    let mut asks = ASKED
-        .wait_while(ASKS.lock().unwrap(), |a| a.is_empty())
-        .unwrap();
-    asks.remove(0)
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_nextAsk(
+    env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    out: jni::objects::JLongArray,
+) -> jni::sys::jboolean {
+    let (what, id) = {
+        let mut asks = ASKED
+            .wait_while(ASKS.lock().unwrap(), |a| a.is_empty())
+            .unwrap();
+        asks.remove(0)
+    };
+    let pair = [what, id as i64];
+    let ok = env.set_long_array_region(&out, 0, &pair).is_ok();
+    clear_pending_exception(&env);
+    ok as jni::sys::jboolean
 }

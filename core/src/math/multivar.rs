@@ -246,7 +246,10 @@ impl MultiPoly {
         let mut out = String::new();
         for (index, (ex, ey, value)) in self.terms.iter().enumerate() {
             let negative = value.numer() < 0;
-            let size = if value.numer().unsigned_abs() == 1 && (*ex > 0 || *ey > 0) {
+            let size = if value.denom() == 1
+                && value.numer().unsigned_abs() == 1
+                && (*ex > 0 || *ey > 0)
+            {
                 String::new()
             } else {
                 rational_text(*value)
@@ -293,9 +296,12 @@ enum ReadError {
     Overflow,
 }
 
+const MAX_READ_DEPTH: u8 = 64;
+
 struct Reader {
     s: Vec<char>,
     at: usize,
+    deep: u8,
 }
 
 impl Reader {
@@ -303,6 +309,7 @@ impl Reader {
         Reader {
             s: text.chars().collect(),
             at: 0,
+            deep: 0,
         }
     }
 
@@ -354,7 +361,6 @@ impl Reader {
                     let value = divisor.is_constant().ok_or(ReadError::Unsupported)?;
                     let inverse = Rational::ONE.over(value).ok_or(ReadError::Unsupported)?;
                     out = out.scale(inverse).map_err(|_| ReadError::Overflow)?;
-                    return Ok(out);
                 }
                 Some(c) if c == 'x' || c == 'y' || c == '(' => {
                     // Implicit multiplication, as in `2x` or `x y`. A digit
@@ -369,10 +375,22 @@ impl Reader {
 
     fn unary(&mut self) -> Result<MultiPoly, ReadError> {
         if self.eat('-') {
-            return self.unary()?.neg().map_err(|_| ReadError::Overflow);
+            if self.deep >= MAX_READ_DEPTH {
+                return Err(ReadError::Unsupported);
+            }
+            self.deep += 1;
+            let res = self.unary();
+            self.deep -= 1;
+            return res?.neg().map_err(|_| ReadError::Overflow);
         }
         if self.eat('+') {
-            return self.unary();
+            if self.deep >= MAX_READ_DEPTH {
+                return Err(ReadError::Unsupported);
+            }
+            self.deep += 1;
+            let res = self.unary();
+            self.deep -= 1;
+            return res;
         }
         self.power()
     }
@@ -395,13 +413,22 @@ impl Reader {
             return Err(ReadError::Unsupported);
         }
         let by: u32 = digits.parse().map_err(|_| ReadError::Unsupported)?;
+        if by == 0 && base.is_zero() {
+            return Err(ReadError::Unsupported);
+        }
         base.pow(by).map_err(|_| ReadError::Unsupported)
     }
 
     fn primary(&mut self) -> Result<MultiPoly, ReadError> {
         self.space();
         if self.eat('(') {
-            let out = self.expression()?;
+            if self.deep >= MAX_READ_DEPTH {
+                return Err(ReadError::Unsupported);
+            }
+            self.deep += 1;
+            let out = self.expression();
+            self.deep -= 1;
+            let out = out?;
             if !self.eat(')') {
                 return Err(ReadError::Unsupported);
             }
@@ -694,6 +721,12 @@ impl Rational2 {
     }
 
     fn add(&self, other: &Self) -> Result<Self, StepError> {
+        if self.den == other.den {
+            return Ok(Rational2 {
+                num: self.num.add(&other.num).map_err(|_| StepError::Overflow)?,
+                den: self.den.clone(),
+            });
+        }
         let left = self
             .num
             .mul(&other.den)
@@ -734,6 +767,19 @@ impl Rational2 {
     }
 
     fn pow(&self, by: u32) -> Result<Self, StepError> {
+        if by == 0 {
+            if self.num.is_zero() {
+                return Err(StepError::Undefined);
+            }
+            if self.num.is_constant().is_some() && self.den.is_constant().is_some() {
+                return Ok(Rational2::constant(Rational::ONE));
+            }
+            let keep = self.num.mul(&self.den).map_err(|_| StepError::Overflow)?;
+            return Ok(Rational2 {
+                num: keep.clone(),
+                den: keep,
+            });
+        }
         Ok(Rational2 {
             num: self.num.pow(by)?,
             den: self.den.pow(by)?,
@@ -758,25 +804,24 @@ impl Rational2 {
         Ok(num.over(den))
     }
 
-    /// Whether the two written denominators are the same up to a nonzero
-    /// constant, so neither side adds an excluded point the other lacks.
+    /// Whether the two written denominators vanish at the same points (either
+    /// directly proportional or one is proportional to a small power of the other).
     fn same_domain(&self, other: &Self) -> bool {
-        let (a, b) = (&self.den.terms, &other.den.terms);
-        if a.len() != b.len() || a.is_empty() || b.is_empty() {
-            return false;
-        }
-        let Some((ax, ay, first)) = a.first().map(|(ex, ey, v)| (*ex, *ey, *v)) else {
-            return false;
-        };
-        let Some((bx, by, second)) = b.first().map(|(ex, ey, v)| (*ex, *ey, *v)) else {
-            return false;
-        };
-        if (ax, ay) != (bx, by) {
-            return false;
-        }
-        a.iter()
-            .zip(b.iter())
-            .all(|((x1, y1, v1), (x2, y2, v2))| {
+        fn prop(a: &MultiPoly, b: &MultiPoly) -> bool {
+            let (a, b) = (&a.terms, &b.terms);
+            if a.len() != b.len() || a.is_empty() || b.is_empty() {
+                return false;
+            }
+            let Some((ax, ay, first)) = a.first().map(|(ex, ey, v)| (*ex, *ey, *v)) else {
+                return false;
+            };
+            let Some((bx, by, second)) = b.first().map(|(ex, ey, v)| (*ex, *ey, *v)) else {
+                return false;
+            };
+            if (ax, ay) != (bx, by) {
+                return false;
+            }
+            a.iter().zip(b.iter()).all(|((x1, y1, v1), (x2, y2, v2))| {
                 if (x1, y1) != (x2, y2) {
                     return false;
                 }
@@ -785,12 +830,25 @@ impl Rational2 {
                     None => false,
                 }
             })
+        }
+        if prop(&self.den, &other.den) {
+            return true;
+        }
+        for k in 2..=4u32 {
+            if self.den.pow(k).is_ok_and(|p| prop(&p, &other.den))
+                || other.den.pow(k).is_ok_and(|p| prop(&self.den, &p))
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
 struct Reader2 {
     s: Vec<char>,
     at: usize,
+    deep: u8,
 }
 
 impl Reader2 {
@@ -798,6 +856,7 @@ impl Reader2 {
         Reader2 {
             s: text.chars().collect(),
             at: 0,
+            deep: 0,
         }
     }
 
@@ -856,10 +915,22 @@ impl Reader2 {
 
     fn unary(&mut self) -> Result<Rational2, ReadError> {
         if self.eat('-') {
-            return self.unary()?.neg().map_err(|_| ReadError::Overflow);
+            if self.deep >= MAX_READ_DEPTH {
+                return Err(ReadError::Unsupported);
+            }
+            self.deep += 1;
+            let res = self.unary();
+            self.deep -= 1;
+            return res?.neg().map_err(|_| ReadError::Overflow);
         }
         if self.eat('+') {
-            return self.unary();
+            if self.deep >= MAX_READ_DEPTH {
+                return Err(ReadError::Unsupported);
+            }
+            self.deep += 1;
+            let res = self.unary();
+            self.deep -= 1;
+            return res;
         }
         self.power()
     }
@@ -888,7 +959,13 @@ impl Reader2 {
     fn primary(&mut self) -> Result<Rational2, ReadError> {
         self.space();
         if self.eat('(') {
-            let out = self.expression()?;
+            if self.deep >= MAX_READ_DEPTH {
+                return Err(ReadError::Unsupported);
+            }
+            self.deep += 1;
+            let out = self.expression();
+            self.deep -= 1;
+            let out = out?;
             if !self.eat(')') {
                 return Err(ReadError::Unsupported);
             }
@@ -1070,13 +1147,11 @@ pub(super) fn evaluate(body: &str, x: Rational, y: Rational) -> Result<Option<Ra
     read_function(body)?.at(x, y)
 }
 
-/// One exact rational written as a whole number, or a refusal.
+/// One exact rational written as an integer or fraction, or a refusal.
 pub(super) fn value(text: &str) -> Result<Rational, StepError> {
     let parsed = read_function(text)?;
-    if let Some(value) = parsed.num.is_constant() {
-        if parsed.den.is_constant() == Some(Rational::ONE) {
-            return Ok(value);
-        }
+    if let (Some(num), Some(den)) = (parsed.num.is_constant(), parsed.den.is_constant()) {
+        return num.over(den).ok_or(StepError::Undefined);
     }
     Err(StepError::UnsupportedMultivar)
 }

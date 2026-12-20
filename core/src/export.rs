@@ -235,7 +235,9 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         let mut picture = |out: &mut String, p: &mut Pdf, id: Id, r: Rect| -> io::Result<()> {
             let obj = image(p, id)?;
             let _ = writeln!(out, "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /I{obj} Do Q", r.w, -r.h, r.x, r.y - top + r.h);
-            used.push(obj);
+            if !used.contains(&obj) {
+                used.push(obj);
+            }
             Ok(())
         };
         match page.back {
@@ -325,7 +327,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                             }
                             Drawn::Dot(q, r, fill, c) => {
                                 for (w, c) in [(2.0 * r, c), (r, fill)] {
-                                    let _ = writeln!(out, "{} RG {w:.2} w {:.2} {:.2} m {:.2} {1:.2} l S", rgb_of(c), q[0], q[1] - top, q[0] + 0.01);
+                                    let _ = writeln!(out, "{} RG {w:.2} w {:.2} {:.2} m {:.2} {2:.2} l S", rgb_of(c), q[0], q[1] - top, q[0] + 0.01);
                                 }
                             }
                             Drawn::Word(q, size, c, s) => {
@@ -426,6 +428,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     let new_page = |p: &mut Pdf, out: &mut String, pages: &mut Vec<usize>, used: &mut Vec<usize>| {
         out.push_str("Q\n");
         let content = p.add("", Some(out.as_bytes()));
+        out.clear();
         let mut x = String::new();
         for o in used.drain(..) {
             let _ = write!(x, "/I{o} {o} 0 R");
@@ -436,18 +439,44 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
         ));
     };
 
-    // The printed question itself, cropped to its box, above the typesetting.
+    // The printed question itself, physically cropped to its box, above the typesetting.
     let k = page_at(frame.y + frame.h / 2.0);
     if let Some(back) = n.pages.get(k).and_then(|pg| pg.back) {
         if let Some(b) = store::picture(dir, back) {
-            let flat: Vec<u8> = b.rgba.chunks(4).flat_map(|c| [0, 1, 2].map(|i| (c[i] as u32 * c[3] as u32 / 255 + 255 - c[3] as u32) as u8)).collect();
-            let obj = p.add(&format!("/Type/XObject/Subtype/Image/Width {}/Height {}/ColorSpace/DeviceRGB/BitsPerComponent 8", b.w, b.h), Some(&flat));
-            let s = ((W - 2.0 * MARGIN) / frame.w).min(300.0 / frame.h).max(0.05);
-            let (iw, ih) = (PAGE_W * s, PAGE_H * s);
-            let (ox, oy) = (MARGIN - frame.x * s, cursor - (frame.y - page_rect(k).y) * s);
-            let _ = writeln!(out, "q {} {} {} {} re W n q {:.2} 0 0 {:.2} {:.2} {:.2} cm /I{obj} Do Q Q", MARGIN, cursor, frame.w * s, frame.h * s, iw, -ih, ox, oy + ih);
-            used.push(obj);
-            cursor += frame.h * s + 22.0;
+            let page_top = page_rect(k).y;
+            let fx0 = frame.x.clamp(0.0, PAGE_W);
+            let fy0 = (frame.y - page_top).clamp(0.0, PAGE_H);
+            let fx1 = frame.right().clamp(0.0, PAGE_W);
+            let fy1 = (frame.bottom() - page_top).clamp(0.0, PAGE_H);
+            let px0 = ((fx0 / PAGE_W) * b.w as f32).floor().max(0.0) as u32;
+            let py0 = ((fy0 / PAGE_H) * b.h as f32).floor().max(0.0) as u32;
+            let px1 = ((fx1 / PAGE_W) * b.w as f32).ceil().min(b.w as f32) as u32;
+            let py1 = ((fy1 / PAGE_H) * b.h as f32).ceil().min(b.h as f32) as u32;
+            if px1 > px0 && py1 > py0 && b.w > 0 && b.h > 0 {
+                let (cw, ch) = (px1 - px0, py1 - py0);
+                let mut flat = Vec::with_capacity((cw * ch * 3) as usize);
+                for py in py0..py1 {
+                    let row_start = (py * b.w + px0) as usize * 4;
+                    let row_end = (py * b.w + px1) as usize * 4;
+                    for c in b.rgba[row_start..row_end].as_chunks::<4>().0 {
+                        for i in 0..3 {
+                            flat.push((c[i] as u32 * c[3] as u32 / 255 + 255 - c[3] as u32) as u8);
+                        }
+                    }
+                }
+                let obj = p.add(&format!("/Type/XObject/Subtype/Image/Width {cw}/Height {ch}/ColorSpace/DeviceRGB/BitsPerComponent 8"), Some(&flat));
+                let s = ((W - 2.0 * MARGIN) / frame.w).min(300.0 / frame.h).max(0.05);
+                let rx0 = px0 as f32 / b.w as f32 * PAGE_W;
+                let ry0 = py0 as f32 / b.h as f32 * PAGE_H;
+                let rw = cw as f32 / b.w as f32 * PAGE_W;
+                let rh = ch as f32 / b.h as f32 * PAGE_H;
+                let dx = MARGIN + (rx0 - frame.x) * s;
+                let dy = cursor + (ry0 - (frame.y - page_top)) * s;
+                let (dw, dh) = (rw * s, rh * s);
+                let _ = writeln!(out, "q {} {} {} {} re W n q {:.2} 0 0 {:.2} {:.2} {:.2} cm /I{obj} Do Q Q", MARGIN, cursor, frame.w * s, frame.h * s, dw, -dh, dx, dy + dh);
+                used.push(obj);
+                cursor += frame.h * s + 22.0;
+            }
         }
     }
 
@@ -623,7 +652,7 @@ mod tests {
     fn question_frames_are_not_drawn_in_the_default_pdf() {
         let dir = folder("frames");
         let mut n = note_with("answer");
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
         let content = text(&bytes);
         assert!(!content.contains(" re S"), "a question frame reached the PDF: {content}");
@@ -635,7 +664,7 @@ mod tests {
         use crate::check::LineState;
         use crate::math::{Counterexample, Rational};
         let mut n = Note::blank(4, "clean copy", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 100.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         n.line_texts.insert(
             0,
             vec![
@@ -773,6 +802,71 @@ mod tests {
         let text = content.find(" Tj").expect("typeset text follows");
         assert!(clip < text, "the crop comes before the typeset lines: {content}");
         assert!(content.contains("/I"), "the worksheet picture is drawn: {content}");
+        // Verify the embedded XObject is physically cropped smaller than the full 1504x2000 page.
+        let pdf_str = String::from_utf8_lossy(&bytes);
+        assert!(!pdf_str.contains("/Width 1504/Height 2000"), "clean copy must crop worksheet bitmap instead of embedding full page");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multi_page_clean_copy_clears_each_page_and_has_no_dangling_xobjects() {
+        use crate::check::LineState;
+        let dir = folder("clean-copy-multipage");
+        let sheet = crate::store::Bitmap { w: 150, h: 200, rgba: [255, 255, 255, 255].repeat(150 * 200) };
+        crate::store::save_picture(&dir, 9, &crate::store::on_page(&sheet)).unwrap();
+        let mut n = clean_note();
+        n.pages[0].back = Some(9);
+        let many: Vec<String> = (1..=30).map(|i| format!("x = {i}")).collect();
+        n.line_texts.insert(0, many);
+        n.set_line_states(0, vec![LineState::Proven; 30]);
+        let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("multi-page clean copy");
+        let page_streams: Vec<String> = streams(&bytes)
+            .into_iter()
+            .filter_map(|b| String::from_utf8(b).ok())
+            .collect();
+        assert!(page_streams.len() >= 2, "expected multiple pages, got {}", page_streams.len());
+        assert!(page_streams[0].contains(" Do "), "page 1 draws the cropped worksheet");
+        for (idx, s) in page_streams.iter().enumerate().skip(1) {
+            assert!(!s.contains(" Do "), "page {} must not repeat page 1's XObject", idx + 1);
+            assert_eq!(s.matches("q 1 0 0 -1 ").count(), 1, "page {} must start a fresh stream", idx + 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn graph_dots_keep_y_coordinate_and_duplicate_pictures_dedup_xobjects() {
+        let dir = folder("dots-and-xobjects");
+        let sheet = crate::store::Bitmap { w: 16, h: 16, rgba: [200, 100, 50, 255].repeat(16 * 16) };
+        crate::store::save_picture(&dir, 11, &sheet).unwrap();
+        let mut n = Note::blank(5, "graph and dup pic", INK);
+        let b = rect(100.0, 200.0, 420.0, 340.0);
+        let g = crate::model::Graph::of("y = x^2 - 1", INK, b).unwrap();
+        n.items_mut().push(Item::new(Body::Graph(g), b));
+        // Duplicate the same picture asset twice on one page.
+        n.items_mut().push(Item::new(Body::Picture(11), rect(50.0, 50.0, 40.0, 40.0)));
+        n.items_mut().push(Item::new(Body::Picture(11), rect(120.0, 50.0, 40.0, 40.0)));
+        let bytes = pdf(&n, &Text::default(), false, &dir).unwrap();
+        let content = text(&bytes);
+        // Every zero-length dot stroke `x y m x2 y2 l S` must have matching y and y2.
+        let mut dots_checked = 0;
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() == 13 && parts[8] == "m" && parts[11] == "l" && parts[12] == "S" {
+                let x1: f32 = parts[6].parse().unwrap();
+                let y1: f32 = parts[7].parse().unwrap();
+                let x2: f32 = parts[9].parse().unwrap();
+                let y2: f32 = parts[10].parse().unwrap();
+                if (x2 - x1 - 0.01).abs() < 0.005 {
+                    assert!((y2 - y1).abs() < 0.02, "graph dot drew vertical stripe: {line}");
+                    dots_checked += 1;
+                }
+            }
+        }
+        assert!(dots_checked > 0, "expected graph dot strokes in export");
+        // /XObject<<...>> must not repeat /I{obj}.
+        let pdf_str = String::from_utf8_lossy(&bytes);
+        let xobj = pdf_str.split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
+        assert_eq!(xobj.matches("/I").count(), 1, "duplicate XObject keys emitted: {xobj}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

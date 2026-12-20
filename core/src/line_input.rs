@@ -77,12 +77,20 @@ pub fn build(strokes: &[&Item], group: &Group) -> Result<Input, Error> {
         return Err(Error::NotFinite);
     }
     let (w, h) = (group.right - group.left, group.bottom - group.top);
-    if w <= 0.0 || h <= 0.0 {
+    if w < 0.0 || h < 0.0 {
         return Err(Error::Empty);
     }
     let room = (WIDTH - 2 * PAD) as f32;
     let tall = (HEIGHT - 2 * PAD) as f32;
-    let scale = (room / w).min(tall / h).min(MAX_SCALE);
+    // Allow purely vertical (`w == 0`, e.g. straight "1"), purely horizontal
+    // (`h == 0`, e.g. straight "-"), and single-point strokes to scale cleanly
+    // instead of returning `Error::Empty`.
+    let scale = match (w > 0.0, h > 0.0) {
+        (true, true) => (room / w).min(tall / h).min(MAX_SCALE),
+        (true, false) => (room / w).min(MAX_SCALE),
+        (false, true) => (tall / h).min(MAX_SCALE),
+        (false, false) => MAX_SCALE,
+    };
     if !scale.is_finite() || scale <= 0.0 {
         return Err(Error::Empty);
     }
@@ -95,11 +103,12 @@ pub fn build(strokes: &[&Item], group: &Group) -> Result<Input, Error> {
             .iter()
             .map(|p| ([p.x * scale + ox, p.y * scale + oy], PEN_RADIUS))
             .collect();
-        for (p, r) in &mapped {
-            dot(&mut pixels, *p, *r);
-        }
-        for pair in mapped.windows(2) {
-            segment(&mut pixels, pair[0], pair[1]);
+        if mapped.len() == 1 {
+            dot(&mut pixels, mapped[0].0, mapped[0].1);
+        } else {
+            for pair in mapped.windows(2) {
+                segment(&mut pixels, pair[0], pair[1]);
+            }
         }
         out.push(Stroke { points: mapped.iter().map(|(p, _)| *p).collect() });
     }
@@ -139,13 +148,33 @@ fn segment(pixels: &mut [u8], a: ([f32; 2], f32), b: ([f32; 2], f32)) {
     let y0 = span_lo(p[1].min(q[1]), r, HEIGHT);
     let y1 = span_hi(p[1].max(q[1]), r, HEIGHT);
     let r2 = r * r;
+    let inv_len = 1.0 / length;
+    let horiz = dy.abs() < 1e-6;
     for y in y0..=y1 {
-        for x in x0..=x1 {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let t = (((px - p[0]) * dx + (py - p[1]) * dy) / length).clamp(0.0, 1.0);
+        let py = y as f32 + 0.5;
+        let (rx0, rx1) = if horiz {
+            (x0, x1)
+        } else {
+            // Only pixels within `r` of the segment's y-intersection on this
+            // scanline can satisfy `nx*nx + ny*ny <= r2`.
+            let a_t = (py - r - p[1]) / dy;
+            let b_t = (py + r - p[1]) / dy;
+            let t_lo = a_t.min(b_t).clamp(0.0, 1.0);
+            let t_hi = a_t.max(b_t).clamp(0.0, 1.0);
+            let xa = p[0] + t_lo * dx;
+            let xb = p[0] + t_hi * dx;
+            (
+                span_lo(xa.min(xb), r + 1.0, WIDTH).max(x0),
+                span_hi(xa.max(xb), r + 1.0, WIDTH).min(x1),
+            )
+        };
+        let row = &mut pixels[y * WIDTH..][..WIDTH];
+        for (x, slot) in row.iter_mut().enumerate().take(rx1 + 1).skip(rx0) {
+            let px = x as f32 + 0.5;
+            let t = (((px - p[0]) * dx + (py - p[1]) * dy) * inv_len).clamp(0.0, 1.0);
             let (nx, ny) = (px - (p[0] + dx * t), py - (p[1] + dy * t));
             if nx * nx + ny * ny <= r2 {
-                pixels[y * WIDTH + x] = 0;
+                *slot = 0;
             }
         }
     }
@@ -335,5 +364,56 @@ mod tests {
         assert_eq!(build(&refs, &group), Err(Error::NotInk));
         let group = Group { strokes: vec![9], ..group };
         assert_eq!(build(&[&marker], &group), Err(Error::BadGroup));
+    }
+
+    #[test]
+    fn zero_width_zero_height_and_single_point_strokes_still_build() {
+        // Vertical "1" (w == 0), horizontal "-" (h == 0), and single-point dot
+        // (w == 0 && h == 0) must all rasterize instead of failing with Empty.
+        let vertical = {
+            let points = vec![Point { x: 40.0, y: 10.0, r: 2.0 }, Point { x: 40.0, y: 60.0, r: 2.0 }];
+            Item::ink(points, Nib::Ball, INK)
+        };
+        let horizontal = {
+            let points = vec![Point { x: 10.0, y: 40.0, r: 2.0 }, Point { x: 80.0, y: 40.0, r: 2.0 }];
+            Item::ink(points, Nib::Ball, INK)
+        };
+        let dot_item = {
+            let points = vec![Point { x: 40.0, y: 40.0, r: 2.0 }];
+            Item::ink(points, Nib::Ball, INK)
+        };
+        for (label, item) in [("vertical", vertical), ("horizontal", horizontal), ("dot", dot_item)] {
+            let input = one(&[item]).unwrap_or_else(|e| panic!("{label} stroke failed: {e:?}"));
+            assert!(input.pixels.contains(&0), "{label} stroke must draw ink pixels");
+            assert!(input.pixels.contains(&255), "{label} stroke must keep paper margin");
+        }
+    }
+
+    #[test]
+    fn diagonal_segment_strip_matches_exact_capsule_distance() {
+        let mut got = vec![255u8; WIDTH * HEIGHT];
+        let a = [42.3_f32, 31.7_f32];
+        let b = [430.9_f32, 211.2_f32];
+        let r = PEN_RADIUS;
+        segment(&mut got, (a, r), (b, r));
+
+        let mut expected = vec![255u8; WIDTH * HEIGHT];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len2 = dx * dx + dy * dy;
+        let r2 = r * r;
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                let ex = px - (a[0] + dx * t);
+                let ey = py - (a[1] + dy * t);
+                if ex * ex + ey * ey <= r2 {
+                    expected[y * WIDTH + x] = 0;
+                }
+            }
+        }
+        assert_eq!(got, expected, "scanline strip optimization must be bit-for-bit identical");
     }
 }

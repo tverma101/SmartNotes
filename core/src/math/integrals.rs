@@ -104,7 +104,7 @@ fn attached_bounds_malformed(side: &str) -> bool {
 }
 
 /// An antiderivative written `int f dx` or `∫ f dx`.
-fn antiderivative_left(side: &str) -> Option<&str> {
+pub(super) fn antiderivative_left(side: &str) -> Option<&str> {
     let rest = side
         .trim_start()
         .strip_prefix("int")
@@ -135,7 +135,7 @@ fn rational_value(text: &str) -> Result<Rational, StepError> {
 
 /// A rational integrand, with every written exclusion preserved. Special
 /// functions are outside this bounded primitive lane.
-fn rational_integrand(text: &str) -> Result<RationalFunction, StepError> {
+pub(super) fn rational_integrand(text: &str) -> Result<RationalFunction, StepError> {
     let expression = parse(text).map_err(|_| StepError::IntegralForm)?;
     if expression.has_special() {
         return Err(StepError::UnsupportedIntegral);
@@ -195,11 +195,62 @@ fn defined_on_interval(
 }
 
 /// One term of an exact primitive: `coefficient * x^power`.
-struct Primitive {
+pub(super) struct Primitive {
     terms: Vec<(i32, Rational)>,
 }
 
 impl Primitive {
+    /// The primitive in input spelling, such as `x^2/2`, for a correction.
+    pub(super) fn text(&self) -> String {
+        let mut out = String::new();
+        for (power, coefficient) in &self.terms {
+            let negative = coefficient.numer() < 0;
+            let magnitude = if negative {
+                coefficient.negated().unwrap_or(*coefficient)
+            } else {
+                *coefficient
+            };
+            let variable = match power {
+                0 => String::new(),
+                1 => "x".to_string(),
+                n => format!("x^{n}"),
+            };
+            let body = if variable.is_empty() {
+                if magnitude.denom() == 1 {
+                    magnitude.numer().to_string()
+                } else {
+                    format!("{}/{}", magnitude.numer(), magnitude.denom())
+                }
+            } else if magnitude.denom() == 1 {
+                if magnitude.numer() == 1 {
+                    variable.clone()
+                } else {
+                    format!("{}{variable}", magnitude.numer())
+                }
+            } else if magnitude.numer() == 1 {
+                format!("{variable}/{}", magnitude.denom())
+            } else {
+                format!("{}{variable}/{}", magnitude.numer(), magnitude.denom())
+            };
+            if out.is_empty() {
+                if negative {
+                    out.push('-');
+                }
+                out.push_str(&body);
+            } else if negative {
+                out.push_str(" - ");
+                out.push_str(&body);
+            } else {
+                out.push_str(" + ");
+                out.push_str(&body);
+            }
+        }
+        if out.is_empty() {
+            out.push('0');
+        }
+        out
+    }
+
     fn at(&self, at: Rational) -> Option<Rational> {
         let mut total = Rational::ZERO;
         for (power, coefficient) in &self.terms {
@@ -219,7 +270,7 @@ impl Primitive {
 /// every term is a power with a rational primitive. A `1/x` term would need a
 /// logarithm, and a general denominator would need partial fractions; both are
 /// refused rather than approximated.
-fn monomial_primitive(function: &RationalFunction) -> Result<Primitive, StepError> {
+pub(super) fn monomial_primitive(function: &RationalFunction) -> Result<Primitive, StepError> {
     let degree = function.denominator.degree().unwrap_or(0);
     let divisor = function.denominator.coeff(degree);
     if divisor.is_zero() {
@@ -320,7 +371,7 @@ fn area_sign(
 /// A `+ C` suffix is an explicit family claim; it is stripped only after being
 /// recorded. A `C` that is not a trailing additive term is left in place, so
 /// the derivative lane refuses it instead of silently ignoring it.
-fn strip_family(input: &str) -> (String, bool) {
+pub(super) fn strip_family(input: &str) -> (String, bool) {
     let text = input.trim();
     let Some(rest) = text.strip_suffix('C').or_else(|| text.strip_suffix('c')) else {
         return (text.to_string(), false);

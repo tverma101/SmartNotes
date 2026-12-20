@@ -580,7 +580,13 @@ fn two_const_rational(expr: &TwoExpr) -> Option<Rational> {
         TwoExpr::Sub(a, b) => two_const_rational(a)?.minus(two_const_rational(b)?),
         TwoExpr::Mul(a, b) => two_const_rational(a)?.times(two_const_rational(b)?),
         TwoExpr::Div(a, b) => two_const_rational(a)?.over(two_const_rational(b)?),
-        TwoExpr::Pow(base, by) => two_const_rational(base)?.pow(*by),
+        TwoExpr::Pow(base, by) => {
+            let value = two_const_rational(base)?;
+            if *by == 0 && value.is_zero() {
+                return None;
+            }
+            value.pow(*by)
+        }
         _ => None,
     }
 }
@@ -639,12 +645,18 @@ fn two_linear(expr: &TwoExpr) -> Option<(Rational, Rational, Rational, Rational)
             scale_two_linear(two_linear(a)?, Rational::ONE.over(k)?)
         }
         TwoExpr::Pow(base, by) => match by {
-            0 => Some((
-                Rational::ZERO,
-                Rational::ZERO,
-                Rational::ZERO,
-                Rational::ONE,
-            )),
+            0 => {
+                let (ax, ay, ap, ac) = two_linear(base)?;
+                if !ax.is_zero() || !ay.is_zero() || (ap.is_zero() && ac.is_zero()) {
+                    return None;
+                }
+                Some((
+                    Rational::ZERO,
+                    Rational::ZERO,
+                    Rational::ZERO,
+                    Rational::ONE,
+                ))
+            }
             1 => two_linear(base),
             _ => None,
         },
@@ -954,6 +966,12 @@ impl RationalTwo {
     }
 
     fn add(&self, other: &Self) -> Result<Self, StepError> {
+        if self.denominator == other.denominator {
+            return Ok(Self {
+                numerator: self.numerator.add(&other.numerator)?,
+                denominator: self.denominator.clone(),
+            });
+        }
         Ok(Self {
             numerator: self
                 .numerator
@@ -964,6 +982,12 @@ impl RationalTwo {
     }
 
     fn sub(&self, other: &Self) -> Result<Self, StepError> {
+        if self.denominator == other.denominator {
+            return Ok(Self {
+                numerator: self.numerator.sub(&other.numerator)?,
+                denominator: self.denominator.clone(),
+            });
+        }
         Ok(Self {
             numerator: self
                 .numerator
@@ -1168,7 +1192,20 @@ pub(super) fn two_angle_claim(input: &str) -> Result<TrigCheck, StepError> {
         .mul(&right.denominator)?
         .sub(&right.numerator.mul(&left.denominator)?)?;
     let same = difference.is_zero();
-    let same_domain = left.denominator.proportional(&right.denominator)?;
+    let same_domain = left.denominator.proportional(&right.denominator)?
+        || (2..=4u32).any(|k| {
+            left.denominator
+                .pow(k)
+                .ok()
+                .and_then(|p| p.proportional(&right.denominator).ok())
+                .unwrap_or(false)
+                || right
+                    .denominator
+                    .pow(k)
+                    .ok()
+                    .and_then(|p| left.denominator.proportional(&p).ok())
+                    .unwrap_or(false)
+        });
     let both_sides = left_terms > 0 && right_terms > 0;
     let one_sum = (left_terms >= 2 && right_terms == 0) || (left_terms == 0 && right_terms >= 2);
     let domain_only = (left_terms > 0 || right_terms > 0) && same && !same_domain;

@@ -286,6 +286,60 @@ pub(crate) fn parse_line(text: &str) -> Result<System, StepError> {
     parse(text)
 }
 
+/// Whether `c` may name a parameter in a general linear system (e.g. `A, B, C`
+/// when solving partial-fraction coefficients). Excludes `e` and `i` so Euler's
+/// number and the imaginary unit keep their exact meanings.
+fn is_any_variable(c: char) -> bool {
+    c.is_ascii_alphabetic() && !matches!(c, 'e' | 'i')
+}
+
+/// Equations parsed allowing up to three arbitrary single-letter variables
+/// (excluding `e` and `i`). Rejects multi-letter words (e.g. `sin`, `mean`).
+fn equations_of_any(text: &str) -> Result<Vec<Equation>, StepError> {
+    let mut equations = Vec::new();
+    for piece in split_and(text)? {
+        equations.push(parse_equation_with(piece, true)?);
+    }
+    Ok(equations)
+}
+
+/// Parses one line as a linear system in any 1..=3 single-letter variables
+/// (excluding `e` and `i`), without altering the `x`/`y`/`z`-only lane.
+pub(crate) fn parse_line_any(text: &str) -> Result<System, StepError> {
+    let equations = equations_of_any(text)?;
+    let mut vars: Vec<char> = equations.iter().flat_map(|e| e.seen.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    build(&equations, &vars)
+}
+
+/// Joins consecutive linear equations in any 1..=3 single-letter variables.
+pub(crate) fn context_any(lines: &[&str]) -> Result<System, StepError> {
+    let mut equations = Vec::new();
+    for line in lines {
+        equations.extend(equations_of_any(line)?);
+    }
+    let mut vars: Vec<char> = equations.iter().flat_map(|e| e.seen.iter().copied()).collect();
+    vars.sort_unstable();
+    vars.dedup();
+    build(&equations, &vars)
+}
+
+/// One general-letter linear equation line read over a fixed variable set.
+pub(crate) fn over_any(text: &str, vars: &[char]) -> Result<System, StepError> {
+    let equations = equations_of_any(text)?;
+    build(&equations, vars)
+}
+
+/// Builds a reduced linear system directly from `(rows, rhs)` coefficients
+/// over `vars`, returning `Err` if bounds are exceeded.
+pub(crate) fn from_rows(vars: &[char], rows: Vec<Vec<Rational>>) -> Result<System, StepError> {
+    if vars.is_empty() || vars.len() > MAX_VARS {
+        return Err(StepError::NotLinearOrQuadratic);
+    }
+    reduce(vars.to_vec(), rows)
+}
+
 /// The conjunction of several consecutive lines, reduced over the union of
 /// their variables: the system context a run of equation lines forms.
 pub(crate) fn context(lines: &[&str]) -> Result<System, StepError> {
@@ -328,6 +382,10 @@ pub(crate) fn entails(
 }
 
 fn parse_equation(text: &str) -> Result<Equation, StepError> {
+    parse_equation_with(text, false)
+}
+
+fn parse_equation_with(text: &str, any_var: bool) -> Result<Equation, StepError> {
     let mut equals = None;
     let mut depth = 0i32;
     for (i, c) in text.char_indices() {
@@ -350,8 +408,8 @@ fn parse_equation(text: &str) -> Result<Equation, StepError> {
     if left.is_empty() || right.is_empty() {
         return Err(StepError::EmptySide);
     }
-    let left = parse_form(left)?;
-    let right = parse_form(right)?;
+    let left = parse_form_with(left, any_var)?;
+    let right = parse_form_with(right, any_var)?;
     let delta = left.sub(&right)?;
     let mut seen = left.seen.clone();
     seen.extend(&right.seen);
@@ -523,10 +581,11 @@ struct Parser {
     s: Vec<char>,
     at: usize,
     deep: u8,
+    any_var: bool,
 }
 
-fn parse_form(text: &str) -> Result<Form, StepError> {
-    let mut parser = Parser { s: text.chars().collect(), at: 0, deep: 0 };
+fn parse_form_with(text: &str, any_var: bool) -> Result<Form, StepError> {
+    let mut parser = Parser { s: text.chars().collect(), at: 0, deep: 0, any_var };
     parser.space();
     if parser.peek().is_none() {
         return Err(StepError::Parse(ParseError::Empty));
@@ -544,6 +603,10 @@ fn parse_form(text: &str) -> Result<Form, StepError> {
 }
 
 impl Parser {
+    fn is_var(&self, c: char) -> bool {
+        if self.any_var { is_any_variable(c) } else { is_variable(c) }
+    }
+
     fn peek(&self) -> Option<char> {
         self.s.get(self.at).copied()
     }
@@ -591,7 +654,7 @@ impl Parser {
                     self.at += 1;
                     left = left.divide(&self.unary()?)?;
                 }
-                Some(c) if is_variable(c) || c == '(' => {
+                Some(c) if self.is_var(c) || c == '(' => {
                     left = left.multiply(&self.unary()?)?;
                 }
                 _ => return Ok(left),
@@ -634,7 +697,13 @@ impl Parser {
             }
             return Ok(out);
         }
-        if let Some(name) = self.peek().filter(|c| is_variable(*c)) {
+        if let Some(name) = self.peek().filter(|c| self.is_var(*c)) {
+            if self.any_var && self.s.get(self.at + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                // Reject multi-letter words (e.g. `sin`, `mean`, `AB`) unless
+                // separated, so prose or function names never look like a
+                // product of unknown variables.
+                return Err(StepError::Parse(ParseError::UnsupportedVariable(name)));
+            }
             self.at += 1;
             return Ok(Form::variable(name));
         }

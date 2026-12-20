@@ -53,12 +53,18 @@ pub(crate) type Sig = (u64, Vec<(f32, f32, f32, f32)>);
 
 pub(crate) fn signature(note: &Note, q: usize) -> Sig {
     let lines = note.lines(q);
-    let (_, bounds) = sig_of(&lines);
-    (stamp(note, q), bounds)
+    sig_for(note, q, &lines)
 }
 
-fn sig_of(lines: &[Line]) -> Sig {
-    (stamp_of(lines), lines.iter().map(|l| (l.top, l.bottom, l.left, l.right)).collect())
+fn sig_for(note: &Note, q: usize, lines: &[Line]) -> Sig {
+    let h = stamp_of(lines);
+    let fp = note.premise_fingerprint(q);
+    let s = if fp == 0 {
+        h
+    } else {
+        (h ^ fp).wrapping_mul(0x0000_0100_0000_01b3)
+    };
+    (s, lines.iter().map(|l| (l.top, l.bottom, l.left, l.right)).collect())
 }
 
 pub struct Scheduler {
@@ -66,10 +72,14 @@ pub struct Scheduler {
     due: Option<(Id, f64)>,
     open: Option<Id>,
     seen: HashMap<(Id, usize), HashSet<u64>>,
-    /// The ink each question was last primed or emitted for. An edit makes
-    /// the live signature differ, which is how an undo excursion that
-    /// returns to the same ink still schedules a fresh read.
+    /// The ink and premise each question was last primed or emitted for. An
+    /// edit or premise change makes the live signature differ, which is how an
+    /// undo excursion or accepted premise still schedules a fresh read.
     emitted: HashMap<(Id, usize), Sig>,
+    /// The premise fingerprint each question was last primed or emitted with,
+    /// so attaching/changing/removing a premise clears `seen` even when every
+    /// ink line's own fingerprint is unchanged.
+    premises: HashMap<(Id, usize), u64>,
     jobs: Vec<Job>,
 }
 
@@ -81,7 +91,7 @@ impl Default for Scheduler {
 
 impl Scheduler {
     pub fn new() -> Self {
-        Scheduler { pause: 0.8, due: None, open: None, seen: HashMap::new(), emitted: HashMap::new(), jobs: Vec::new() }
+        Scheduler { pause: 0.8, due: None, open: None, seen: HashMap::new(), emitted: HashMap::new(), premises: HashMap::new(), jobs: Vec::new() }
     }
 
     /// How long the pen must rest before a line is read.
@@ -99,12 +109,28 @@ impl Scheduler {
         std::mem::take(&mut self.jobs)
     }
 
+    /// Drops all cached fingerprints for a destroyed note so closed/deleted
+    /// notes do not accumulate unboundedly across a long session.
+    pub(crate) fn forget_note(&mut self, id: Id) {
+        self.seen.retain(|(nid, _), _| *nid != id);
+        self.emitted.retain(|(nid, _), _| *nid != id);
+        self.premises.retain(|(nid, _), _| *nid != id);
+        self.jobs.retain(|j| j.note != id);
+        if self.due.is_some_and(|(nid, _)| nid == id) {
+            self.due = None;
+        }
+        if self.open == Some(id) {
+            self.open = None;
+        }
+    }
+
     /// Opening saved work schedules fresh checks of its handwritten questions.
     pub(crate) fn reopen(&mut self, note: &Note, now: f64) {
         self.open = Some(note.id);
         self.jobs.clear();
         self.seen.retain(|(id, _), _| *id != note.id);
         self.emitted.retain(|(id, _), _| *id != note.id);
+        self.premises.retain(|(id, _), _| *id != note.id);
         let mut has_ink = false;
         for (q, _) in note.writing() {
             if note.questions.get(q).is_some_and(|question| question.alive && question.script.is_none()) {
@@ -137,7 +163,12 @@ impl Scheduler {
         for q in n.alive() {
             let key = (n.id, q);
             let lines = n.lines(q);
-            if !self.emitted.get(&key).is_some_and(|e| *e == sig_of(&lines)) {
+            let premise_fp = n.premise_fingerprint(q);
+            if self.premises.get(&key).is_some_and(|&prev| prev != premise_fp) {
+                self.seen.entry(key).or_default().clear();
+                self.emitted.remove(&key);
+                self.premises.insert(key, premise_fp);
+            } else if !self.emitted.get(&key).is_some_and(|e| *e == sig_for(n, q, &lines)) {
                 let current: HashSet<u64> = lines.iter().map(|l| l.fingerprint).collect();
                 self.seen.entry(key).or_default().retain(|fp| current.contains(fp));
             } else {
@@ -169,14 +200,15 @@ impl Scheduler {
         for q in n.alive() {
             let key = (n.id, q);
             let lines = n.lines(q);
-            let sig = sig_of(&lines);
+            let sig = sig_for(n, q, &lines);
             let seen = self.seen.entry(key).or_default();
             for line in &lines {
                 if seen.insert(line.fingerprint) {
-                    self.jobs.push(Job { note: n.id, question: q, top: line.top, bottom: line.bottom, left: line.left, right: line.right, fingerprint: line.fingerprint, stamp: stamp(n, q) });
+                    self.jobs.push(Job { note: n.id, question: q, top: line.top, bottom: line.bottom, left: line.left, right: line.right, fingerprint: line.fingerprint, stamp: sig.0 });
                 }
             }
             self.emitted.insert(key, sig);
+            self.premises.insert(key, n.premise_fingerprint(q));
         }
     }
 
@@ -185,6 +217,7 @@ impl Scheduler {
     pub(crate) fn invalidate_question(&mut self, note: Id, question: usize) {
         self.seen.entry((note, question)).or_default().clear();
         self.emitted.remove(&(note, question));
+        self.premises.remove(&(note, question));
     }
 
     pub(crate) fn retry_question(&mut self, job: &Job) {
@@ -197,6 +230,7 @@ impl Scheduler {
     pub(crate) fn reframe(&mut self, note: Id, question: usize) {
         self.seen.entry((note, question)).or_default().clear();
         self.emitted.remove(&(note, question));
+        self.premises.remove(&(note, question));
     }
 
     /// Boxing can renumber every question. Carry each seen set to the box
@@ -209,6 +243,7 @@ impl Scheduler {
         let mut used = vec![false; before.len()];
         let mut seen: HashMap<(Id, usize), HashSet<u64>> = HashMap::new();
         let mut emitted: HashMap<(Id, usize), Sig> = HashMap::new();
+        let mut premises: HashMap<(Id, usize), u64> = HashMap::new();
         for (new_q, sig) in after.iter().enumerate() {
             let Some(sig) = sig else { continue };
             let old = before.iter().enumerate().find(|(old_q, b)| !used[*old_q] && b.as_ref() == Some(sig)).map(|(old_q, _)| old_q);
@@ -221,6 +256,9 @@ impl Scheduler {
                     if let Some(e) = self.emitted.remove(&(note.id, old_q)) {
                         emitted.insert((note.id, new_q), e);
                     }
+                    if let Some(p) = self.premises.remove(&(note.id, old_q)) {
+                        premises.insert((note.id, new_q), p);
+                    }
                 }
                 None => {
                     seen.insert((note.id, new_q), HashSet::new());
@@ -229,8 +267,10 @@ impl Scheduler {
         }
         self.seen.retain(|(id, _), _| *id != note.id);
         self.emitted.retain(|(id, _), _| *id != note.id);
+        self.premises.retain(|(id, _), _| *id != note.id);
         self.seen.extend(seen);
         self.emitted.extend(emitted);
+        self.premises.extend(premises);
     }
 
     /// Existing ink is context, not a new edit: seed it without reading it.
@@ -240,7 +280,8 @@ impl Scheduler {
             if let std::collections::hash_map::Entry::Vacant(e) = self.seen.entry(key) {
                 let lines = n.lines(q);
                 e.insert(lines.iter().map(|l| l.fingerprint).collect());
-                self.emitted.insert(key, sig_of(&lines));
+                self.emitted.insert(key, sig_for(n, q, &lines));
+                self.premises.insert(key, n.premise_fingerprint(q));
             }
         }
     }
@@ -249,17 +290,21 @@ impl Scheduler {
         if self.jobs.is_empty() {
             return;
         }
-        let current: HashSet<(usize, u64)> = n
+        let current: HashSet<(usize, u64, u64)> = n
             .alive()
-            .flat_map(|q| n.lines(q).into_iter().map(move |l| (q, l.fingerprint)))
+            .flat_map(|q| {
+                let lines = n.lines(q);
+                let s = sig_for(n, q, &lines).0;
+                lines.into_iter().map(move |l| (q, l.fingerprint, s))
+            })
             .collect();
         let stale: Vec<(usize, u64)> = self
             .jobs
             .iter()
-            .filter(|j| j.note == n.id && !current.contains(&(j.question, j.fingerprint)))
+            .filter(|j| j.note == n.id && !current.contains(&(j.question, j.fingerprint, j.stamp)))
             .map(|j| (j.question, j.fingerprint))
             .collect();
-        self.jobs.retain(|j| j.note != n.id || current.contains(&(j.question, j.fingerprint)));
+        self.jobs.retain(|j| j.note != n.id || current.contains(&(j.question, j.fingerprint, j.stamp)));
         for (q, fingerprint) in stale {
             if let Some(seen) = self.seen.get_mut(&(n.id, q)) {
                 seen.remove(&fingerprint);
@@ -277,7 +322,7 @@ mod tests {
 
     fn blank() -> Note {
         let mut n = Note::blank(7, "test", INK);
-        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         n.items_mut().push(stroke(40.0, 50.0));
         n
     }
@@ -369,7 +414,7 @@ mod tests {
     #[test]
     fn an_edit_emits_only_the_changed_question() {
         let mut n = blank();
-        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: rect(20.0, 300.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut second = stroke(40.0, 350.0);
         second.question = Some(1);
         n.items_mut().push(second);
@@ -393,7 +438,7 @@ mod tests {
     fn opening_another_note_drops_old_jobs() {
         let mut a = blank();
         let mut b = Note::blank(8, "other", INK);
-        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        b.questions.push(Question { frame: rect(20.0, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let mut s = Scheduler::new();
         s.set_pause(0.1);
         s.frame(Some(&a), 0.0);
@@ -403,5 +448,43 @@ mod tests {
         assert_eq!(s.jobs.len(), 1);
         s.frame(Some(&b), 0.3);
         assert!(s.take().is_empty());
+    }
+
+    #[test]
+    fn attaching_or_changing_a_premise_re_emits_settled_ink_and_cancels_stale_jobs() {
+        use crate::model::{PageText, SpanText};
+        let mut n = blank();
+        n.pages[0].back = Some(1);
+        n.pages[0].text = Some(PageText {
+            spans: vec![
+                SpanText { text: "2x + 6 = 14".into(), region: rect(24.0, 24.0, 200.0, 24.0) },
+                SpanText { text: "3x + 6 = 15".into(), region: rect(24.0, 52.0, 200.0, 24.0) },
+            ],
+            fingerprint: 77,
+        });
+        let mut s = Scheduler::new();
+        s.set_pause(0.2);
+        // Prime settled ink with no premise.
+        s.frame(Some(&n), 0.0);
+        assert!(s.take().is_empty());
+
+        // Attaching a premise to already-settled ink must schedule a read even
+        // though the stroke fingerprints themselves did not change.
+        n.set_premise(0, 0).expect("valid premise 0");
+        s.ink_changed(Some(&n), 0.1);
+        s.frame(Some(&n), 0.35);
+        assert_eq!(s.jobs.len(), 1, "premise attach emits a fresh job");
+        let first_stamp = s.jobs[0].stamp;
+
+        // Changing the premise again while the previous job is still queued
+        // must supersede the stale job and re-emit with the new stamp.
+        n.set_premise(0, 1).expect("valid premise 1");
+        s.ink_changed(Some(&n), 0.4);
+        assert!(s.jobs.is_empty(), "stale job for old premise is cancelled immediately");
+        s.frame(Some(&n), 0.65);
+        let jobs = s.take();
+        assert_eq!(jobs.len(), 1, "updated premise emits a fresh job");
+        assert_ne!(jobs[0].stamp, first_stamp);
+        assert_eq!(jobs[0].stamp, stamp(&n, 0));
     }
 }

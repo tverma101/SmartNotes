@@ -1145,7 +1145,14 @@ fn check_sets(
     if candidates.len() > MAX_LITERAL_ELEMENTS {
         return Err(StepError::DiscreteRange);
     }
-    candidates.insert(DiscreteElement::Fresh);
+    // When `U` is defined and active in this claim (via complement or explicit
+    // reference to `U`), unknown sets range over subsets of `U`; testing an
+    // outside `Fresh` element would falsely refute `(A')' = A` and `A ∩ U = A`.
+    let bounded_by_universe =
+        definitions.contains_key(&'U') && (needs_complement || referenced.contains(&'U'));
+    if !bounded_by_universe {
+        candidates.insert(DiscreteElement::Fresh);
+    }
     let mut undecidable_subset = false;
     for element in &candidates {
         for mask in 0..(1usize << undefined.len()) {
@@ -1257,6 +1264,13 @@ impl DiscreteScope {
     /// Why a finite-set definition cannot be used, or None when it is valid.
     pub fn definition_error(&self, at: usize) -> Option<StepError> {
         self.issues.get(at).copied().flatten()
+    }
+
+    /// Every set name this scope defines or tried to define.
+    pub fn names(&self) -> HashSet<char> {
+        let mut out: HashSet<char> = self.names.iter().flatten().copied().collect();
+        out.extend(self.attempted.iter().flatten().copied());
+        out
     }
 
     /// The definition lines a set claim's verdict used: the lines defining
@@ -1417,6 +1431,11 @@ fn check_congruence(text: &str) -> Result<DiscreteCheck, StepError> {
     }
     let modulus = modulus_value.numer();
     if !(1..=MAX_MODULUS).contains(&modulus) {
+        return Err(StepError::UnsupportedDiscrete);
+    }
+    if (has_standalone(left_text, 'n') || has_standalone(right_text, 'n'))
+        && (has_standalone(left_text, 'x') || has_standalone(right_text, 'x'))
+    {
         return Err(StepError::UnsupportedDiscrete);
     }
     let left = integer_polynomial(left_text)?;

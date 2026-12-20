@@ -193,12 +193,13 @@ fn tools_leave_while_writing_and_come_back() {
     let [x, y] = d.find(Hit::Tool(Tool::Eraser));
     d.send(1, Kind::Pen, Phase::Down, 400.0, 300.0);
     d.wait(0.4);
-    // The tools are gone, so nothing under the pen can be pressed by accident.
-    assert_eq!(d.app.place(Hit::Tool(Tool::Eraser)), None);
+    // Writing on the page keeps the top bar and dock visible and steady.
+    assert!(d.app.place(Hit::Home).is_some(), "top bar never hides while writing");
+    assert!(d.app.place(Hit::Tool(Tool::Eraser)).is_some(), "dock stays visible when writing above it");
     d.send(1, Kind::Pen, Phase::Move, x, y - 120.0);
     d.send(1, Kind::Pen, Phase::Up, x, y - 120.0);
     assert_eq!(d.ink(), 1);
-    d.wait(2.0);
+    d.wait(0.5);
     d.tap(x, y);
     assert_eq!(d.app.tool, Tool::Eraser);
 }
@@ -366,6 +367,30 @@ fn area_eraser_cuts_a_stroke_in_two() {
     assert_eq!(d.ink(), 2);
 }
 
+/// A damaged note can hold an ink item with no points; its library
+/// thumbnail and the area eraser must both leave it alone, not panic.
+#[test]
+fn an_empty_ink_item_is_harmless_to_draw_and_erase() {
+    let mut d = Desk::new();
+    let i = match d.app.screen {
+        Screen::Note(i) => i,
+        _ => panic!("a note is open"),
+    };
+    let mut empty = smartnotes::model::Item::ink(Vec::new(), Nib::Ball, smartnotes::theme::INK);
+    empty.bounds = smartnotes::draw::rect(100.0, 100.0, 60.0, 20.0);
+    d.app.notes[i].items_mut().push(empty);
+    let id = d.app.notes[i].id;
+    d.app.go_home();
+    d.wait(1.0);
+    let at = d.app.notes.iter().position(|n| n.id == id).unwrap();
+    d.app.open(at);
+    d.app.tap(Hit::Rub(true));
+    let c = d.app.scene.camera;
+    let on = |x: f32, y: f32| [c.x + c.zoom * x, c.y + c.zoom * y];
+    d.drag(Kind::Eraser, on(110.0, 110.0), on(150.0, 110.0));
+    d.wait(0.5);
+}
+
 #[test]
 fn holding_the_pen_still_straightens_the_line() {
     let mut d = Desk::new();
@@ -418,6 +443,89 @@ fn harder_presses_make_wider_fountain_lines() {
         d.app.note().unwrap().items()[0].points()[15].r
     };
     assert!(wide(0.9) > wide(0.1) * 1.8);
+}
+
+/// Draws a shaky arc around screen (600, 400) and returns the stroke kept,
+/// with how far its points sit, on average, from the arc that was meant.
+fn shaky_arc(d: &mut Desk) -> (Vec<smartnotes::model::Point>, f32) {
+    let (c, r) = ([600.0f32, 400.0f32], 120.0f32);
+    let at = |i: usize, shake: f32| {
+        let t = i as f32 / 80.0 * 2.8;
+        let k = i as f32;
+        let e = shake * ((k * 2.3).sin() * 0.7 + (k * 5.1 + 1.0).sin() * 0.5 + (k * 0.9).cos() * 0.3);
+        [c[0] + (r + e) * t.cos(), c[1] + (r + e) * t.sin()]
+    };
+    let p0 = at(0, 3.0);
+    d.send(1, Kind::Pen, Phase::Down, p0[0], p0[1]);
+    for i in 1..=80 {
+        let p = at(i, 3.0);
+        d.send(1, Kind::Pen, Phase::Move, p[0], p[1]);
+    }
+    let end = at(80, 3.0);
+    d.send(1, Kind::Pen, Phase::Up, end[0], end[1]);
+    d.wait(1.0);
+    let points = d.app.note().unwrap().live_items().next().unwrap().points().to_vec();
+    let centre = d.page(c[0], c[1]);
+    let edge = d.page(c[0] + r, c[1]);
+    let radius = (edge[0] - centre[0]).hypot(edge[1] - centre[1]);
+    let off = points.iter().map(|p| ((p.x - centre[0]).hypot(p.y - centre[1]) - radius).abs()).sum::<f32>() / points.len() as f32;
+    (points, off)
+}
+
+#[test]
+fn a_shaky_pen_stroke_is_neatened_as_the_pen_lifts() {
+    use smartnotes::settings::Set;
+    let mut neat = Desk::new();
+    assert_eq!(neat.app.shelf.prefs.neaten, smartnotes::neaten::DEFAULT, "neatening starts on");
+    let (kept, wobble) = shaky_arc(&mut neat);
+    let mut plain = Desk::new();
+    plain.app.tap(Hit::Set(Set::Neaten(0)));
+    let (drawn, raw) = shaky_arc(&mut plain);
+    assert_eq!(kept.len(), drawn.len(), "no point is added or taken away");
+    assert_eq!((kept[0], kept[kept.len() - 1]), (drawn[0], drawn[drawn.len() - 1]), "the ends stay where the pen put them");
+    assert!(kept.iter().zip(&drawn).all(|(a, b)| a.r == b.r), "widths are the pen's own");
+    assert!(wobble < raw * 0.8, "neatened {wobble} is not much closer to the arc than {raw}");
+    // The neatened stroke is still one stroke: one undo takes it away.
+    neat.app.undo();
+    assert_eq!(neat.ink(), 0);
+}
+
+#[test]
+fn neatening_leaves_highlighter_alone() {
+    use smartnotes::settings::Set;
+    let marker = |level: u8| {
+        let mut d = Desk::new();
+        d.app.tap(Hit::Set(Set::Neaten(level)));
+        d.app.tap(Hit::Tool(Tool::Marker));
+        d.path(Kind::Pen, &[[300.0, 300.0], [340.0, 306.0], [380.0, 297.0], [420.0, 305.0], [460.0, 299.0]]);
+        let item = d.app.note().unwrap().live_items().next().unwrap();
+        assert!(matches!(item.body, Body::Ink { nib: Nib::Marker, .. }), "drew with the highlighter");
+        item.points().to_vec()
+    };
+    assert_eq!(marker(3), marker(0));
+}
+
+#[test]
+fn the_neaten_setting_is_in_writing_and_is_kept() {
+    use smartnotes::settings::{Set, Topic};
+    let dir = folder("neaten-setting");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    d.app.tap(Hit::Settings(Topic::Writing));
+    d.wait(1.0);
+    d.press(Hit::Set(Set::Neaten(3)));
+    assert_eq!(d.app.shelf.prefs.neaten, 3);
+    d.app.save();
+    drop(d);
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(app.shelf.prefs.neaten, 3);
+    // A shelf saved before the setting existed starts at the default.
+    let shelf = dir.join("library.json");
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&shelf).unwrap()).unwrap();
+    assert!(json["prefs"].as_object_mut().unwrap().remove("neaten").is_some());
+    std::fs::write(&shelf, json.to_string()).unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(app.shelf.prefs.neaten, smartnotes::neaten::DEFAULT);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ---- selecting ----
@@ -1345,6 +1453,45 @@ fn typed_integration_method_steps_are_checked_exactly() {
         states[2],
         Some(LineState::Proven),
         "a decomposition is judged on its own: {states:?}"
+    );
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn typed_customary_units_and_temperatures_are_checked_exactly() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "5 ft = 60 in\n\
+         1 lb = 16 oz\n\
+         1 gal = 128 fl oz\n\
+         5 ft = 2 m\n\
+         1 kg = 1 L\n\
+         100 °C = 212 °F\n\
+         32 °F = 0 °C\n\
+         100 °C = 32 °F\n\
+         1 fl oz = 29.5735295625 mL",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let states = smartnotes::words::checks(&d.words().join("\n"));
+    assert_eq!(states.len(), 9, "one verdict per typed line: {states:?}");
+    for at in [0, 1, 2, 5, 6, 8] {
+        assert_eq!(states[at], Some(LineState::Unit), "line {at}: {states:?}");
+    }
+    assert!(
+        matches!(states[3], Some(LineState::Wrong { .. })),
+        "the metric-customary mix has equal dimensions: {states:?}"
+    );
+    assert_eq!(
+        states[4],
+        Some(LineState::Unsupported(StepError::UnsupportedUnit)),
+        "mass to volume needs a density: {states:?}"
+    );
+    assert!(
+        matches!(states[7], Some(LineState::Wrong { .. })),
+        "the wrong temperature conversion is red: {states:?}"
     );
     assert_eq!(d.app.wake(), None);
 }
@@ -2454,10 +2601,252 @@ fn pages_can_be_added_moved_copied_and_removed() {
 }
 
 #[test]
+fn the_wheel_scrolls_the_pages_panel_under_the_pointer() {
+    use smartnotes::model::{Note, Page};
+    let mut n = Note::blank(985, "many pages", smartnotes::theme::INK);
+    for _ in 0..8 {
+        n.pages.push(Page::default());
+    }
+    let mut d = desk_with_note(n);
+    d.app.tap(Hit::Panel);
+    d.wait(1.0);
+    assert!(d.app.panel, "the pages panel is open");
+    let camera = d.app.scene.camera;
+    let page = d.app.place(Hit::GoPage(1)).expect("page 2 is in the panel");
+    d.app.scroll(d.app.w - 40.0, 300.0, 0.0, -120.0);
+    d.wait(1.0);
+    assert_eq!(d.app.scene.camera, camera, "the page stays still under the wheel");
+    let moved = d.app.place(Hit::GoPage(1)).expect("page 2 is still in the panel");
+    assert!(moved[1] < page[1], "the panel scrolled up: {page:?} -> {moved:?}");
+}
+
+/// Pages can go while the panel is scrolled to the bottom; what is left
+/// must still be reachable, including the first page and Add page.
+#[test]
+fn the_pages_panel_keeps_its_foot_in_view_after_pages_go() {
+    use smartnotes::model::{Note, Page};
+    let mut n = Note::blank(986, "many pages", smartnotes::theme::INK);
+    for _ in 0..12 {
+        n.pages.push(Page::default());
+    }
+    let mut d = desk_with_note(n);
+    d.app.tap(Hit::Panel);
+    d.wait(1.0);
+    d.app.scroll(d.app.w - 40.0, 300.0, 0.0, -100000.0);
+    d.wait(0.5);
+    let count = d.app.note().unwrap().pages.len();
+    for p in (0..count).rev() {
+        d.app.tap(Hit::PageGone(p));
+    }
+    d.wait(0.5);
+    assert!(d.app.place(Hit::GoPage(0)).is_some(), "the first page row is reachable again");
+    assert!(d.app.place(Hit::AddPage).is_some(), "and so is Add page");
+}
+
+/// Deleting the last page pulls the view back inside the note at once.
+#[test]
+fn deleting_a_page_pulls_the_view_back_to_the_note() {
+    let mut d = Desk::new();
+    for _ in 0..6 {
+        d.app.tap(Hit::AddPage);
+    }
+    d.wait(2.0);
+    d.app.scroll(600.0, 375.0, 0.0, -100000.0);
+    d.wait(0.5);
+    let last = d.app.note().unwrap().pages.len() - 1;
+    d.app.tap(Hit::PageGone(last));
+    d.wait(0.3);
+    let after = d.app.scene.camera.y;
+    d.app.scroll(600.0, 375.0, 0.0, 0.0);
+    assert_eq!(d.app.scene.camera.y, after, "the view is already inside the note's new end");
+}
+
+#[test]
+fn the_wheel_over_the_page_still_moves_it() {
+    let mut d = Desk::new();
+    let before = d.app.scene.camera;
+    d.app.scroll(600.0, 375.0, 0.0, -120.0);
+    d.wait(0.5);
+    assert!(d.app.scene.camera.y < before.y, "the page moved up");
+}
+
+/// Two complete taps can be queued before the next frame. Each reaches its
+/// own button, no tap becomes ink, and one button cannot act twice.
+#[test]
+fn queued_taps_reach_their_buttons_without_acting_twice() {
+    let mut d = Desk::new();
+    d.wait(1.0);
+    let pen = d.find(Hit::Tool(Tool::Pen));
+    let words = d.find(Hit::Tool(Tool::Words));
+    for at in [pen, words] {
+        d.send(1, Kind::Pen, Phase::Down, at[0], at[1]);
+        d.send(1, Kind::Pen, Phase::Up, at[0], at[1]);
+    }
+    assert_eq!(d.app.tool, Tool::Words, "the second tap reaches its button");
+    assert_eq!(d.ink(), 0, "no tap became ink");
+
+    let mut d = Desk::new();
+    d.wait(1.0);
+    d.app.tap(Hit::Panel);
+    d.wait(0.3);
+    let add = d.find(Hit::AddPage);
+    let pages = d.app.note().unwrap().pages.len();
+    for _ in 0..2 {
+        d.send(1, Kind::Pen, Phase::Down, add[0], add[1]);
+        d.send(1, Kind::Pen, Phase::Up, add[0], add[1]);
+    }
+    assert_eq!(d.app.note().unwrap().pages.len(), pages + 1, "one press of a button per layout");
+}
+
+/// A hit whose target has gone is ignored, not an index panic.
+#[test]
+fn a_hit_whose_target_is_gone_is_ignored() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::DropFolder(99));
+    d.app.tap(Hit::StarPage(999));
+    d.app.tap(Hit::Clip(999));
+    d.app.tap(Hit::Word(999, 0));
+    d.app.tap(Hit::Destroy(9999));
+    assert!(!d.app.notes.is_empty(), "no note was destroyed by a hit past the end");
+}
+
+#[test]
+fn a_page_move_carries_its_check_marks() {
+    use smartnotes::reader::Fixture;
+    let mut d = Desk::with(|a| {
+        let mut n = smartnotes::model::Note::blank(902, "checked pages", smartnotes::theme::INK);
+        n.questions.push(smartnotes::model::Question {
+            frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        n.pages.push(Default::default());
+        n.questions.push(smartnotes::model::Question {
+            frame: smartnotes::draw::rect(20.0, smartnotes::model::STRIDE + 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        let mut ink = smartnotes::model::Item::ink(
+            vec![
+                smartnotes::model::Point { x: 40.0, y: smartnotes::model::STRIDE + 80.0, r: 2.0 },
+                smartnotes::model::Point { x: 240.0, y: smartnotes::model::STRIDE + 83.0, r: 2.0 },
+            ],
+            Nib::Ball,
+            smartnotes::theme::INK,
+        );
+        ink.question = Some(1);
+        n.items_mut().push(ink);
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    d.app.set_read_pause(0.1);
+    let c = d.app.scene.camera;
+    for page_y in [80.0f32, 180.0] {
+        let (x, y) = (c.x + c.zoom * 40.0, c.y + c.zoom * page_y);
+        d.path(Kind::Pen, &[[x, y], [x + 200.0, y - 3.0], [x + 400.0, y + 2.0]]);
+    }
+    d.wait(0.3);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8")]);
+    assert!(d.app.read_due(&mut reader));
+    assert_eq!(d.app.note().unwrap().line_states()[&0][1], LineState::Proven);
+
+    d.app.tap(Hit::Question(0));
+    assert_eq!(d.app.focus, Some(0));
+    d.app.tap(Hit::PageDown(0));
+    assert_eq!(d.app.focus, None, "a page move closes the old question's panel");
+    let n = d.app.note().unwrap();
+    assert!(!n.line_states().contains_key(&0), "the unread box has no verdicts");
+    assert_eq!(n.line_states()[&1], [LineState::Premise, LineState::Proven], "verdicts follow the ink");
+    assert_eq!(n.lines(1)[1].state, State::Right, "the mark is on its own line");
+
+    d.app.undo();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&0], [LineState::Premise, LineState::Proven], "undo puts the verdicts back");
+    assert!(!n.line_states().contains_key(&1));
+
+    d.app.redo();
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&1], [LineState::Premise, LineState::Proven], "redo moves them again");
+    assert!(!n.line_states().contains_key(&0));
+
+    d.app.tap(Hit::PageCopy(1));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.pages.len(), 3);
+    assert_eq!(n.line_states()[&2], [LineState::Premise, LineState::Proven], "the copy gets the marks");
+}
+
+#[test]
 fn a_note_always_has_a_page() {
     let mut d = Desk::new();
     d.app.tap(Hit::PageGone(0));
     assert_eq!(d.app.note().unwrap().pages.len(), 1);
+}
+
+#[test]
+fn recording_time_starts_when_the_recorder_does() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Record);
+    let id = match d.app.asks.last() {
+        Some(Ask::Record(id)) => *id,
+        ask => panic!("expected a recording request, got {ask:?}"),
+    };
+    d.wait(5.0);
+    d.app.recording_started(id, d.t);
+    d.wait(2.0);
+    d.app.tap(Hit::StopRecording);
+    assert_eq!(d.app.note().unwrap().clips.last().unwrap().seconds, 2, "the permission or setup wait is not part of the clip");
+}
+
+#[test]
+fn stopping_before_the_recorder_starts_keeps_no_clip() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Record);
+    let id = match d.app.asks.last() {
+        Some(Ask::Record(id)) => *id,
+        ask => panic!("expected a recording request, got {ask:?}"),
+    };
+    d.wait(3.0);
+    d.app.tap(Hit::StopRecording);
+    assert!(d.app.note().unwrap().clips.is_empty(), "nothing was recorded, so nothing is kept");
+    d.app.recording_started(id, d.t);
+    assert!(d.app.note().unwrap().clips.is_empty(), "a late start answer cannot revive the cancelled recording");
+}
+
+#[test]
+fn a_late_refusal_leaves_the_recording_running_now_alone() {
+    let mut d = Desk::new();
+    let record = |d: &mut Desk| {
+        d.app.tap(Hit::Record);
+        match d.app.asks.last() {
+            Some(Ask::Record(id)) => *id,
+            ask => panic!("expected a recording request, got {ask:?}"),
+        }
+    };
+    let first = record(&mut d);
+    d.app.tap(Hit::StopRecording);
+    let second = record(&mut d);
+    d.app.recording_started(second, d.t);
+    d.app.recording_failed(first);
+    d.wait(3.0);
+    d.app.tap(Hit::StopRecording);
+    assert_eq!(d.app.note().unwrap().clips.last().map(|c| (c.id, c.seconds)), Some((second, 3)));
+
+    let third = record(&mut d);
+    d.app.recording_failed(third);
+    assert_eq!(d.app.note().unwrap().clips.len(), 1, "a refused recording leaves no clip");
+    d.wait(6.0);
+    assert_eq!(d.app.wake(), None, "and the app comes to rest");
 }
 
 #[test]
@@ -2554,6 +2943,24 @@ fn an_import_settles_a_text_edit_before_items_are_renumbered() {
 // ---- library ----
 
 #[test]
+fn blocks_view_builds_only_the_blocks_that_can_show() {
+    let d = Desk::of(App::new(800.0, 400.0, 2.0), |a| {
+        a.shelf.view = smartnotes::store::View::Blocks;
+        a.shelf.sort = smartnotes::store::Sort::Name;
+        for i in 0..60 {
+            let mut n = smartnotes::model::Note::blank(1000 + i as u64, &format!("Note {i:04}"), smartnotes::theme::INK);
+            (n.edited, n.made) = (1, 1);
+            a.notes.push(n);
+        }
+    });
+    assert!(d.app.place(Hit::Card(1)).is_some(), "a visible card keeps its tap target");
+    // The grid overflows this short window. Nothing may be built far
+    // below it, where no pixel can reach.
+    let low = d.app.scene.mid.shapes.iter().map(|s| s.a[1]).fold(f32::MIN, f32::max);
+    assert!(low < d.app.h + 120.0, "a block below the window was built at {low}");
+}
+
+#[test]
 fn a_pdf_import_stays_with_the_note_it_started_in() {
     let dir = folder("import-bound");
     std::fs::create_dir_all(&dir).unwrap();
@@ -2638,6 +3045,23 @@ fn a_shared_pdf_does_not_land_in_the_note_open_when_it_finishes() {
     assert!(imported.pages.iter().all(|p| p.back.is_some() && p.back != Some(id)), "the shared sheet landed in its own note");
     assert_eq!(imported.alive().count(), 2, "the shared questions are boxed");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_scan_tap_asks_for_one_photo_and_makes_at_most_one_note() {
+    let cameras = |d: &Desk| d.app.asks.iter().filter(|a| matches!(a, Ask::Camera(_))).count();
+    let mut d = Desk::new();
+    let notes = d.app.notes.len();
+    let before = cameras(&d);
+    d.app.tap(Hit::Scan);
+    assert_eq!(cameras(&d) - before, 1, "one tap, one camera request");
+    assert_eq!(d.app.notes.len(), notes, "scanning inside a note keeps it");
+    d.app.go_home();
+    let notes = d.app.notes.len();
+    let before = cameras(&d);
+    d.app.tap(Hit::Scan);
+    assert_eq!(cameras(&d) - before, 1, "one tap, one camera request from the library");
+    assert_eq!(d.app.notes.len(), notes + 1, "a library scan starts one note");
 }
 
 #[test]
@@ -2766,12 +3190,13 @@ fn notes_go_in_folders_and_search_finds_typed_words() {
 }
 
 #[test]
-fn a_search_refreshes_after_a_typed_text_edit() {
+fn a_search_follows_typed_text_and_ignores_handwriting() {
+    use smartnotes::model::{Item, Point};
     let mut d = Desk::new();
     let i = d.app.notes.len() - 1;
     let k = d.app.notes[i].items_mut().len();
     for (row, text) in ["ZEBRA", "ÉCOLE"].into_iter().enumerate() {
-        d.app.notes[i].items_mut().push(smartnotes::model::Item::new(
+        d.app.notes[i].items_mut().push(Item::new(
             Body::Words { text: text.into(), size: 24.0, color: smartnotes::theme::INK, look: Default::default(), ticks: 0 },
             smartnotes::draw::rect(100.0, 100.0 + row as f32 * 70.0, 500.0, 50.0),
         ));
@@ -2788,6 +3213,15 @@ fn a_search_refreshes_after_a_typed_text_edit() {
     assert!(!d.app.shown().contains(&i), "an edit drops the old cached text");
     d.app.search = "QUOKKA".into();
     assert!(d.app.shown().contains(&i), "the new text is found");
+    // A drawn stroke is an ink edit and changes no typed word.
+    d.app.notes[i].add(Item::ink(
+        vec![Point { x: 20.0, y: 20.0, r: 1.0 }, Point { x: 90.0, y: 40.0, r: 1.0 }],
+        Nib::Ball,
+        smartnotes::theme::INK,
+    ));
+    assert!(d.app.shown().contains(&i), "handwriting does not hide typed words");
+    d.app.search = "zebra".into();
+    assert!(!d.app.shown().contains(&i), "handwriting does not bring back old text");
 }
 #[test]
 fn a_tag_section_shows_every_note_that_wears_that_tag() {
@@ -2976,6 +3410,7 @@ fn the_trash_selection_bar_says_delete_forever() {
     d.app.scene.text.record_text(true);
     d.wait(0.1);
     let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "Favorite"), "an unstarred pick offers Favorite: {drawn:?}");
     assert!(drawn.iter().any(|s| s == "Delete forever"), "the trash says delete forever: {drawn:?}");
 }
 #[test]
@@ -2996,6 +3431,23 @@ fn the_selection_bar_says_unfavorite_when_every_picked_note_is_starred() {
     assert!(!d.app.notes[3].starred, "the action clears the second star");
 }
 #[test]
+fn tapping_a_picked_note_again_unpicks_it_and_the_last_one_closes_the_bar() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::Select(2));
+    d.app.tap(Hit::Card(3));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "2 selected"), "both notes are picked");
+    d.app.tap(Hit::Card(3));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "1 selected"), "the second tap unpicks the note");
+    d.app.tap(Hit::Card(2));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s.contains("selected")), "the last unpick closes the bar");
+}
+#[test]
 fn an_empty_selection_bar_offers_only_select_all() {
     let mut d = Desk::with(|a| {
         a.notes[2].trashed = Some(1);
@@ -3007,11 +3459,44 @@ fn an_empty_selection_bar_offers_only_select_all() {
     let drawn = d.app.scene.text.drawn_text();
     assert!(drawn.iter().any(|s| s == "Select all"), "select all is offered: {drawn:?}");
     assert!(!drawn.iter().any(|s| s == "Delete forever"), "nothing picked means no delete: {drawn:?}");
+    assert!(d.find(Hit::PickAll)[0] > d.app.w / 2.0, "the only button spans the bar");
     d.app.tap(Hit::PickAll);
     d.app.scene.text.record_text(true);
     d.wait(0.1);
     let drawn = d.app.scene.text.drawn_text();
     assert!(drawn.iter().any(|s| s == "Delete forever"), "select all brings the actions back: {drawn:?}");
+}
+#[test]
+fn tapping_the_empty_selection_bar_closes_it() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::SelectNone);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "0 selected"), "the empty bar is open first");
+    assert!(d.app.place(Hit::PickAll).is_some(), "the select-all hit is there first");
+    d.app.tap(Hit::Chrome);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "0 selected"), "the empty bar closes on the next tap");
+    assert!(d.app.place(Hit::PickAll).is_none(), "the select-all hit is gone");
+}
+#[test]
+fn picking_a_note_from_the_empty_bar_keeps_it_open() {
+    let mut d = Desk::with(|_| {});
+    d.app.tap(Hit::SelectNone);
+    d.app.tap(Hit::Card(2));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "1 selected"), "the picked note keeps the bar open");
+}
+#[test]
+fn opening_the_drawer_closes_the_empty_selection_bar() {
+    let mut d = Desk::of(App::new(800.0, 750.0, 2.0), |_| {});
+    d.app.tap(Hit::SelectNone);
+    d.app.tap(Hit::Drawer);
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "0 selected"), "the drawer closes the empty bar");
 }
 #[test]
 fn select_all_with_no_results_keeps_the_bar_open() {
@@ -3033,9 +3518,9 @@ fn deleting_all_picked_notes_in_the_trash_uses_their_indices_not_their_order() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
     let n = d.app.notes.len();
-    for i in 0..n {
-        d.app.notes[i].name = format!("note {}", n - i);
-        d.app.notes[i].trashed = Some(1);
+    for (i, note) in d.app.notes.iter_mut().enumerate().take(n) {
+        note.name = format!("note {}", n - i);
+        note.trashed = Some(1);
     }
     d.app.shelf.sort = smartnotes::store::Sort::Name;
     d.app.shelf.flipped = false;
@@ -3078,6 +3563,28 @@ fn on_a_small_screen_the_drawer_covers_the_notes_until_tapped_away() {
     assert_eq!(d.app.screen, Screen::Library);
     d.tap(500.0, 250.0);
     assert_ne!(d.app.screen, Screen::Library);
+}
+
+#[test]
+fn the_wheel_scrolls_the_library_sidebar_under_the_pointer() {
+    let mut d = Desk::with(|a| {
+        for k in 0..20 {
+            a.shelf.folders.push(smartnotes::store::Folder {
+                id: 500 + k,
+                name: format!("Folder {k}"),
+                color: smartnotes::theme::INK,
+                parent: None,
+            });
+        }
+        a.go_home();
+    });
+    let row = d.app.place(Hit::Section(Section::Folder(500))).expect("the first folder row");
+    let card = d.app.place(Hit::Card(0)).expect("a note card");
+    d.app.scroll(40.0, 400.0, 0.0, -120.0);
+    d.wait(1.0);
+    let moved = d.app.place(Hit::Section(Section::Folder(500))).expect("the first folder row is still drawn");
+    assert!(moved[1] < row[1], "the sidebar scrolled up: {row:?} -> {moved:?}");
+    assert_eq!(d.app.place(Hit::Card(0)), Some(card), "the notes grid stays still");
 }
 
 // ---- keeping things ----
@@ -3265,6 +3772,8 @@ fn framing_existing_ink_checks_it_after_the_pause_and_after_redo() {
 
     let mut d = Desk::new();
     d.app.reader_available();
+    d.app.tap(Hit::Set(smartnotes::settings::Set::Find));
+    d.app.pages_ready(smartnotes::demo::BUILT_IN, 1, "");
     d.path(Kind::Pen, &[[400.0, 280.0], [450.0, 270.0], [500.0, 290.0]]);
     d.path(Kind::Pen, &[[400.0, 330.0], [450.0, 320.0], [500.0, 340.0]]);
     d.wait(2.0);
@@ -3305,6 +3814,7 @@ fn a_long_question_with_alternatives_is_checked_on_every_line() {
         formatted: false,
         premise: None,
         division: None,
+        auto: false,
     });
     for k in 0..206 {
         let y = 40.0 + k as f32 * 40.0;
@@ -3394,6 +3904,664 @@ fn finding_questions_checks_the_ink_they_adopt() {
     }
     d.wait(2.0);
     assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn empty_note_handwriting_is_checked_without_manual_boxing() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // Write 3 lines of math straight onto a blank note with no box tool.
+    for y in [180.0, 260.0, 340.0] {
+        let (a, b) = (screen(&d, 220.0, y), screen(&d, 380.0, y + 6.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    {
+        let n = d.app.note().unwrap();
+        assert_eq!(n.questions.len(), 1, "one invisible freeform region created");
+        assert!(n.questions[0].auto, "region is auto/invisible, not a manual box");
+    }
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("blank-note math reaches the reader");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][1], LineState::Proven);
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    // Wrong step auto-opens (or opens on tap) and names the witness.
+    d.wait(0.1);
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 2);
+    }
+    assert!(d.app.shown_live_tip().is_some_and(|t| t.contains("x = 5")));
+
+    // A manual box is never blocked by the invisible auto region, and adopts ink inside it.
+    d.app.tool = Tool::Question;
+    let (p0, p1) = (screen(&d, 160.0, 130.0), screen(&d, 460.0, 390.0));
+    d.drag(Kind::Pen, p0, p1);
+    let n = d.app.note().unwrap();
+    assert!(n.questions.iter().any(|q| q.alive && !q.auto), "manual box created over auto region");
+    assert!(
+        n.items().iter().any(|it| it.question.is_some_and(|q| !n.questions[q].auto)),
+        "manual box adopts strokes inside it"
+    );
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn empty_note_ink_drawn_before_reader_is_ready_gets_checked() {
+    let mut d = Desk::new();
+    // Simulate cold start: reader provisioning hasn't finished yet when the user writes.
+    d.app.can.reader_download = true;
+    d.app.set_reader_installed(false);
+    for y in [180.0, 260.0] {
+        let (a, b) = (screen(&d, 220.0, y), screen(&d, 380.0, y + 6.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    assert!(
+        d.app.note().unwrap().questions.is_empty(),
+        "no auto region created while reader is not yet ready"
+    );
+    // Reader finishes provisioning on its background thread.
+    d.app.set_reader_installed(true);
+    {
+        let n = d.app.note().unwrap();
+        assert_eq!(n.questions.len(), 1, "existing blank-page ink is adopted once ready");
+        assert!(n.questions[0].auto);
+    }
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("ink drawn during startup race reaches the reader");
+    assert_eq!(batch.lines.len(), 2);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![strong_read("3x-5=10"), strong_read("3x=15")],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&0][0], LineState::Premise);
+    assert_eq!(n.line_states()[&0][1], LineState::Proven);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn reopening_blank_note_with_unboxed_ink_checks_it() {
+    let mut d = Desk::new();
+    d.app.can.reader_download = true;
+    d.app.set_reader_installed(false);
+    for y in [180.0, 260.0] {
+        let (a, b) = (screen(&d, 220.0, y), screen(&d, 380.0, y + 6.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    let idx = match d.app.screen {
+        smartnotes::app::Screen::Note(i) => i,
+        _ => panic!("expected open note"),
+    };
+    d.app.go_home();
+    d.app.set_reader_installed(true);
+    d.app.open(idx);
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("reopened blank note adopts and checks unboxed ink");
+    assert_eq!(batch.lines.len(), 2);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![strong_read("2x+4=10"), strong_read("x=3")],
+    ));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn empty_note_premise_and_unreadable_lines_show_tappable_grey_feedback() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    let (a, b) = (screen(&d, 220.0, 180.0), screen(&d, 380.0, 186.0));
+    d.path(Kind::Pen, &[a, b]);
+
+    // Before the reader replies, the auto line shows a grey pending indicator and is tappable.
+    d.wait(0.1);
+    assert!(
+        !d.app.scene.over.shapes.is_empty(),
+        "blank-note line shows a pending indicator while waiting for the reader"
+    );
+    tap_live_line(&mut d, 0, 0);
+    assert!(
+        d.app.shown_live_tip().is_some_and(|t| t.contains("has not been checked yet")),
+        "pending auto line explains its status on tap"
+    );
+
+    // A single premise line shows a grey dash and reports what was read.
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("single line reaches the reader");
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("3x-5=10")]));
+    d.wait(0.1);
+    assert!(
+        !d.app.scene.over.shapes.is_empty(),
+        "premise line draws a subtle grey dash instead of disappearing"
+    );
+    tap_live_line(&mut d, 0, 0);
+    assert!(
+        d.app.shown_live_tip().is_some_and(|t| t.contains("Read as 3x-5=10")),
+        "tapping a premise shows what was read: {:?}",
+        d.app.shown_live_tip()
+    );
+
+    // A low-confidence / unreadable line shows a grey dash and explains why.
+    let (c, e) = (screen(&d, 220.0, 260.0), screen(&d, 380.0, 266.0));
+    d.path(Kind::Pen, &[c, e]);
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("second line reaches the reader");
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![smartnotes::reader::Read::unsure(), smartnotes::reader::Read::unsure()],
+    ));
+    d.wait(0.1);
+    assert!(
+        !d.app.scene.over.shapes.is_empty(),
+        "unreadable auto line draws a grey dash instead of silent emptiness"
+    );
+    tap_live_line(&mut d, 0, 0);
+    assert!(
+        d.app.shown_live_tip().is_some_and(|t| t.contains("could not be read")),
+        "tapping an unreadable auto line explains it: {:?}",
+        d.app.shown_live_tip()
+    );
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn blank_note_side_by_side_arithmetic_checks_each_equation() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // Draw 6+2=6 on the left, 3+2=6 beside it (same row, ~1.6*H gap), and 4+4=8 below.
+    let draw_eq = |d: &mut Desk, x: f32, y: f32| {
+        for dx in [0.0, 22.0, 44.0, 66.0, 88.0] {
+            let (a, b) = (screen(d, x + dx, y), screen(d, x + dx + 10.0, y + 40.0));
+            d.path(Kind::Pen, &[a, b]);
+        }
+    };
+    draw_eq(&mut d, 140.0, 200.0);
+    draw_eq(&mut d, 320.0, 200.0);
+    draw_eq(&mut d, 260.0, 320.0);
+
+    let n = d.app.note().unwrap();
+    assert_eq!(
+        n.lines(0).len(),
+        3,
+        "side-by-side equations on a blank note stay separate lines"
+    );
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("three arithmetic lines reach the reader");
+    assert_eq!(batch.lines.len(), 3);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![strong_read("6+2=6"), strong_read("3+2=6"), strong_read("4+4=8")],
+    ));
+    let n = d.app.note().unwrap();
+    assert!(matches!(n.line_states()[&0][0], LineState::Wrong { .. }), "6+2=6 is false");
+    assert!(matches!(n.line_states()[&0][1], LineState::Wrong { .. }), "3+2=6 is false");
+    assert_eq!(n.line_states()[&0][2], LineState::Proven, "4+4=8 is true");
+    assert_eq!(d.app.line_check(0, 0), Some(CheckState::Wrong));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Wrong));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Proven));
+
+    // After arithmetic checks, an algebra chain still starts cleanly with its own premise.
+    let (states, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["6+2=6", "3+2=6", "4+4=8", "2x+6=14", "2x=8", "x=4"],
+        &mut smartnotes::check::CheckCache::new(),
+    );
+    assert!(matches!(states.lines[0], LineState::Wrong { .. }));
+    assert!(matches!(states.lines[1], LineState::Wrong { .. }));
+    assert_eq!(states.lines[2], LineState::Proven);
+    assert_eq!(states.lines[3], LineState::Premise);
+    assert_eq!(states.lines[4], LineState::Proven);
+    assert_eq!(states.lines[5], LineState::Proven);
+
+    // Inside an algebra chain, 0=1 is still judged against the active premise.
+    let (alg, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["x+1=x", "0=1"],
+        &mut smartnotes::check::CheckCache::new(),
+    );
+    assert_eq!(alg.lines[0], LineState::Premise);
+    assert_eq!(alg.lines[1], LineState::Proven);
+
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn blank_note_checks_polynomial_identities_and_contradictions() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    for y in [140.0, 220.0, 300.0, 380.0] {
+        let (a, b) = (screen(&d, 200.0, y), screen(&d, 460.0, y + 6.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("four blank-note lines reach the reader");
+    assert_eq!(batch.lines.len(), 4);
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("4+4=8"),
+            strong_read("2+2=4"),
+            strong_read("3(x+2)=3x+3"),
+            strong_read("3(x+2)=3x+3"),
+        ],
+    ));
+    let n = d.app.note().unwrap();
+    assert_eq!(n.line_states()[&0][0], LineState::Proven);
+    assert_eq!(n.line_states()[&0][1], LineState::Proven);
+    assert!(matches!(n.line_states()[&0][2], LineState::Wrong { .. }), "{:?}", n.line_states()[&0]);
+    assert!(matches!(n.line_states()[&0][3], LineState::Wrong { .. }), "{:?}", n.line_states()[&0]);
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(d.app.line_check(0, 3), Some(CheckState::Wrong));
+    d.wait(0.1);
+    tap_live_line(&mut d, 0, 2);
+    assert!(
+        d.app.shown_live_tip().is_some_and(|t| t.contains("x = 0")),
+        "tap tip names the exact witness: {:?}",
+        d.app.shown_live_tip()
+    );
+
+    let mut cache = smartnotes::check::CheckCache::new();
+    // True polynomial identity is proven green; false one right below is red.
+    let (id_mix, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["4+4=8", "3(x+2)=3x+6", "3(x+2)=3x+3"],
+        &mut cache,
+    );
+    assert_eq!(id_mix.lines[0], LineState::Proven);
+    assert_eq!(id_mix.lines[1], LineState::Proven);
+    assert!(matches!(id_mix.lines[2], LineState::Wrong { .. }));
+
+    // Two distinct false expansions stay independently red.
+    let (two_wrong, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(x+2)=3x+3", "2(x+3)=2x+5"],
+        &mut cache,
+    );
+    assert!(matches!(two_wrong.lines[0], LineState::Wrong { .. }));
+    assert!(matches!(two_wrong.lines[1], LineState::Wrong { .. }));
+
+    // Multi-line contradiction derivations keep their premise and prove each step.
+    let (contra, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(x+2)=3x+3", "3x+6=3x+3", "6=3"],
+        &mut cache,
+    );
+    assert_eq!(contra.lines[0], LineState::Premise);
+    assert_eq!(contra.lines[1], LineState::Proven);
+    assert_eq!(contra.lines[2], LineState::Proven);
+
+    // Rational equations with x in the denominator stay untouched as Premise.
+    let (rat, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["(x^2-1)/(x-1)=x+1"],
+        &mut cache,
+    );
+    assert_eq!(rat.lines[0], LineState::Premise);
+
+    // Non-x single unknown keeps its written name in the witness.
+    let (t_bad, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(t+2)=3t+3"],
+        &mut cache,
+    );
+    assert!(matches!(t_bad.lines[0], LineState::Wrong { .. }), "{:?}", t_bad.lines);
+
+    // Single-variable `y` polynomial claims are checked standalone too.
+    let (y_bad, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(y+2)=3y+3"],
+        &mut cache,
+    );
+    assert!(matches!(y_bad.lines[0], LineState::Wrong { .. }), "{:?}", y_bad.lines);
+    let (y_ok, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(y+2)=3y+6"],
+        &mut cache,
+    );
+    assert_eq!(y_ok.lines[0], LineState::Proven);
+
+    // Different single-variable equations on the same blank page both check,
+    // including when one uses `y` with the same constant mismatch.
+    let (two_vars, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(x+2)=3x+3", "3(a+2)=3a+3"],
+        &mut cache,
+    );
+    assert!(matches!(two_vars.lines[0], LineState::Wrong { .. }), "{:?}", two_vars.lines);
+    assert!(matches!(two_vars.lines[1], LineState::Wrong { .. }), "{:?}", two_vars.lines);
+    let (xy_vars, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(x+2)=3x+3", "3(y+2)=3y+3"],
+        &mut cache,
+    );
+    assert!(matches!(xy_vars.lines[0], LineState::Wrong { .. }), "{:?}", xy_vars.lines);
+    assert!(matches!(xy_vars.lines[1], LineState::Wrong { .. }), "{:?}", xy_vars.lines);
+
+    // Standalone arithmetic and polynomial identities/contradictions after an
+    // active algebra chain must not turn false-red or grey.
+    let (mixed_after, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["2x+6=14", "2x=8", "x=4", "2+2=4", "2+2=5", "3(x+2)=3x+6", "3(x+2)=3x+3"],
+        &mut cache,
+    );
+    assert_eq!(mixed_after.lines[0], LineState::Premise);
+    assert_eq!(mixed_after.lines[1], LineState::Proven);
+    assert_eq!(mixed_after.lines[2], LineState::Proven);
+    assert_eq!(mixed_after.lines[3], LineState::Proven, "2+2=4 after x=4");
+    assert!(matches!(mixed_after.lines[4], LineState::Wrong { .. }), "2+2=5 after x=4");
+    assert_eq!(mixed_after.lines[5], LineState::Proven, "3(x+2)=3x+6 after x=4 must not be false red");
+    assert!(matches!(mixed_after.lines[6], LineState::Wrong { .. }), "3(x+2)=3x+3 after x=4");
+
+    // Interleaved standalone claims inside an algebra chain leave the chain intact.
+    let (interleaved, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["2x+6=14", "3(x+2)=3x+3", "2x=8", "4+4=8", "x=4"],
+        &mut cache,
+    );
+    assert_eq!(interleaved.lines[0], LineState::Premise);
+    assert!(matches!(interleaved.lines[1], LineState::Wrong { .. }));
+    assert_eq!(interleaved.lines[2], LineState::Proven);
+    assert_eq!(interleaved.lines[3], LineState::Proven);
+    assert_eq!(interleaved.lines[4], LineState::Proven);
+
+    // An unparsed line does not stop later standalone claims on a blank page.
+    let (after_parse_err, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["not_math", "2+2=4", "3(x+2)=3x+3"],
+        &mut cache,
+    );
+    assert!(matches!(after_parse_err.lines[0], LineState::Unsupported(_)));
+    assert_eq!(after_parse_err.lines[1], LineState::Proven);
+    assert!(matches!(after_parse_err.lines[2], LineState::Wrong { .. }));
+
+    // Reserved constants (`e`, `i`) and multi-variable equations are not treated as polynomials.
+    let (e_eq, _) = smartnotes::check::check_freeform_with_cache_and_deps(&["2e=2e+1"], &mut cache);
+    assert!(!matches!(e_eq.lines[0], LineState::Proven));
+    let (two_var_line, _) = smartnotes::check::check_freeform_with_cache_and_deps(&["y=2x+1"], &mut cache);
+    assert_eq!(two_var_line.lines[0], LineState::Premise);
+
+    // A contradiction followed by an unrelated solvable chain does not poison it.
+    let (after, _) = smartnotes::check::check_freeform_with_cache_and_deps(
+        &["3(x+2)=3x+3", "2x+6=14", "2x=8", "x=4"],
+        &mut cache,
+    );
+    assert!(matches!(after.lines[0], LineState::Wrong { .. }));
+    assert_eq!(after.lines[1], LineState::Premise);
+    assert_eq!(after.lines[2], LineState::Proven);
+    assert_eq!(after.lines[3], LineState::Proven);
+
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn blank_note_separates_gapped_and_column_algebra_chains() {
+    let draw_line = |d: &mut Desk, x: f32, y: f32, w: f32| {
+        let (a, b) = (screen(d, x, y), screen(d, x + w, y + 44.0));
+        d.path(Kind::Pen, &[a, b]);
+    };
+
+    // 1. Two chains stacked vertically with a clear blank gap (> 2 * height).
+    let mut d = Desk::new();
+    d.app.reader_available();
+    draw_line(&mut d, 180.0, 60.0, 220.0);  // 2x+6=14
+    draw_line(&mut d, 180.0, 140.0, 160.0); // 2x=8 (gap = 36)
+    draw_line(&mut d, 180.0, 220.0, 120.0); // x=4  (gap = 36)
+    draw_line(&mut d, 180.0, 400.0, 220.0); // 3x-1=8 (gap = 136 > 88)
+    draw_line(&mut d, 180.0, 480.0, 120.0); // x=3  (gap = 36)
+
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("five gapped lines reach the reader");
+    assert_eq!(batch.freeform_blocks.as_deref(), Some(&[0, 0, 0, 1, 1][..]));
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
+            strong_read("x=4"),
+            strong_read("3x-1=8"),
+            strong_read("x=3"),
+        ],
+    ));
+    let states = d.app.note().unwrap().line_states()[&0].clone();
+    assert_eq!(states[0], LineState::Premise);
+    assert_eq!(states[1], LineState::Proven);
+    assert_eq!(states[2], LineState::Proven);
+    assert_eq!(states[3], LineState::Premise, "gapped second chain starts fresh: {states:?}");
+    assert_eq!(states[4], LineState::Proven, "gapped second chain solves independently: {states:?}");
+
+    // 2. Two chains side by side in separate columns; an error carried in
+    //    column 2 must point to column 2's own line index, not column 1's.
+    let mut d = Desk::new();
+    d.app.reader_available();
+    draw_line(&mut d, 140.0, 140.0, 200.0); // idx 0: left  2x+6=14
+    draw_line(&mut d, 520.0, 140.0, 200.0); // idx 1: right 3x-1=8
+    draw_line(&mut d, 140.0, 220.0, 160.0); // idx 2: left  2x=8
+    draw_line(&mut d, 520.0, 220.0, 160.0); // idx 3: right 3x=10 (wrong!)
+    draw_line(&mut d, 140.0, 300.0, 120.0); // idx 4: left  x=4
+    draw_line(&mut d, 520.0, 300.0, 120.0); // idx 5: right x=10/3 (carried from idx 3)
+
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("six column lines reach the reader");
+    assert_eq!(batch.freeform_blocks.as_deref(), Some(&[0, 1, 0, 1, 0, 1][..]));
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("3x-1=8"),
+            strong_read("2x=8"),
+            strong_read("3x=10"),
+            strong_read("x=4"),
+            strong_read("x=10/3"),
+        ],
+    ));
+    let states = d.app.note().unwrap().line_states()[&0].clone();
+    assert_eq!(states[0], LineState::Premise);
+    assert_eq!(states[1], LineState::Premise);
+    assert_eq!(states[2], LineState::Proven);
+    assert!(matches!(states[3], LineState::Wrong { .. }), "right column mistake: {states:?}");
+    assert_eq!(states[4], LineState::Proven);
+    assert!(
+        matches!(states[5], LineState::Carried { root: 3, .. }),
+        "carried root must remap to original right-column index 3: {states:?}"
+    );
+
+    // 3. A real mistake immediately below (no blank gap) stays in one block.
+    let mut d = Desk::new();
+    d.app.reader_available();
+    draw_line(&mut d, 180.0, 140.0, 220.0); // 2x+6=14
+    draw_line(&mut d, 180.0, 220.0, 160.0); // 2x=8
+    draw_line(&mut d, 180.0, 300.0, 120.0); // x=4
+    draw_line(&mut d, 180.0, 380.0, 120.0); // x=3 (wrong, gap = 36)
+
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("four tight lines reach the reader");
+    assert_eq!(batch.freeform_blocks.as_deref(), Some(&[0, 0, 0, 0][..]));
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
+            strong_read("x=4"),
+            strong_read("x=3"),
+        ],
+    ));
+    let states = d.app.note().unwrap().line_states()[&0].clone();
+    assert_eq!(states[0], LineState::Premise);
+    assert_eq!(states[1], LineState::Proven);
+    assert_eq!(states[2], LineState::Proven);
+    assert!(matches!(states[3], LineState::Wrong { .. }), "tight error stays red: {states:?}");
+
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn freeform_wrong_step_renders_seamlessly_without_opaque_card() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    let (a, b) = (screen(&d, 200.0, 200.0), screen(&d, 460.0, 244.0));
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("one line reaches the reader");
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("3(x+2)=3x+3")]));
+    d.wait(0.3);
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 0);
+        d.wait(0.3);
+    }
+    assert!(
+        d.app.shown_live_tip().is_some_and(|t| t.contains("x = 0")),
+        "freeform wrong step opens local tip: {:?}",
+        d.app.shown_live_tip()
+    );
+    assert!(
+        d.app.place(Hit::ExplainOnline).is_none(),
+        "wrong math steps never show an unsolicited Explain online button"
+    );
+    // Seamless dot-grid paper: no opaque full-card rectangle in scene.over below the line.
+    let has_opaque_card = d.app.scene.over.shapes.iter().any(|s| {
+        s.kind == 0 && s.fill[3] == 255 && s.a[2] > 180.0 && s.a[3] > 30.0
+    });
+    assert!(
+        !has_opaque_card,
+        "freeform wrong tip integrates seamlessly on paper without an opaque card box"
+    );
+}
+
+#[test]
+fn blank_note_unreadable_line_does_not_block_later_equations() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    for y in [140.0, 220.0, 300.0, 380.0, 460.0] {
+        let (a, b) = (screen(&d, 200.0, y), screen(&d, 460.0, y + 6.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("five blank-note lines reach the reader");
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("2x+6=14"),
+            smartnotes::reader::Read::unsure(),
+            strong_read("2+2=4"),
+            strong_read("3(x+2)=3x+3"),
+            strong_read("x=5"),
+        ],
+    ));
+    let states = d.app.note().unwrap().line_states()[&0].clone();
+    assert_eq!(states[0], LineState::Premise);
+    assert!(matches!(states[1], LineState::Unsupported(_)), "{states:?}");
+    // After the unreadable gap, standalone claims are still checked, and
+    // `x=5` starts fresh as a Premise instead of comparing across the gap.
+    assert_eq!(states[2], LineState::Proven, "{states:?}");
+    assert!(matches!(states[3], LineState::Wrong { .. }), "{states:?}");
+    assert_eq!(states[4], LineState::Premise, "must not compare across gap: {states:?}");
+
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn blank_note_slanted_plus_and_equals_stay_one_line() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // Replicate tilted `4 + 4 = 8` where the `+` and `=` crossbars are slanted
+    // (w/h < 3.0) and separated slightly from the left `4`.
+    let stroke = |d: &mut Desk, pts: &[(f32, f32)]| {
+        let s: Vec<[f32; 2]> = pts.iter().map(|&(x, y)| screen(d, x, y)).collect();
+        d.path(Kind::Pen, &s);
+    };
+    // Left `4` (open top, 100dp tall, tilted slightly up-right)
+    stroke(&mut d, &[(180.0, 200.0), (186.0, 250.0), (222.0, 240.0)]);
+    stroke(&mut d, &[(220.0, 195.0), (236.0, 295.0)]);
+    // Slanted `+` separated by ~28dp (~0.28 H) with crossbar w/h ≈ 2.0
+    stroke(&mut d, &[(264.0, 232.0), (308.0, 212.0)]);
+    stroke(&mut d, &[(284.0, 185.0), (298.0, 265.0)]);
+    // Right `4`
+    stroke(&mut d, &[(330.0, 180.0), (336.0, 228.0), (372.0, 218.0)]);
+    stroke(&mut d, &[(368.0, 174.0), (384.0, 274.0)]);
+    // Slanted `=` bars
+    stroke(&mut d, &[(412.0, 200.0), (452.0, 182.0)]);
+    stroke(&mut d, &[(416.0, 222.0), (456.0, 204.0)]);
+    // `8`
+    stroke(&mut d, &[(484.0, 152.0), (520.0, 160.0), (488.0, 238.0), (524.0, 228.0), (484.0, 152.0)]);
+
+    let n = d.app.note().unwrap();
+    assert_eq!(
+        n.lines(0).len(),
+        1,
+        "slanted 4+4=8 with tilted + and = stays one line instead of splitting `4` off"
+    );
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("one line reaches the reader");
+    assert_eq!(batch.lines.len(), 1);
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("4+4=8")]));
+    assert_eq!(d.app.line_check(0, 0), Some(CheckState::Proven));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn blank_note_calc_one_claims_are_checked() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // One line each: a limit, a right derivative, a wrong derivative, a
+    // definite integral and an indefinite one, written straight onto a
+    // blank page with no box tool.
+    for y in [140.0, 220.0, 300.0, 380.0, 460.0] {
+        let (a, b) = (screen(&d, 220.0, y), screen(&d, 500.0, y + 6.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("blank-note calculus reaches the reader");
+    assert_eq!(batch.lines.len(), 5, "one line per written claim");
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("lim_{x->1} (x^2-1)/(x-1) = 2"),
+            strong_read("d/dx (x^2) = 2x"),
+            strong_read("d/dx (x^2) = 3x"),
+            strong_read("int_0^1 x dx = 1/2"),
+            strong_read("int x^2 dx = x^3/3"),
+        ],
+    ));
+    let states = d.app.note().unwrap().line_states()[&0].clone();
+    assert!(matches!(states[0], LineState::Limit { .. }), "limit: {:?}", states[0]);
+    assert!(matches!(states[1], LineState::Derivative { .. }), "right derivative: {:?}", states[1]);
+    assert!(matches!(states[2], LineState::Wrong { .. }), "wrong derivative: {:?}", states[2]);
+    assert!(matches!(states[3], LineState::Definite), "definite integral: {:?}", states[3]);
+    assert!(matches!(states[4], LineState::Integral { .. }), "indefinite integral: {:?}", states[4]);
+    assert_eq!(d.app.line_check(0, 0), Some(CheckState::Proven));
+    assert_eq!(d.app.line_check(0, 1), Some(CheckState::Proven));
+    assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert_eq!(d.app.line_check(0, 3), Some(CheckState::Proven));
+    assert_eq!(d.app.line_check(0, 4), Some(CheckState::Proven));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
+}
+
+#[test]
+fn empty_note_unparsed_line_with_text_shows_grey_dash_and_transcript() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    let (a, b) = (screen(&d, 220.0, 180.0), screen(&d, 380.0, 186.0));
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("line reaches reader");
+    assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("6+2=6 3+2=6")]));
+    d.wait(0.1);
+    assert!(
+        !d.app.scene.over.shapes.is_empty(),
+        "an unparsed line with non-empty text still shows a grey dash"
+    );
+    tap_live_line(&mut d, 0, 0);
+    assert!(
+        d.app.shown_live_tip().is_some_and(|t| t.contains("Read as 6+2=6 3+2=6")),
+        "tapping an unparsed line shows what was read: {:?}",
+        d.app.shown_live_tip()
+    );
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "app goes idle once settled");
 }
 
 #[test]
@@ -4048,23 +5216,33 @@ fn settings_change_how_writing_works_and_stay_set() {
     let dir = folder("settings");
     let start = || App::load(1200.0, 750.0, 2.0, &dir);
     let mut d = Desk::of(start(), |a| a.new_note());
-    // With hiding off, the bar stays put under the pen.
-    d.app.tap(Hit::Set(Set::Hide));
+    // Hiding defaults off, and the top bar stays put under the pen either way.
+    assert!(!d.app.shelf.prefs.hide);
     d.send(1, Kind::Pen, Phase::Down, 400.0, 300.0);
     d.wait(0.4);
+    assert!(d.app.place(Hit::Home).is_some(), "top bar stays visible while writing");
     d.send(1, Kind::Pen, Phase::Up, 500.0, 300.0);
     d.press(Hit::Tool(Tool::Eraser));
     assert_eq!(d.app.tool, Tool::Eraser);
+    // Turning hiding on still leaves the top bar visible during drawing.
+    d.app.tap(Hit::Set(Set::Hide));
+    assert!(d.app.shelf.prefs.hide);
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.send(1, Kind::Pen, Phase::Down, 400.0, 350.0);
+    d.wait(0.4);
+    assert!(d.app.place(Hit::Home).is_some(), "top bar stays visible even with hide on");
+    d.send(1, Kind::Pen, Phase::Up, 500.0, 350.0);
+    d.app.tap(Hit::Set(Set::Hide));
     // The pen's button erases at first, then selects once asked to.
     d.app.tap(Hit::Tool(Tool::Pen));
     d.drag(Kind::Pen, [400.0, 400.0], [500.0, 400.0]);
     d.wait(1.0);
-    assert_eq!(d.ink(), 2);
+    assert_eq!(d.ink(), 3);
     d.drag(Kind::Button, [450.0, 380.0], [450.0, 420.0]);
-    assert_eq!(d.ink(), 1);
+    assert_eq!(d.ink(), 2);
     d.app.tap(Hit::Set(Set::Button(Button::Select)));
     d.path(Kind::Button, &[[300.0, 200.0], [600.0, 200.0], [600.0, 350.0], [300.0, 350.0], [300.0, 210.0]]);
-    assert_eq!(d.ink(), 1);
+    assert_eq!(d.ink(), 2);
     assert_eq!(d.app.tool, Tool::Pen);
     d.wait(2.0);
     drop(d);
@@ -4110,6 +5288,31 @@ fn a_forgotten_pin_can_go_with_the_tablets_own_lock() {
     assert!(!d.app.notes[1].locked);
 }
 
+/// A library that will not open loses its PIN. The locked note still opens,
+/// but the writer is told rather than left to wonder.
+#[test]
+fn a_lost_library_says_the_pin_is_gone() {
+    let dir = folder("lost-pin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.go_home();
+    d.wait(0.5);
+    let i = d.app.notes.len() - 1;
+    d.app.tap(Hit::LockNote(i));
+    d.write("12341234");
+    assert!(d.app.shelf.prefs.pin.is_some() && d.app.notes[i].locked);
+    d.app.save();
+    std::fs::write(dir.join("library.json"), b"not json").unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.notes.iter().any(|n| n.locked), "the locked note is still here");
+    assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
+    // The same when the library cannot be read at all, not just parsed.
+    std::fs::create_dir_all(dir.join("library.json")).unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_backup_brings_back_only_what_is_missing() {
     let (from, to) = (folder("backup-from"), folder("backup-to"));
@@ -4127,9 +5330,21 @@ fn a_backup_brings_back_only_what_is_missing() {
         // The sample notes are already here, so only the new one comes back, once.
         assert_eq!(app.notes.len(), had + 1, "restored again: {again}");
     }
+    // A backup note whose question box moved is not the note already here.
+    let mut notes = smartnotes::store::load(&from).unwrap().unwrap().1;
+    let moved = notes.iter_mut().find(|n| !n.questions.is_empty()).expect("a backup note with a question");
+    moved.questions[0].frame.y += 100.0;
+    smartnotes::store::save_note(&from, moved).unwrap();
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    for e in std::fs::read_dir(&from).unwrap().flatten() {
+        std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+    }
+    let before = app.notes.len();
+    app.restored();
+    assert_eq!(app.notes.len(), before + 1, "a note whose boxes differ comes back too");
     assert!(!to.join("restore").exists());
     drop(app);
-    assert_eq!(App::load(1200.0, 750.0, 2.0, &to).notes.len(), had + 1);
+    assert_eq!(App::load(1200.0, 750.0, 2.0, &to).notes.len(), had + 2);
     std::fs::remove_dir_all(from).unwrap();
     std::fs::remove_dir_all(to).unwrap();
 }
@@ -4437,7 +5652,7 @@ fn ink_past_the_bottom_of_a_worksheet_gets_a_blank_page() {
     assert_eq!(d.app.note().unwrap().pages.iter().map(|p| p.back).collect::<Vec<_>>(), vec![Some(BUILT_IN)]);
     // Scroll to the foot of the page and write past its bottom edge. The
     // stroke's middle stays on page one, but its end crosses into page two.
-    d.app.scroll(0.0, -1800.0);
+    d.app.scroll(600.0, 375.0, 0.0, -1800.0);
     d.wait(0.1);
     let (a, b) = (screen(&d, 150.0, 1390.0), screen(&d, 150.0, 1550.0));
     d.drag(Kind::Pen, a, b);
@@ -4701,6 +5916,43 @@ fn room_defaults_on_for_a_shelf_saved_before_it() {
     std::fs::write(&shelf, text).unwrap();
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     assert!(app.shelf.prefs.room, "a shelf from before the setting defaults to room on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A shelf file can hold pen sizes that are not in the trays; loading keeps
+/// them in range instead of panicking on the first stroke with each tool.
+#[test]
+fn saved_pen_sizes_outside_the_trays_are_tidied_at_load() {
+    let dir = folder("bad-kit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shelf = smartnotes::store::Shelf::default();
+    shelf.kit.sizes = [9, 1, 2, 2];
+    shelf.kit.marker_size = 9;
+    shelf.kit.rub_size = 9;
+    shelf.kit.words = 9;
+    shelf.prefs.pens = vec![smartnotes::settings::Saved { nib: Nib::Ball, color: smartnotes::theme::INK, size: 9 }];
+    smartnotes::store::save_shelf(&dir, &shelf).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let kit = d.app.shelf.kit;
+    assert!(kit.sizes.iter().all(|&s| (s as usize) < smartnotes::app::SIZES.len()), "{:?}", kit.sizes);
+    assert!((kit.marker_size as usize) < smartnotes::app::MARKER_SIZES.len());
+    assert!((kit.rub_size as usize) < smartnotes::app::RUB_SIZES.len());
+    assert!((kit.words as usize) < smartnotes::app::WORD_SIZES.len());
+    assert!((d.app.shelf.prefs.pens[0].size as usize) < smartnotes::app::SIZES.len(), "a saved pen is tidied too");
+    // Every tool that reads a saved size can draw.
+    d.app.tap(Hit::UsePen(0));
+    d.drag(Kind::Pen, [400.0, 420.0], [500.0, 420.0]);
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.app.tap(Hit::Tool(Tool::Marker));
+    d.drag(Kind::Pen, [400.0, 350.0], [500.0, 350.0]);
+    d.app.tap(Hit::Tool(Tool::Eraser));
+    d.drag(Kind::Pen, [400.0, 320.0], [500.0, 320.0]);
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 300.0);
+    d.write("ok");
+    d.app.key('\u{1b}');
+    d.wait(0.5);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -5394,6 +6646,26 @@ fn strong_read(text: impl Into<String>) -> smartnotes::reader::Read {
     smartnotes::reader::Read::sure(text).with_min_prob(0.99)
 }
 
+/// A note with one question and three inked lines, for reader tests.
+fn reader_note_with_three_lines(id: u64, name: &str) -> smartnotes::model::Note {
+    use smartnotes::model::{Item, Note, Point, Question};
+    use smartnotes::theme::INK;
+    let mut n = Note::blank(id, name, INK);
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
+    for i in 0..3 {
+        let y = 40.0 + i as f32 * 90.0;
+        let points = vec![
+            Point { x: 40.0, y, r: 2.0 },
+            Point { x: 140.0, y: y - 4.0, r: 2.0 },
+            Point { x: 240.0, y: y + 3.0, r: 2.0 },
+        ];
+        let mut item = Item::ink(points, Nib::Ball, INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+    }
+    n
+}
+
 fn wrong_step_desk() -> Desk {
     checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")])
 }
@@ -5418,11 +6690,21 @@ fn pinch_on_step(d: &mut Desk, l: usize) {
     pinch(d, [c[0], c[1] - 35.0], [c[0], c[1] - 8.0], [c[0], c[1] + 35.0], [c[0], c[1] + 8.0], 6, 0.0);
 }
 
+fn dismiss_step_tip(d: &mut Desk, l: usize) {
+    if d.app.shown_live_tip().is_some() {
+        pinch_on_step(d, l);
+        d.wait(0.6);
+        assert_eq!(d.app.shown_live_tip(), None, "dismissed auto-opened tip");
+    }
+}
+
 #[test]
 fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "local tip auto-opens on wrong step");
+    dismiss_step_tip(&mut d, 2);
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the step is tappable");
     let (cam, ink) = (d.app.scene.camera, d.ink());
     spread_on_step(&mut d, 2);
@@ -5442,6 +6724,7 @@ fn spreading_on_a_wrong_step_opens_its_tip_and_sends_nothing() {
 fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
+    dismiss_step_tip(&mut d, 2);
     spread_on_step(&mut d, 2);
     assert!(d.app.shown_live_tip().is_some(), "first spread opens the local tip");
     assert!(d.app.explain_consent().is_none());
@@ -5480,6 +6763,56 @@ fn spreading_twice_reaches_consent_and_pinching_backs_out_one_level_at_a_time() 
     assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong), "proof never moved");
     d.wait(1.0);
     assert_eq!(d.app.wake(), None, "settled idle");
+}
+
+#[test]
+fn a_low_consent_card_is_brought_clear_of_the_tools() {
+    let mut d = wrong_step_desk();
+    d.app.look_at(Some(0));
+    d.wait(0.8);
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 2);
+    }
+    assert!(d.app.shown_live_tip().is_some());
+    let before = d.app.scene.camera;
+    d.app.tap(Hit::ExplainOnline);
+    d.wait(0.8);
+    let send = d.app.place(Hit::ExplainSend);
+    assert!(send.is_some(), "the Send button stays tappable, not hidden under the tools");
+    assert!(d.app.scene.camera.y < before.y - 1.0, "the page glided up to show the card");
+    d.wait(0.5);
+    assert_eq!(d.app.wake(), None, "settled idle after gliding");
+}
+
+#[test]
+fn a_low_wrong_step_tip_glides_clear_of_the_tools_when_expanded() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    // Place the wrong step low on the page so expanding its tip would extend
+    // under the bottom dock unless the camera glides up.
+    if let Screen::Note(i) = d.app.screen {
+        d.app.notes[i].questions[0].frame.h = 620.0;
+    }
+    draw_line(&mut d, 430.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(
+        &n,
+        0,
+        &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")],
+    );
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.8);
+    assert!(d.app.shown_live_tip().is_some(), "wrong tip auto-opened");
+    let before = d.app.scene.camera;
+    let card = d.find(Hit::LiveTipCard(0, 2));
+    d.send(1, Kind::Finger, Phase::Down, card[0], card[1]);
+    d.send(1, Kind::Finger, Phase::Move, card[0], card[1] + 50.0);
+    d.send(1, Kind::Finger, Phase::Up, card[0], card[1] + 50.0);
+    d.wait(0.8);
+    assert!(d.app.place(Hit::LiveTipGhost(0, 2)).is_some(), "corrected equation row revealed");
+    assert!(d.app.scene.camera.y < before.y - 1.0, "the page glided up to keep the expanded tip clear of the tools");
+    d.wait(0.5);
+    assert_eq!(d.app.wake(), None, "settled idle after gliding");
 }
 
 #[test]
@@ -5549,6 +6882,7 @@ fn spreading_on_a_proven_step_opens_its_tip_but_no_consent_follows() {
 #[test]
 fn sideways_and_off_step_spreads_still_zoom() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let z = d.app.scene.camera.zoom;
     let c = step_screen(&d, 2);
@@ -5580,6 +6914,7 @@ fn spreading_on_grey_ink_still_zooms() {
 #[test]
 fn a_slow_small_spread_on_a_step_changes_nothing() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let cam = d.app.scene.camera;
     let c = step_screen(&d, 2);
@@ -5596,6 +6931,7 @@ fn a_slow_small_spread_on_a_step_changes_nothing() {
 #[test]
 fn cancelling_a_claimed_step_spread_opens_nothing() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let (cam, ink) = (d.app.scene.camera, d.ink());
     let c = step_screen(&d, 2);
@@ -5619,6 +6955,7 @@ fn cancelling_a_claimed_step_spread_opens_nothing() {
 #[test]
 fn a_third_finger_lets_a_step_spread_go() {
     let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
     let cam = d.app.scene.camera;
     let c = step_screen(&d, 2);
@@ -5646,7 +6983,6 @@ fn a_third_finger_lets_a_step_spread_go() {
 fn a_spread_starting_on_send_never_sends_or_closes_consent() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
-    tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
     d.app.tap(Hit::ExplainOnline);
     d.wait(0.4);
@@ -5667,7 +7003,7 @@ fn a_spread_starting_on_send_never_sends_or_closes_consent() {
 fn a_stationary_finger_on_send_does_not_consent_during_zoom() {
     let mut d = wrong_step_desk();
     let sink = CountingExplainerSink(std::sync::Mutex::new(Vec::new()));
-    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
     d.app.tap(Hit::ExplainOnline);
     d.wait(0.4);
     let send = d.find(Hit::ExplainSend);
@@ -7015,31 +8351,240 @@ fn graphs_are_kept_and_go_in_the_pdf() {
 #[test]
 fn a_reader_transcript_is_proven_but_never_marks_itself() {
     use smartnotes::line_input::Input;
-    use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::reader::{read_question, LineReader, Read};
-    use smartnotes::theme::INK;
 
     struct Script(std::vec::IntoIter<Read>);
     impl LineReader for Script { fn read(&mut self, _: &Input) -> Read { self.0.next().expect("one read per line") }
     }
 
-    let mut n = Note::blank(9, "reader", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
-    for i in 0..3 {
-        let y = 40.0 + i as f32 * 90.0;
-        let points = vec![
-            Point { x: 40.0, y, r: 2.0 },
-            Point { x: 140.0, y: y - 4.0, r: 2.0 },
-            Point { x: 240.0, y: y + 3.0, r: 2.0 },
-        ];
-        let mut item = Item::ink(points, Nib::Ball, INK);
-        item.question = Some(0);
-        n.items_mut().push(item);
-    }
+    let n = reader_note_with_three_lines(9, "reader");
     let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")].into_iter());
     assert!(matches!(read_question(&n, 0, &mut reader)[2], LineState::Wrong { .. }));
     let mut reader = Script(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")].into_iter());
     assert_eq!(read_question(&n, 0, &mut reader), [LineState::Premise, LineState::Proven, LineState::Proven]);
+}
+
+#[test]
+fn a_reader_transcript_reads_other_unknown_names() {
+    use smartnotes::line_input::Input;
+    use smartnotes::reader::{read_question, LineReader, Read};
+
+    struct Script(std::vec::IntoIter<Read>);
+    impl LineReader for Script { fn read(&mut self, _: &Input) -> Read { self.0.next().expect("one read per line") }
+    }
+
+    let n = reader_note_with_three_lines(10, "reader-unknown");
+    let mut reader = Script(
+        vec![
+            strong_read("a^2+3^2=5^2"),
+            strong_read("a=4"),
+            strong_read("a=4 or a=-4"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(
+        read_question(&n, 0, &mut reader),
+        [
+            LineState::Premise,
+            LineState::Unsupported(StepError::IncompleteSolutions),
+            LineState::Proven,
+        ]
+    );
+    let mut reader = Script(
+        vec![
+            strong_read("sin(theta)=1/2 for 0 <= theta <= 2pi"),
+            strong_read("theta=pi/6"),
+            strong_read("theta=pi/6 or theta=5pi/6"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(
+        read_question(&n, 0, &mut reader),
+        [
+            LineState::Premise,
+            LineState::Unsupported(StepError::IncompleteSolutions),
+            LineState::Proven,
+        ]
+    );
+}
+
+#[test]
+fn typed_unknown_under_another_letter_is_checked_as_the_unknown() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "Pythagoras:\n\
+         a^2 + 3^2 = 5^2\n\
+         a = 4\n\
+         a = 4 or a = -4\n\
+         a = 5 or a = -4\n\
+         Negative root:\n\
+         a^2 + 3^2 = 5^2\n\
+         a = -4\n\
+         Linear:\n\
+         2n + 3 = 11\n\
+         n = 4\n\
+         n = 5\n\
+         Trig:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6 or theta = 5pi/6\n\
+         Trig incomplete:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6\n\
+         Trig wrong:\n\
+         sin(theta) = 1/2 for 0 <= theta <= 2pi\n\
+         theta = pi/6 or theta = 7pi/6\n\
+         Absolute:\n\
+         |t - 2| = 5\n\
+         t = 7 or t = -3\n\
+         Geometry:\n\
+         A = pi*r^2\n\
+         r = 3\n\
+         A = 9*pi",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
+    assert_eq!(
+        states[at("a^2 + 3^2 = 5^2")],
+        Some(LineState::Premise),
+        "the written a starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = 4")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "the one positive root is still grey as incomplete: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = 4 or a = -4")],
+        Some(LineState::Proven),
+        "the complete a solution set is proven: {states:?}"
+    );
+    assert_eq!(
+        states[at("a = -4")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "the negative root alone is still grey as incomplete: {states:?}"
+    );
+    match &states[at("a = 5 or a = -4")] {
+        Some(LineState::Wrong { counterexample }) => assert_eq!(
+            counterexample.values(),
+            &[('a', Rational::from_int(5))],
+            "the counterexample names the written a: {counterexample:?}"
+        ),
+        other => panic!("the wrong a solution set is red: {other:?}"),
+    }
+    assert_eq!(
+        states[at("n = 4")],
+        Some(LineState::Proven),
+        "a linear equation in n is proven: {states:?}"
+    );
+    match &states[at("n = 5")] {
+        Some(LineState::Wrong { counterexample }) => assert_eq!(
+            counterexample.values(),
+            &[('n', Rational::from_int(5))],
+            "the counterexample names the written n: {counterexample:?}"
+        ),
+        other => panic!("a wrong n value is red: {other:?}"),
+    }
+    assert_eq!(
+        states[at("sin(theta) = 1/2 for 0 <= theta <= 2pi")],
+        Some(LineState::Premise),
+        "the theta equation starts its own chain: {states:?}"
+    );
+    assert_eq!(
+        states[at("theta = pi/6")],
+        Some(LineState::Unsupported(StepError::IncompleteSolutions)),
+        "one theta angle is still grey as incomplete: {states:?}"
+    );
+    assert_eq!(
+        states[at("theta = pi/6 or theta = 5pi/6")],
+        Some(LineState::Proven),
+        "the complete theta solution set is proven: {states:?}"
+    );
+    assert!(
+        matches!(
+            states[at("theta = pi/6 or theta = 7pi/6")],
+            Some(LineState::Wrong { .. })
+        ),
+        "a wrong theta solution set is red: {states:?}"
+    );
+    assert_eq!(
+        states[at("t = 7 or t = -3")],
+        Some(LineState::Proven),
+        "an absolute equation in t is proven: {states:?}"
+    );
+    assert_eq!(
+        states[at("A = 9*pi")],
+        Some(LineState::Proven),
+        "the exact formula and radius prove the area: {states:?}"
+    );
+}
+
+
+#[test]
+fn typed_wrong_named_roots_and_hints_name_the_written_letter() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "a^2 = 2\n\
+         a = sqrt(2) or a = -sqrt(2)\n\
+         a = sqrt(2) or a = 3/2\n\
+         Next\n\
+         sin(a) = 1/2 for 0 <= a <= 2pi\n\
+         a = pi/6 or a = 7pi/4\n\
+         Next\n\
+         2n + 3 = 11\n\
+         n = 4\n\
+         n = 5",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(2.0);
+    let text = d.words().join("\n");
+    let states = smartnotes::words::checks(&text);
+    let at = |needle: &str| text.lines().position(|line| line == needle).unwrap();
+    assert!(
+        matches!(states[at("a = sqrt(2) or a = 3/2")], Some(LineState::Wrong { .. })),
+        "the wrong named quadratic root is red: {states:?}"
+    );
+    assert!(
+        matches!(states[at("a = pi/6 or a = 7pi/4")], Some(LineState::Wrong { .. })),
+        "the wrong named trig solution is red: {states:?}"
+    );
+    assert!(
+        matches!(states[at("n = 5")], Some(LineState::Wrong { .. })),
+        "the wrong named linear value is red: {states:?}"
+    );
+
+    d.app.tap(Hit::Word(0, at("a = sqrt(2) or a = 3/2")));
+    d.wait(0.5);
+    let root = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        root.contains("a = 3/2 does not solve the line above") && !root.contains("x ="),
+        "the quadratic card names a: {root}"
+    );
+
+    d.app.tap(Hit::Word(0, at("a = pi/6 or a = 7pi/4")));
+    d.wait(0.5);
+    let trig = d.app.shown_hint().unwrap_or_default().to_string();
+    assert!(
+        trig.contains("a = 7π/4 is not a solution") && !trig.contains("x ="),
+        "the trig card names a: {trig}"
+    );
+
+    d.app.tap(Hit::Word(0, at("n = 5")));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_hint(), Some("Check this number."));
+    d.app.shelf.prefs.answers = true;
+    assert_eq!(
+        d.app.shown_hint(),
+        Some("n = 4"),
+        "the repair uses the written name and value"
+    );
+    d.app.shelf.prefs.answers = false;
 }
 
 #[test]
@@ -7050,7 +8595,7 @@ fn a_reader_cache_reuses_siblings_and_undo_states() {
 
     let mut n = Note::blank(9, "cache", INK);
     for x in [20.0, 520.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(x, 20.0, 300.0, 200.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     }
     for (q, y) in [(0usize, 50.0), (0, 120.0), (1, 50.0)] {
         let x = if q == 0 { 40.0 } else { 540.0 };
@@ -7095,7 +8640,7 @@ fn live_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(901, "live", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     for y in [80.0, 180.0] {
         let points = vec![
             Point { x: 40.0, y, r: 2.0 },
@@ -7195,7 +8740,7 @@ fn a_high_fraction_is_one_line_and_the_line_below_stays_separate() {
         item
     }
     let mut n = Note::blank(902, "fraction", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     // A fraction whose numerator sits high over its bar, on a base row.
     n.items_mut().push(ink(40.0, 114.0, 20.0, 30.0));
     n.items_mut().push(ink(70.0, 68.0, 36.0, 26.0));
@@ -7462,7 +9007,6 @@ fn a_wrong_live_step_explains_its_exact_witness() {
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
     assert!(d.app.place(Hit::LiveStep(0, 2)).is_some(), "the live row is tappable");
-    tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().unwrap().contains("x = 5"), "the exact witness is shown");
     assert!(d.app.shown_live_tip().unwrap().contains("Check this number."), "the proven repair is offered");
     assert_eq!(d.app.live_tip_answer(), Some("x=4"));
@@ -7600,6 +9144,74 @@ fn a_second_stroke_begins_inside_a_fresh_line() {
     assert_eq!(d.ink(), before + 1, "the second stroke lands inside the fresh line");
 }
 
+/// The spark menu's list of questions says what each box's mark says, so a
+/// handwritten question the checker proved is not "started" in the list
+/// while its box is green, and a grey one is not called checked.
+#[test]
+fn the_spark_menu_says_what_each_checked_box_says() {
+    use smartnotes::reader::Read;
+    for (reads, box_says, list_says) in [
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")], CheckState::Proven, "Question 1: work proven"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")], CheckState::Wrong, "Question 1: a line is wrong"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), Read::unsure()], CheckState::Uncertain, "Question 1: some lines stay grey"),
+    ] {
+        let mut d = checked_step_desk(reads);
+        assert_eq!(d.app.question_check(0), box_says);
+        d.app.tap(Hit::Menu(Menu::Ai));
+        d.app.scene.text.record_text(true);
+        d.wait(0.1);
+        let drawn = d.app.scene.text.drawn_text();
+        assert!(drawn.iter().any(|s| s == list_says), "the list says {list_says:?} like the box: {drawn:?}");
+    }
+}
+
+/// The reader marks a line as soon as the hand pauses, so the rest of
+/// that line, or a correction to it, starts on a line that already has a
+/// verdict, red or grey. Those strokes land where the pen came down; a
+/// tap that stays put still opens the line's feedback.
+#[test]
+fn a_stroke_begins_inside_a_checked_line_and_a_tap_still_opens_it() {
+    use smartnotes::reader::Read;
+    let tapped = {
+        let mut d = wrong_step_desk();
+        assert_eq!(d.app.line_check(0, 2), Some(CheckState::Wrong));
+        // Close the auto-opened tip first, then verify tapping reopens it.
+        dismiss_step_tip(&mut d, 2);
+        tap_live_line(&mut d, 0, 2);
+        d.app.shown_live_tip().map(str::to_owned)
+    };
+    assert!(tapped.is_some_and(|t| t.contains("x = 5")), "a tap on a checked line opens its tip");
+
+    for (reads, l, what) in [
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")], 2, "a wrong line"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), Read::unsure()], 2, "an unsure grey line"),
+        (vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")], 0, "a premise"),
+    ] {
+        let line = {
+            let d = checked_step_desk(reads.clone());
+            assert!(d.app.note().unwrap().line_states()[&0].get(l).is_some(), "{what} has a verdict");
+            d.app.note().unwrap().lines(0)[l]
+        };
+        let mid = (line.top + line.bottom) / 2.0;
+        // On the line's own ink, and just past its last stroke, where the
+        // next symbol of the line goes.
+        for x in [(line.left + line.right) / 2.0, line.right + 10.0] {
+            let mut d = checked_step_desk(reads.clone());
+            dismiss_step_tip(&mut d, l);
+            assert!(d.app.place(Hit::LiveStep(0, l)).is_some(), "{what} is tappable");
+            let before = d.ink();
+            let (a, b) = (screen(&d, x, mid), screen(&d, x + 30.0, mid + 20.0));
+            d.path(Kind::Pen, &[a, b]);
+            assert_eq!(d.ink(), before + 1, "a stroke starting at {x} on {what} was dropped");
+            assert_eq!(d.app.shown_live_tip(), None, "a stroke on {what} opens no tip");
+            let n = d.app.note().unwrap();
+            let Body::Ink { points, .. } = &n.live_items().last().unwrap().body else { panic!("not ink") };
+            let first = points[0];
+            assert!((first.x - x).hypot(first.y - mid) < 2.0, "the stroke on {what} begins where the pen came down, not at {first:?}");
+        }
+    }
+}
+
 #[test]
 fn a_wrong_live_system_explains_its_exact_point() {
     use smartnotes::reader::Fixture;
@@ -7623,7 +9235,6 @@ fn a_wrong_live_system_explains_its_exact_point() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 2);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 2, y = 1"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
@@ -7655,7 +9266,6 @@ fn a_consecutive_line_system_checks_against_the_whole_system() {
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Check));
     // A wrong value is red at the system's exact point.
     assert_eq!(d.app.live_mark(0, 3), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 3);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("x = 3, y = 2"), "the exact point witness is shown: {tip}");
     assert!(!d.app.note().unwrap().solved(0), "feedback never closes the box");
@@ -7675,7 +9285,6 @@ fn a_wrong_live_identity_explains_the_differing_point() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 2);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("Not identical"), "identity wording: {tip}");
     assert!(tip.contains("x = 0"), "the exact differing point: {tip}");
@@ -7691,7 +9300,6 @@ fn a_constant_only_logic_witness_reads_without_an_assignment() {
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("⊤ ↔ ⊥")]);
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Cross));
-    tap_live_line(&mut d, 0, 0);
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("the sides are true and false"), "constant witness wording: {tip}");
     assert!(!tip.contains("at ,"), "no empty assignment is rendered: {tip}");
@@ -7878,7 +9486,6 @@ fn read_mode_closes_live_feedback_without_erasing_the_verdict() {
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     assert!(d.app.read_due(&mut reader));
-    tap_live_line(&mut d, 0, 2);
     assert!(d.app.shown_live_tip().is_some());
     d.press(Hit::ReadMode);
     d.wait(0.6);
@@ -8112,7 +9719,7 @@ fn hand_desk() -> Desk {
         a.set_read_pause(0.1);
         a.reader_available();
         let mut n = Note::blank(902, "checked", INK);
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         for (row, text) in ["2x+6=14", "2x=8", "x=4"].iter().enumerate() {
             let y = 120.0 + row as f32 * 100.0;
             for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 7 + row as u32) {
@@ -8229,7 +9836,7 @@ fn three_line_note() -> smartnotes::model::Note {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(11, "formats", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     for i in 0..3 {
         let y = 40.0 + i as f32 * 90.0;
         let points = vec![
@@ -8346,6 +9953,35 @@ fn ambiguous_unbraced_exponents_mark_nothing_on_the_live_note() {
 }
 
 #[test]
+fn a_read_joining_word_and_raised_prime_reach_the_checker_as_meant() {
+    use smartnotes::reader::{Cache, TextFormat};
+
+    // A reader has no space token: `\text{or}` between two answers is the
+    // joining word, so the second answer is judged instead of refused.
+    let n = three_line_note();
+    let mut reader = format_reader(TextFormat::Latex, &["x^{2}=4", "x=2\\text{or}x=-2", "x=3"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(outcome.texts, ["x^(2)=4", "x=2 or x=-2", "x=3"]);
+    assert_eq!(outcome.states[0], LineState::Premise);
+    assert_eq!(outcome.states[1], LineState::Proven);
+
+    let mut reader = format_reader(TextFormat::Latex, &["x^{2}=4", "x=2\\text{or}x=-3", "x=3"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert!(matches!(outcome.states[1], LineState::Wrong { .. }), "{:?}", outcome.states[1]);
+
+    // A raised prime is the derivative mark. No lane checks these lines,
+    // so they stay grey.
+    let mut reader = format_reader(TextFormat::Latex, &["f(x)=x^{2}", "f^{\\prime}(x)=2x", "f^{\\prime\\prime}(x)=2"]);
+    let outcome = Cache::new().read_question_with_text(&n, 0, &mut reader);
+    assert_eq!(outcome.texts, ["f(x)=x^(2)", "f'(x)=2x", "f''(x)=2"]);
+    assert!(
+        outcome.states.iter().all(|s| !matches!(s, LineState::Wrong { .. } | LineState::Proven)),
+        "{:?}",
+        outcome.states
+    );
+}
+
+#[test]
 fn a_single_token_unbraced_exponent_still_reaches_the_checker() {
     use smartnotes::reader::{Cache, TextFormat};
 
@@ -8432,7 +10068,7 @@ fn two_question_live_note() -> smartnotes::model::Note {
     use smartnotes::theme::INK;
     let mut n = Note::blank(902, "live two", INK);
     for top in [20.0, 300.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, top, 700.0, 250.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, top, 700.0, 250.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     }
     for (q, y) in [(0, 60.0), (0, 130.0), (1, 340.0), (1, 410.0)] {
         let points = vec![
@@ -8822,6 +10458,83 @@ fn a_refused_batch_retires_grey_and_the_next_question_still_pumps() {
 }
 
 #[test]
+fn a_wedged_reader_flight_expires_disable_clears_it_and_edits_cancel_sink() {
+    use smartnotes::reader::{Batch, BatchSink};
+    use std::cell::{Cell, RefCell};
+
+    struct CancelSink {
+        batches: RefCell<Vec<Batch>>,
+        cancels: Cell<usize>,
+    }
+    impl BatchSink for CancelSink {
+        fn send(&self, batch: Batch) -> bool {
+            self.batches.borrow_mut().push(batch);
+            true
+        }
+        fn cancel(&self) {
+            self.cancels.set(self.cancels.get() + 1);
+        }
+    }
+
+    // 1. A wedged batch that never replies times out after 90s, retiring the
+    // wedged question unsure (grey) and unblocking the next queued question
+    // without scheduling an idle wake.
+    let mut d = two_question_live_desk();
+    draw_line(&mut d, 200.0);
+    draw_line(&mut d, 480.0);
+    let first = d.app.take_reader_batch().expect("first settled question");
+    assert!(d.app.take_reader_batch().is_none(), "one batch in flight");
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None, "in-flight deadline schedules no idle wake");
+    d.wait(95.0);
+    assert_eq!(d.app.question_check(0), CheckState::Uncertain, "timed-out batch retires grey");
+    let second = d.app.take_reader_batch().expect("second question unblocks after timeout");
+    assert_ne!(second.id, first.id);
+    assert!(d.app.finish_reader_batch(
+        second.id,
+        vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")],
+    ));
+    assert_eq!(d.app.question_check(1), CheckState::Proven);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+
+    // 2. Editing ink while a batch is in flight notifies BatchSink::cancel() on
+    // the next pump_reader, and disabling + re-enabling clears a stuck flight
+    // immediately so the next batch can proceed.
+    let mut d = live_desk();
+    d.app.set_reader_installed(true);
+    draw_line(&mut d, 280.0);
+    let sink = CancelSink { batches: RefCell::new(Vec::new()), cancels: Cell::new(0) };
+    d.app.pump_reader(&sink);
+    assert_eq!(sink.batches.borrow().len(), 1);
+    assert_eq!(sink.cancels.get(), 0);
+    draw_line(&mut d, 350.0);
+    d.app.pump_reader(&sink);
+    assert!(sink.cancels.get() >= 1, "editing in-flight ink cancels the active sink");
+
+    let before_cancels = sink.cancels.get();
+    d.app.disable_reader();
+    d.app.enable_reader();
+    draw_line(&mut d, 410.0);
+    d.app.pump_reader(&sink);
+    assert!(sink.cancels.get() > before_cancels, "disable_reader cancels stuck in-flight batch");
+    let fresh = sink.batches.borrow_mut().pop().expect("fresh batch pumped after re-enable");
+    assert_eq!(fresh.lines.len(), 5);
+    assert!(d.app.finish_reader_batch(
+        fresh.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("2x=8"),
+            strong_read("x=4"),
+            strong_read("x=4"),
+            strong_read("x=4"),
+        ],
+    ));
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
 fn typed_stats_claims_use_the_box_data_list() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
@@ -9109,11 +10822,12 @@ fn clean_copy_writes_a_typeset_pdf_and_refuses_unread_work() {
 
     read_four_lines(&mut d);
     d.app.tap(Hit::CleanCopy(0));
-    // The copy is made off the drawing path; frames pick it up when ready.
-    for _ in 0..100 {
-        if !exported(&dir).is_empty() {
-            break;
-        }
+    // The copy is made on a side thread; frames pick it up when ready. The
+    // worker needs real time to run, which frames alone do not give it, so
+    // wait on the clock too or a loaded machine fails this.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while exported(&dir).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
         d.wait(0.05);
     }
     let pdfs = exported(&dir);
@@ -9152,6 +10866,49 @@ fn undo_of_a_missing_question_is_a_noop() {
     assert!(n.undo(), "the completed undo is consumed");
     assert!(n.redo(), "redo of a missing question is consumed too");
     assert!(n.redo());
+}
+
+/// Undo can take the item a text box is editing away; the box must not keep
+/// a dangling index and panic on the next key or when it closes.
+#[test]
+fn undo_while_typing_leaves_no_dangling_text_box() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::AddPage);
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 300.0);
+    assert!(d.app.is_typing(), "the tap opened a text box");
+    d.app.undo();
+    d.write("x");
+    d.app.key('\u{1b}');
+    d.wait(1.0);
+}
+
+/// Undo closes a box whose item it took away, and leaves no equation flag
+/// behind for the next box.
+#[test]
+fn undo_while_typing_closes_the_box_it_emptied() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 300.0);
+    d.write("abc");
+    d.app.key('\u{1b}');
+    d.tap(300.0, 300.0);
+    assert!(d.app.is_typing(), "the box is open again");
+    d.app.undo();
+    assert!(!d.app.is_typing(), "the box closed with its item");
+    d.write("x");
+
+    let mut d = Desk::new();
+    d.app.tap(Hit::AddPage);
+    d.app.tap(Hit::Equation);
+    assert!(d.app.is_typing(), "Graph opens an equation box");
+    d.app.undo();
+    assert!(!d.app.is_typing());
+    d.app.tap(Hit::Tool(Tool::Words));
+    d.tap(300.0, 500.0);
+    d.write("plain");
+    d.app.key('\n');
+    assert!(d.app.is_typing(), "a plain box keeps its newline instead of graphing");
 }
 
 // ---- online explanations of a proven-wrong step ----
@@ -9371,7 +11128,9 @@ fn explainer_desk_reads(port: u16, key_saved: bool, reads: &[smartnotes::reader:
         key_saved,
         key_from_environment: false,
     });
-    tap_live_line(&mut d, 0, 2);
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 2);
+    }
     assert!(d.app.shown_live_tip().is_some());
     d
 }
@@ -9411,10 +11170,10 @@ fn an_online_explanation_needs_consent_and_never_moves_the_verdict() {
     d.app.tap(Hit::ExplainOnline);
     let (host, preview) = d.app.explain_consent().expect("consent card");
     assert_eq!(host, format!("http://127.0.0.1:{port}/v1/chat/completions"), "card names the full destination");
-    assert!(preview.contains("Previous step (already checked): 2x=8"), "{preview}");
-    assert!(preview.contains("This step: x=5"), "{preview}");
-    assert!(preview.contains("Exact witness:"), "{preview}");
-    assert!(preview.contains("Kind: equation"), "{preview}");
+    assert!(preview.contains("Previous: 2x=8"), "{preview}");
+    assert!(preview.contains("Step: x=5"), "{preview}");
+    assert!(preview.contains("Issue:"), "{preview}");
+    assert!(preview.contains("Topic: equation"), "{preview}");
     d.app.pump_explainer(&sink);
     assert!(seen.lock().unwrap().is_empty(), "nothing sent before consent");
     assert!(sink.bodies.lock().unwrap().is_empty());
@@ -9611,6 +11370,60 @@ fn a_late_explainer_reply_is_dropped_after_settings_or_ink_change() {
 }
 
 #[test]
+fn a_free_preset_fills_the_explainer_draft_and_saves_only_on_save() {
+    use smartnotes::app::Ask;
+    use smartnotes::explainer::FREE_PRESETS;
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-preset");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let _ = std::mem::take(&mut d.app.asks);
+
+    // Kilo is the first preset. Picking it fills the draft but saves nothing.
+    assert_eq!(FREE_PRESETS[0].name, "Kilo");
+    d.app.tap(Hit::ExplainerPreset(0));
+    assert!(
+        !d.app.asks.iter().any(|a| matches!(a, Ask::ExplainerSave(_))),
+        "picking a preset is only a draft"
+    );
+    assert_eq!(d.app.explainer_settings().base_url, "", "nothing applied before Save");
+
+    // Typing a free key and saving sends the preset's address and model.
+    d.app.tap(Hit::ExplainerKey);
+    d.write("free-key-1");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.base_url, FREE_PRESETS[0].base_url);
+    assert_eq!(save.model, FREE_PRESETS[0].model);
+    assert_eq!(save.key.as_deref(), Some("free-key-1"));
+    d.app.explainer_saved(true);
+
+    // A different provider is a new origin, so its save drops the old key
+    // instead of sending it to the new host.
+    d.app.tap(Hit::ExplainerPreset(1));
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.base_url, FREE_PRESETS[1].base_url);
+    assert!(save.remove_key, "the Kilo key never follows to another provider");
+    assert_eq!(save.key, None);
+}
+
+#[test]
 fn explainer_settings_save_through_the_shell_and_stay_out_of_notes() {
     use smartnotes::app::Ask;
     use smartnotes::settings::Topic;
@@ -9765,7 +11578,7 @@ fn an_environment_key_sends_and_a_save_never_removes_it() {
         key_saved: false,
         key_from_environment: true,
     });
-    tap_live_line(&mut d, 0, 2);
+    assert!(d.app.shown_live_tip().is_some());
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     assert!(ask_online(&mut d, &sink), "an environment key may send");
     assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 gives x=4."));
@@ -9986,6 +11799,184 @@ fn desk_with_note(n: smartnotes::model::Note) -> Desk {
     })
 }
 
+/// The quiet cue is drawn on the focused question only, one neutral dot per
+/// proved step left, and none once the answer is written or no plan exists.
+#[test]
+fn the_focused_question_shows_one_dot_per_step_left() {
+    use smartnotes::model::{Note, Question};
+    let question = |frame| Question {
+        frame,
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+        auto: false,
+    };
+    let mut n = Note::blank(990, "dots", smartnotes::theme::INK);
+    n.questions.push(question(smartnotes::draw::rect(40.0, 120.0, 600.0, 300.0)));
+    n.questions.push(question(smartnotes::draw::rect(40.0, 520.0, 600.0, 300.0)));
+    n.line_texts.insert(0, vec!["2x + 6 = 14".into()]);
+    n.line_texts.insert(1, vec!["2x = 8".into()]);
+    n.set_line_states(0, vec![LineState::Premise]);
+    n.set_line_states(1, vec![LineState::Premise]);
+    let mut d = desk_with_note(n);
+    d.wait(1.0);
+    // The cue's dots are 5x5 rounds with a 2.5 radius; nothing else is.
+    let cue = |app: &App| -> Vec<([u8; 4], [u8; 4])> {
+        app.scene
+            .mid
+            .shapes
+            .iter()
+            .filter(|s| s.kind == 0 && s.a[2] == 5.0 && s.a[3] == 5.0 && s.b[0] == 2.5)
+            .map(|s| (s.fill, s.edge))
+            .collect()
+    };
+    assert!(cue(&d.app).is_empty(), "nothing on an unfocused question");
+
+    d.app.look_at(Some(1));
+    d.wait(1.0);
+    assert_eq!(cue(&d.app).len(), 1, "one step left on the second question");
+    d.app.look_at(Some(0));
+    d.wait(1.0);
+    let dots = cue(&d.app);
+    assert_eq!(dots.len(), 2, "isolate and divide are two steps");
+    assert!(
+        dots.iter().all(|(fill, edge)| fill == edge
+            && *fill != smartnotes::theme::OK
+            && *fill != smartnotes::theme::BAD),
+        "neutral, never a verdict colour: {dots:?}"
+    );
+    assert_eq!(d.app.wake(), None, "the cue settles");
+
+    let Screen::Note(open) = d.app.screen else { panic!("a note is open") };
+    d.app.notes[open].line_texts.insert(0, vec!["2x + 6 = 14".into(), "x = 4".into()]);
+    assert!(d.app.notes[open].set_line_states(0, vec![LineState::Premise, LineState::Proven]));
+    d.wait(0.5);
+    assert_eq!(cue(&d.app).len(), 0, "the answer is written, so no cue");
+
+    // Focused and proved, but no plan the checker proves: still nothing.
+    d.app.notes[open].line_texts.insert(0, vec!["x^2 - 2 = 0".into()]);
+    assert!(d.app.notes[open].set_line_states(0, vec![LineState::Premise]));
+    d.wait(0.5);
+    assert_eq!(cue(&d.app).len(), 0, "no proved plan, no cue");
+}
+
+/// A printed question's tab sits at the right margin; the cue must stay on
+/// the paper instead of running off its edge.
+#[test]
+fn the_steps_cue_stays_on_the_paper() {
+    use smartnotes::model::{Note, Question, PAGE_W};
+    let mut n = Note::blank(991, "printed dots", smartnotes::theme::INK);
+    n.pages[0].back = Some(1);
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, 120.0, PAGE_W - 64.0, 400.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+        auto: false,
+    });
+    n.line_texts.insert(0, vec!["x^2 = 4".into()]);
+    n.set_line_states(0, vec![LineState::Premise]);
+    let mut d = desk_with_note(n);
+    d.app.look_at(Some(0));
+    d.wait(1.0);
+    let dots: Vec<_> = d
+        .app
+        .scene
+        .mid
+        .shapes
+        .iter()
+        .filter(|s| s.kind == 0 && s.a[2] == 5.0 && s.a[3] == 5.0 && s.b[0] == 2.5)
+        .collect();
+    assert_eq!(dots.len(), 3, "standard form, factors, roots");
+    for dot in dots {
+        assert!(dot.a[0] + dot.a[2] <= PAGE_W, "a dot ran off the paper: {:?}", dot.a);
+    }
+}
+
+#[test]
+fn typed_proportions_and_percent_claims_get_verdicts() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write(
+        "2:3 = x:6\nx = 4\nNext\n3:x = 4:8\nx = 6\nNext\na:3 = 4:6\na = 2\n25% of 80 = 20\n25% of 80 = 25\npercent change from 80 to 100 = 25%\npercent change from 80 to 100 = 20%",
+    );
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    for (para, want) in [
+        (0, LineState::Premise),
+        (1, LineState::Proven),
+        (3, LineState::Premise),
+        (4, LineState::Proven),
+        (6, LineState::Premise),
+        (7, LineState::Proven),
+        (8, LineState::Proven),
+    ] {
+        assert_eq!(
+            d.app.paragraph_state(0, para),
+            Some(want),
+            "paragraph {para} is checked"
+        );
+    }
+    for para in [9, 11] {
+        assert!(
+            matches!(
+                d.app.paragraph_state(0, para),
+                Some(LineState::Wrong { .. })
+            ),
+            "paragraph {para} is wrong"
+        );
+    }
+    assert_eq!(
+        d.app.paragraph_state(0, 10),
+        Some(LineState::Proven),
+        "the true percent change is green"
+    );
+}
+
+
+#[test]
+fn typed_percent_claim_gets_a_verdict() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("25% of 80 = 20");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert_eq!(d.app.paragraph_state(0, 0), Some(LineState::Proven));
+}
+
+#[test]
+fn typed_mixed_colon_fraction_proportion_gets_a_verdict() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2:3 = x/6\nx = 4");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    assert_eq!(d.app.paragraph_state(0, 0), Some(LineState::Premise));
+    assert_eq!(d.app.paragraph_state(0, 1), Some(LineState::Proven));
+}
+
+#[test]
+fn typed_two_name_proportions_stay_grey() {
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2:x = x:8\nNext\na:3 = b:6");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(1.0);
+    // A two-name proportion gets no mark at all, never green or red.
+    assert_eq!(d.app.paragraph_state(0, 0), None);
+    assert_eq!(d.app.paragraph_state(0, 2), None);
+}
+
 #[test]
 fn ink_revealed_by_scrolling_shows_without_an_edit() {
     use smartnotes::model::{Item, Note, Point};
@@ -9997,7 +11988,7 @@ fn ink_revealed_by_scrolling_shows_without_an_edit() {
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "near stroke is built at fit");
     assert!(!ink_near(&d.app, 1390.0, 1450.0), "far stroke starts culled");
-    d.app.scroll(0.0, -800.0);
+    d.app.scroll(600.0, 375.0, 0.0, -800.0);
     d.wait(1.0);
     assert!(ink_near(&d.app, 1390.0, 1450.0), "far stroke appears after scrolling, with no ink edit");
     assert_eq!(d.app.wake(), None, "settled again after the scroll");
@@ -10025,7 +12016,7 @@ fn ink_revealed_by_travel_shows_without_an_edit() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(973, "travel ink", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 1300.0, 600.0, 190.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     let mut item = Item::ink(
         vec![
             Point {
@@ -10057,7 +12048,7 @@ fn a_dangling_question_index_neither_panics_nor_loses_ink() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(974, "dangling", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     let mut lost = Item::ink(
         vec![
             Point {
@@ -10094,7 +12085,7 @@ fn loading_unassigns_a_dangling_question_but_keeps_the_ink() {
     let dir = folder("dangling-question");
     std::fs::create_dir_all(&dir).unwrap();
     let mut n = Note::blank(975, "dangling load", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     let mut item = Item::ink(
         vec![
             Point {
@@ -10143,7 +12134,7 @@ fn a_live_marker_shows_for_a_line_tail_outside_its_frame() {
     use smartnotes::model::{Item, Note, Point, Question};
     use smartnotes::theme::INK;
     let mut n = Note::blank(977, "tail marker", INK);
-    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+    n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     let mut item = Item::ink(
         vec![
             Point {
@@ -10181,7 +12172,7 @@ fn a_box_tail_uses_its_own_ink_and_not_the_next_box() {
     // Box 0 runs its ink far to the right; box 1 stays near the left and
     // far below, so its own extent cannot stand in for box 0's.
     for y in [20.0, 1100.0] {
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, y, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, y, 520.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
     }
     let mut far = Item::ink(vec![Point { x: 40.0, y: 100.0, r: 2.0 }, Point { x: 850.0, y: 110.0, r: 2.0 }], Nib::Ball, INK);
     far.question = Some(0);
@@ -10237,11 +12228,11 @@ fn ink_between_two_jumps_reappears() {
     let mut d = desk_with_note(n);
     assert!(ink_near(&d.app, 110.0, 160.0), "top stroke is built at fit");
     assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke starts culled");
-    d.app.scroll(0.0, -2600.0);
+    d.app.scroll(600.0, 375.0, 0.0, -2600.0);
     d.wait(1.0);
     assert!(ink_near(&d.app, 3190.0, 3240.0), "bottom stroke appears after the jump");
     assert!(!ink_near(&d.app, 1590.0, 1640.0), "middle stroke is not in view after the jump");
-    d.app.scroll(0.0, 1400.0);
+    d.app.scroll(600.0, 375.0, 0.0, 1400.0);
     d.wait(1.0);
     assert!(ink_near(&d.app, 1590.0, 1640.0), "middle stroke reappears when scrolled back to, with no edit");
     assert_eq!(d.app.wake(), None, "settled again after the jumps");
@@ -10278,7 +12269,7 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
             0 => {
                 let dx = (next() % 2401) as f32 - 1200.0;
                 let dy = (next() % 3201) as f32 - 1600.0;
-                d.app.scroll(dx, dy);
+                d.app.scroll(600.0, 375.0, dx, dy);
             }
             1 => {
                 let by = 0.55 + (next() % 140) as f32 / 100.0;
@@ -10286,18 +12277,19 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
             }
             _ => {
                 let dy = (next() % 801) as f32 - 400.0;
-                d.app.scroll(0.0, dy);
+                d.app.scroll(600.0, 375.0, 0.0, dy);
             }
         }
         d.wait(0.05);
         let cam = d.app.scene.camera;
-        let view = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom).grow(160.0);
+        let screen = smartnotes::draw::rect(-cam.x / cam.zoom, -cam.y / cam.zoom, d.app.w / cam.zoom, d.app.h / cam.zoom);
+        let max_overscan = screen.grow(320.0);
         let note = d.app.note().unwrap();
-        let expected = |marker: bool| -> Vec<usize> {
+        let in_box = |marker: bool, r: smartnotes::draw::Rect| -> Vec<usize> {
             note.items()
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&view))
+                .filter(|(_, s)| s.alive && matches!(&s.body, Body::Ink { nib, .. } if (*nib == Nib::Marker) == marker) && s.bounds.overlaps(&r))
                 .map(|(i, _)| i)
                 .collect()
         };
@@ -10321,8 +12313,24 @@ fn visible_ink_matches_the_view_after_random_camera_moves() {
             }
             seq
         };
-        assert_eq!(drawn(&d.app.scene.ink.shapes), expected(false), "step {step}: pen ink is exactly the view's strokes, in item order");
-        assert_eq!(drawn(&d.app.scene.marker.shapes), expected(true), "step {step}: marker ink is exactly the view's strokes, in item order");
+        for (label, shapes, marker) in [
+            ("pen", &d.app.scene.ink.shapes, false),
+            ("marker", &d.app.scene.marker.shapes, true),
+        ] {
+            let got = drawn(shapes);
+            assert!(
+                got.windows(2).all(|w| w[0] < w[1]),
+                "step {step}: {label} ink must stay in strictly ascending item order: {got:?}"
+            );
+            let visible = in_box(marker, screen);
+            let allowed = in_box(marker, max_overscan);
+            for id in &visible {
+                assert!(got.contains(id), "step {step}: {label} ink missing visible stroke {id} (got {got:?})");
+            }
+            for id in &got {
+                assert!(allowed.contains(id), "step {step}: {label} ink has out-of-overscan stroke {id} (allowed {allowed:?})");
+            }
+        }
     }
     assert_eq!(d.app.wake(), None, "settled after the camera moves");
 }
@@ -10340,7 +12348,7 @@ fn revealed_ink_draws_under_later_strokes_it_crosses() {
     let first = |app: &App, c: smartnotes::theme::Rgba| app.scene.ink.shapes.iter().position(|s| s.fill == c);
     assert!(first(&d.app, blue).is_some(), "the long stroke is built at fit");
     assert!(first(&d.app, red).is_none(), "the short stroke starts culled");
-    d.app.scroll(0.0, -800.0);
+    d.app.scroll(600.0, 375.0, 0.0, -800.0);
     d.wait(1.0);
     let r = first(&d.app, red).expect("the red stroke is revealed");
     let b = first(&d.app, blue).expect("the blue stroke is still built");
@@ -10686,6 +12694,9 @@ fn a_late_reply_does_not_wipe_a_newer_consent_card() {
     // Re-saving the same destination bumps the generation without
     // revoking anything, so the flight survives. The user closes the
     // tip, reopens it and asks again: a fresh consent card is up.
+    // A tap spends the layout it came from, so the line is tapped again
+    // only after a frame has laid it out.
+    d.wait(0.05);
     tap_live_line(&mut d, 0, 2);
     tap_live_line(&mut d, 0, 2);
     d.app.tap(Hit::ExplainOnline);
@@ -10749,7 +12760,6 @@ fn a_wrong_step_on_an_imported_worksheet_can_ask_online() {
         key_saved: true,
         key_from_environment: false,
     });
-    tap_live_line(&mut d, q, 2);
     assert!(d.app.shown_live_tip().is_some());
     let sink = HttpSink::new(Some("test-key-123"), Duration::from_secs(5));
     assert!(ask_online(&mut d, &sink));
@@ -10888,6 +12898,7 @@ fn division_note(
         formatted: false,
         premise: None,
         division: Some(scaffold),
+        auto: false,
     });
     for &(cell, text) in cells {
         let all_cells = scaffold.cells(frame);
@@ -10975,7 +12986,7 @@ fn bracket_cells() -> Vec<(smartnotes::scaffold::DivCell, &'static str)> {
 #[test]
 fn a_bracket_scaffold_proves_correct_long_division() {
     use smartnotes::math::DivKind;
-    let d = division_desk(DivKind::Bracket, &bracket_cells());
+    let mut d = division_desk(DivKind::Bracket, &bracket_cells());
     let n = d.app.note().unwrap();
     assert_eq!(n.lines(0).len(), 9, "header, quotient and three work steps: {:?}", n.lines(0));
     assert!(
@@ -10984,6 +12995,8 @@ fn a_bracket_scaffold_proves_correct_long_division() {
         n.line_states()[&0]
     );
     assert!(n.lines(0).iter().all(|l| l.state == State::Right));
+    // The solved box closes with an animation; idle comes after it.
+    d.wait(1.5);
     assert_eq!(d.app.wake(), None, "settled idle");
 }
 
@@ -11006,7 +13019,6 @@ fn a_bracket_scaffold_marks_a_wrong_product_red_at_its_row() {
     );
     assert!(n.line_states()[&0].iter().enumerate().all(|(i, s)| i == 7 || *s == LineState::LongDivision));
     assert_eq!(n.lines(0)[7].state, State::Wrong);
-    tap_live_line(&mut d, 0, 7);
     let tip = d.app.shown_live_tip().expect("the red tip opens");
     assert!(tip.contains("the product is 35, not 34"), "{tip}");
     d.wait(1.0);
@@ -11863,6 +13875,7 @@ fn a_box_scrolled_off_the_page_keeps_its_state_after_an_edit() {
                 formatted: false,
                 premise: None,
                 division: None,
+                auto: false,
             });
         }
         // The far box already holds a stroke.
@@ -12144,4 +14157,768 @@ fn a_renamed_note_moves_in_the_name_order() {
     // A rename shows in the order without an ink edit.
     d.app.notes[2].name = "aaa".into();
     assert_eq!(d.app.shown(), [2, 0, 1], "the kept name follows the note");
+}
+
+#[test]
+fn live_stroke_redraw_cost_does_not_grow_with_length() {
+    fn redraw(n: usize) -> f64 {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        app.frame(0.0);
+        let mut t = 1.0;
+        let mut p = Pointer { id: 1, kind: Kind::Pen, phase: Phase::Down, x: 100.0, y: 300.0, pressure: 0.5, time: t };
+        app.pointer(&p);
+        for i in 1..n {
+            t += 0.002;
+            p.time = t;
+            p.phase = Phase::Move;
+            p.x = 100.0 + (i % 500) as f32 * 2.0;
+            p.y = 300.0 + (i / 500) as f32 * 16.0;
+            app.pointer(&p);
+        }
+        app.frame(t + 0.001);
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            app.frame(t + 0.002);
+            times.push(start.elapsed().as_secs_f64());
+        }
+        times.sort_by(f64::total_cmp);
+        times[times.len() / 2]
+    }
+    // The deterministic `built <= 2` unit test is the primary proof. This
+    // guards the frame path too, with a wide margin for a loaded CI host.
+    let small = redraw(200);
+    let large = redraw(50_000);
+    assert!(
+        large < small * 4.0 + 0.0005,
+        "a live redraw grew with the stroke: 200 points {:.3} ms, 50000 points {:.3} ms",
+        small * 1e3,
+        large * 1e3
+    );
+}
+
+// ---- a reader the copy came with, with nothing to download ----
+
+#[test]
+fn a_shell_without_downloads_can_still_turn_its_reader_off_and_on() {
+    use smartnotes::settings::Topic;
+    let good = || vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")];
+    let mut d = checked_step_desk(good());
+    d.app.set_reader_installed(true);
+    assert!(d.app.reader_active());
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.5);
+    let offered = |d: &Desk, hit: Hit| d.app.place(hit).is_some();
+    assert!(!offered(&d, Hit::ReaderDownload), "there is nothing to download from");
+    assert!(!offered(&d, Hit::Sure(Sure::DeleteReader)), "or to delete and fetch again");
+    let _ = std::mem::take(&mut d.app.asks);
+    d.press(Hit::ReaderDisable);
+    assert_eq!(d.app.asks, [Ask::ReaderEnabled(false)]);
+    assert!(!d.app.shelf.prefs.reader_on);
+
+    // Back on the note: grey, nothing sent, and the app comes to rest.
+    d.press(Hit::Home);
+    d.app.set_read_pause(0.1);
+    d.wait(3.0);
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable));
+    assert!(d.app.take_reader_batch().is_none(), "no batch leaves while reading is off");
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Unavailable), "asking did not turn it back on");
+    assert_eq!(d.app.wake(), None);
+
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.5);
+    d.press(Hit::ReaderEnable);
+    d.press(Hit::Home);
+    d.wait(1.5);
+    let batch = d.app.take_reader_batch().expect("the question is read again");
+    assert!(d.app.finish_reader_batch(batch.id, good()));
+    assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Check));
+}
+
+#[test]
+fn a_reader_turned_off_stays_off_when_the_shell_reports_it_again() {
+    let mut d = Desk::new();
+    d.app.shelf.prefs.reader_on = false;
+    d.app.reader_available();
+    assert_eq!(d.app.reader_download, ReaderDownload::Disabled);
+    assert!(!d.app.reader_active());
+    d.app.enable_reader();
+    assert!(d.app.reader_active());
+}
+
+#[test]
+fn a_notice_to_an_app_at_rest_stays_long_enough_to_read() {
+    let mut d = Desk::new();
+    d.wait(1.0);
+    assert_eq!(d.app.wake(), None);
+    // A minute in the save picker, with no frames drawn.
+    d.t += 60.0;
+    d.app.export_saved();
+    d.wait(2.0);
+    assert_eq!(d.app.shown_toast(), Some("Saved"));
+    d.wait(1.0);
+    assert_eq!(d.app.shown_toast(), None);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn a_narrow_strip_keeps_its_controls_on_screen() {
+    // The settings strip is laid out for a tablet's width; a phone-narrow
+    // window squeezes it rather than drawing controls past the screen.
+    // Words and Question are not checked: their right-hand controls share
+    // a Hit with ones to their left, so place() cannot single them out.
+    for w in [320.0, 360.0, 400.0] {
+        let mut d = Desk::of(App::new(w, 640.0, 2.0), |a| a.new_note());
+        // Half the widest each control gets: a narrow strip's are smaller.
+        let inside = |d: &Desk, h: Hit, half: f32| {
+            let [x, _] = d.find(h);
+            assert!(x - half >= 0.0 && x + half <= w, "{h:?} at {x} is off a {w}-wide screen");
+        };
+        inside(&d, Hit::Menu(Menu::Pen), 19.0);
+        d.press(Hit::Tool(Tool::Marker));
+        inside(&d, Hit::Marker(smartnotes::theme::MARKERS.len() as u8 - 1), 18.5);
+        d.press(Hit::Tool(Tool::Shape));
+        inside(&d, Hit::Menu(Menu::Pen), 23.0);
+    }
+}
+
+#[test]
+fn narrow_window_look_at_and_pen_menu_stay_finite_and_on_screen() {
+    // Regression for #292 and look_at negative zoom on small windows.
+    let mut d = Desk::of(App::new(280.0, 300.0, 2.0), |a| a.new_note());
+    assert!(d.app.scene.camera.zoom.is_finite() && d.app.scene.camera.zoom >= 0.1);
+    assert!(d.app.scene.camera.x.is_finite() && d.app.scene.camera.y.is_finite());
+
+    let before_zoom = d.app.scene.camera.zoom;
+    d.app.zoom(140.0, 150.0, 0.0);
+    d.app.zoom(140.0, 150.0, -1.5);
+    d.wait(0.1);
+    assert_eq!(d.app.scene.camera.zoom, before_zoom, "non-positive zoom factors are ignored");
+
+    // Open the pen menu at phone-narrow width: every swatch and nib control must sit inside 0..280.
+    d.press(Hit::Menu(Menu::Pen));
+    for nib in [Nib::Ball, Nib::Fountain, Nib::Brush] {
+        let [x, y] = d.find(Hit::Nib(nib));
+        assert!((0.0..=280.0).contains(&x) && (0.0..=300.0).contains(&y), "nib {nib:?} out of bounds: ({x}, {y})");
+    }
+    let [x, y] = d.find(Hit::Menu(Menu::Colors));
+    assert!((0.0..=280.0).contains(&x) && (0.0..=300.0).contains(&y), "color wheel trigger out of bounds: ({x}, {y})");
+}
+
+#[test]
+fn small_pan_within_overscan_reuses_ink_buffer() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [300.0, 300.0], [500.0, 320.0]);
+    d.wait(0.5);
+    let rev0 = d.app.scene.ink_rev;
+    // Small pan stays well inside the 160-unit overscan band.
+    d.app.scroll(600.0, 375.0, 0.0, -30.0);
+    d.wait(0.1);
+    assert_eq!(d.app.scene.ink_rev, rev0, "small pan within overscan should not rebuild scene.ink");
+    // Large pan outside the overscan band must rebuild.
+    d.app.scroll(600.0, 375.0, 0.0, -900.0);
+    d.wait(0.1);
+    assert!(d.app.scene.ink_rev > rev0, "pan past overscan must rebuild scene.ink");
+}
+
+#[test]
+fn undo_back_and_leave_cancel_active_gestures_without_panicking() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [520.0, 300.0]);
+    d.wait(2.0);
+    assert_eq!(d.ink(), 1);
+    // Select with lasso and start dragging (Live::Grab), then undo mid-drag.
+    d.press(Hit::Tool(Tool::Lasso));
+    d.path(Kind::Pen, &[[360.0, 260.0], [560.0, 260.0], [560.0, 340.0], [360.0, 340.0], [360.0, 260.0]]);
+    d.send(1, Kind::Pen, Phase::Down, 450.0, 300.0);
+    d.send(1, Kind::Pen, Phase::Move, 500.0, 340.0);
+    // Mid-grab undo must cancel the drag cleanly and undo the stroke without panicking.
+    d.app.undo();
+    d.send(1, Kind::Pen, Phase::Move, 540.0, 360.0);
+    d.send(1, Kind::Pen, Phase::Up, 540.0, 360.0);
+    d.wait(2.0);
+    assert_eq!(d.ink(), 0);
+
+    // Mid-stroke Back cancels the active stroke instead of leaving the note.
+    d.press(Hit::Tool(Tool::Pen));
+    d.send(1, Kind::Pen, Phase::Down, 400.0, 300.0);
+    d.send(1, Kind::Pen, Phase::Move, 480.0, 320.0);
+    assert!(d.app.back(), "Back consumes the active stroke");
+    assert!(d.app.note().is_some(), "note stays open when Back cancels an active stroke");
+    d.send(1, Kind::Pen, Phase::Up, 480.0, 320.0);
+    d.wait(0.2);
+    assert_eq!(d.ink(), 0);
+}
+
+#[test]
+fn clearing_a_text_box_restores_original_text_on_undo_and_undo_closes_typing() {
+    let mut d = Desk::new();
+    d.press(Hit::Tool(Tool::Words));
+    d.tap(420.0, 300.0);
+    d.write("2x + 3 = 7");
+    d.app.key('\n');
+    // Finish typing with Escape.
+    d.app.key('\u{1b}');
+    d.wait(0.2);
+    assert_eq!(d.words(), vec!["2x + 3 = 7\n"]);
+
+    // Re-open the box, clear all characters, and finish -> box disappears, Undo must restore original text!
+    d.tap(430.0, 310.0);
+    for _ in 0..20 {
+        d.app.key('\u{8}');
+    }
+    d.app.key('\u{1b}');
+    d.wait(0.2);
+    assert!(d.words().is_empty(), "cleared text box is removed");
+    d.app.undo();
+    d.wait(0.2);
+    assert_eq!(d.words(), vec!["2x + 3 = 7\n"], "undo after clearing restores original text");
+
+    // Re-open the box, edit, finish, then re-open and Undo (which swaps the box back): typing must close cleanly.
+    d.tap(430.0, 310.0);
+    d.write("x = 2");
+    d.app.key('\u{1b}');
+    d.wait(0.2);
+    d.tap(430.0, 310.0);
+    assert!(d.app.is_typing(), "typing is active");
+    d.app.undo();
+    d.wait(0.2);
+    assert!(!d.app.is_typing(), "undo that mutates the open words box closes typing cleanly");
+    assert_eq!(d.words(), vec!["2x + 3 = 7\n"]);
+}
+
+#[test]
+fn insert_space_preserves_later_premises_and_arrange_keeps_cross_page_strokes() {
+    use smartnotes::model::{Item, Note, Page, PageText, Point, Question, SpanText, PAGE_GAP, PAGE_H};
+    use smartnotes::theme::INK;
+    let page_step = PAGE_H + PAGE_GAP;
+
+    // 1. insert_space overflowing pages updates later questions' premise page/region/fingerprint
+    //    and moves loose items in the 1500..1514 bottom band to the next page.
+    let mut n = Note::blank(501, "premise shift", INK);
+    n.pages.push(Page::default());
+    n.pages[1].back = Some(77);
+    n.pages[1].text = Some(PageText {
+        spans: vec![SpanText {
+            text: "2x + 1 = 9".into(),
+            region: smartnotes::draw::rect(60.0, 120.0, 200.0, 32.0),
+        }],
+        fingerprint: 0x1234_5678,
+    });
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, 1200.0, 600.0, 260.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+        auto: false,
+    });
+    n.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, page_step + 100.0, 600.0, 260.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+        auto: false,
+    });
+    n.set_premise(1, 0).expect("set premise on page 1");
+    assert!(n.valid_premise(1).is_some());
+    // Loose item sitting at y = 1480 (so after +30 shift it lands at 1510, in 1500..1514).
+    let loose_id = n.place(Item::ink(
+        vec![Point { x: 100.0, y: 1480.0, r: 2.0 }, Point { x: 200.0, y: 1480.0, r: 2.0 }],
+        Nib::Ball,
+        INK,
+    ));
+    let pages_before = n.pages.len();
+    n.insert_space(0, 1100.0, 300.0, None, false);
+    assert!(n.pages.len() > pages_before, "overflow inserted a page");
+    assert!(n.valid_premise(1).is_some(), "premise on shifted later page must remain valid");
+    assert!(n.items()[loose_id].bounds.y >= page_step, "loose item moved cleanly to the next page, not stranded in gap");
+
+    // 2. arrange keeps cross-page question strokes attached when both pages move together.
+    let mut m = Note::blank(502, "cross page", INK);
+    m.pages.push(Page::default());
+    m.pages.push(Page::default());
+    m.questions.push(Question {
+        frame: smartnotes::draw::rect(40.0, page_step + 1200.0, 600.0, 500.0),
+        alive: true,
+        script: None,
+        completed: false,
+        formatted: false,
+        premise: None,
+        division: None,
+        auto: false,
+    });
+    let mut cross = Item::ink(
+        vec![Point { x: 100.0, y: 2.0 * page_step + 80.0, r: 2.0 }, Point { x: 200.0, y: 2.0 * page_step + 80.0, r: 2.0 }],
+        Nib::Ball,
+        INK,
+    );
+    cross.question = Some(0);
+    let cid = m.place(cross);
+    // Drop page 0: pages 1 and 2 both shift up by 1 page.
+    m.arrange(&[Some(1), Some(2)]);
+    assert_eq!(m.items()[cid].question, Some(0), "cross-page stroke stays attached to its question");
+}
+
+#[test]
+fn empty_trash_from_settings_never_bypasses_pin_or_panics_on_resume() {
+    use smartnotes::model::Note;
+    use smartnotes::settings::Topic;
+    use smartnotes::theme::INK;
+
+    // Case 1: [trashed, live unlocked, PIN-locked]. Opening settings from live note (index 1)
+    // and emptying trash removes index 0, shifting PIN-locked note into index 1.
+    // Back must return to the original live note, NEVER the PIN-locked note.
+    let dir = folder("came-pin-bypass");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.notes.clear();
+    let mut n0 = Note::blank(10, "trashed", INK);
+    n0.trashed = Some(1);
+    let n1 = Note::blank(11, "live-unlocked", INK);
+    let n2 = Note::blank(12, "secret-locked", INK);
+    app.notes.extend([n0, n1, n2]);
+    let mut d = Desk::of(app, |_| {});
+    d.app.tap(Hit::LockNote(2));
+    d.write("12341234");
+    assert!(d.app.shelf.prefs.pin.is_some() && d.app.notes[2].locked);
+    d.app.open(1);
+    assert_eq!(d.app.note().unwrap().id, 11);
+    d.app.tap(Hit::Settings(Topic::Ai));
+    assert_eq!(d.app.screen, Screen::Settings);
+    d.app.tap(Hit::Settings(Topic::Backup));
+    d.app.tap(Hit::EmptyTrash);
+    assert_eq!(d.app.notes.len(), 2);
+    // Returning from Settings must open note 11 (now at index 0), never locked note 12 (now at index 1).
+    assert!(d.app.back());
+    assert_eq!(d.app.note().map(|n| n.id), Some(11), "must return to the original unlocked note, never the shifted locked note");
+
+    // Case 2: [trashed, live]. Emptying trash shrinks notes.len() to 1; show() must not panic OOB.
+    d.app.notes.clear();
+    let mut t0 = Note::blank(20, "trashed2", INK);
+    t0.trashed = Some(1);
+    let live = Note::blank(21, "live2", INK);
+    d.app.notes.extend([t0, live]);
+    d.app.open(1);
+    d.app.tap(Hit::Settings(Topic::Backup));
+    d.app.tap(Hit::EmptyTrash);
+    assert_eq!(d.app.notes.len(), 1);
+    d.app.hide();
+    d.app.show();
+    assert!(d.app.back());
+    assert_eq!(d.app.note().map(|n| n.id), Some(21));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_explainer_save_is_refused_while_first_save_is_pending() {
+    use smartnotes::app::Ask;
+    use smartnotes::settings::Topic;
+
+    let dir = folder("explainer-concurrent-save");
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://a.example.com".into(),
+        model: "model-a".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+
+    // Save #1: change URL to B (sets explainer_pending and explainer_before = A).
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://b.example.com");
+    d.app.key('\n');
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let asks1 = std::mem::take(&mut d.app.asks);
+    assert!(asks1.iter().any(|a| matches!(a, Ask::ExplainerSave(_))), "first save is queued");
+
+    // Save #2 while Save #1 is still in flight: must be refused without overwriting explainer_before.
+    d.app.tap(Hit::ExplainerEndpoint);
+    for _ in 0..40 {
+        d.app.key('\u{8}');
+    }
+    d.write("https://c.example.com");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerKey);
+    d.write("secret-k2");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerSaveSettings);
+    d.app.tap(Hit::ExplainerRemoveKey);
+    let asks2 = std::mem::take(&mut d.app.asks);
+    assert!(
+        !asks2.iter().any(|a| matches!(a, Ask::ExplainerSave(_))),
+        "second save/remove while first is pending must be refused"
+    );
+
+    // When Save #1 fails, core rolls back cleanly to A (never unconfirmed B or C).
+    d.app.explainer_saved(false);
+    assert_eq!(d.app.explainer_settings().base_url, "https://a.example.com");
+    assert!(d.app.explainer_settings().key_saved);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palm_cancel_pointer_does_not_abort_active_stylus_stroke() {
+    let mut d = Desk::new();
+    let before = d.ink();
+
+    // Stylus (id=0) starts writing.
+    d.send(0, Kind::Pen, Phase::Down, 300.0, 300.0);
+    d.send(0, Kind::Pen, Phase::Move, 360.0, 310.0);
+    // Palm (id=1) touches down and Android sends FLAG_CANCELED for pointer 1 only.
+    d.send(1, Kind::Finger, Phase::Down, 500.0, 500.0);
+    d.send(1, Kind::Finger, Phase::Cancel, 500.0, 500.0);
+    // Stylus finishes the stroke.
+    d.send(0, Kind::Pen, Phase::Move, 440.0, 320.0);
+    d.send(0, Kind::Pen, Phase::Up, 440.0, 320.0);
+    d.app.frame(d.t);
+
+    assert_eq!(d.ink(), before + 1, "cancelling a palm pointer must not cancel the active stylus stroke");
+}
+
+#[test]
+fn cyclic_folders_and_overflow_trashed_timestamp_never_hang_or_delete() {
+    use smartnotes::model::Note;
+    use smartnotes::store::{self, Folder, Shelf};
+    use smartnotes::theme::INK;
+    let dir = folder("cyclic-folders-sweep");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shelf = Shelf::default();
+    shelf.prefs.keep = 30;
+    shelf.folders.push(Folder { id: 1, name: "Root".into(), color: INK, parent: None });
+    shelf.folders.push(Folder { id: 1, name: "Loop".into(), color: INK, parent: Some(1) });
+    let mut n = Note::blank(5, "corrupt-trash-ts", INK);
+    n.trashed = Some(u64::MAX);
+    store::save_shelf(&dir, &shelf).unwrap();
+    store::save_note(&dir, &n).unwrap();
+
+    // Load must not panic or destroy the note with trashed = u64::MAX.
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(app.notes.len(), 1, "overflowing trashed timestamp must not delete the note");
+    // Even if duplicate cyclic folders are injected into shelf in memory, rendering library must terminate.
+    app.shelf.folders.push(Folder { id: 1, name: "LoopInMem".into(), color: INK, parent: Some(1) });
+    app.frame(0.1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_picture_and_shared_clip_survive_note_or_clip_deletion() {
+    use smartnotes::model::{Body, Clip, Item, Note};
+    use smartnotes::store;
+    use smartnotes::theme::INK;
+
+    let dir = folder("clipboard-and-shared-clip");
+    let mut app = App::load(1200.0, 750.0, 2.0, &dir);
+    app.notes.clear();
+
+    // Create note A with picture 70 and clip 80, save both files on disk.
+    let mut a = Note::blank(1, "A", INK);
+    a.items_mut().push(Item::new(Body::Picture(70), smartnotes::draw::rect(100.0, 100.0, 120.0, 120.0)));
+    a.clips.push(Clip { id: 80, seconds: 3 });
+    let mut b = Note::blank(2, "B", INK);
+    b.clips.push(Clip { id: 80, seconds: 3 });
+    store::save_note(&dir, &a).unwrap();
+    store::save_note(&dir, &b).unwrap();
+    let bmp = store::Bitmap { w: 2, h: 2, rgba: vec![200; 16] };
+    store::save_picture(&dir, 70, &bmp).unwrap();
+    std::fs::write(dir.join("clip-80.m4a"), b"audio-bytes").unwrap();
+    std::fs::write(dir.join("clip-80.m4a.new"), b"audio-temp").unwrap();
+    app.notes.extend([a, b]);
+
+    // Copy picture 70 from note A to clipboard, then trash & permanently destroy note A.
+    app.open(0);
+    app.frame(0.1);
+    app.tap(Hit::SelectAll);
+    app.tap(Hit::Copy);
+    app.go_home();
+    app.notes[0].trashed = Some(1);
+    app.tap(Hit::EmptyTrash);
+    assert!(store::asset(&dir, 70).exists(), "clipboard picture must survive deletion of source note");
+    assert!(dir.join("clip-80.m4a").exists(), "shared clip must survive deletion of note A");
+
+    // Dropping clip 80 from remaining note B removes both clip-80.m4a and clip-80.m4a.new.
+    app.open(0);
+    app.tap(Hit::DropClipSure(0, 0));
+    assert!(!dir.join("clip-80.m4a").exists());
+    assert!(!dir.join("clip-80.m4a.new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_zoom_preserves_zoom_and_shows_unlock_button() {
+    use smartnotes::settings::Set;
+    let mut d = Desk::new();
+    d.app.zoom(500.0, 300.0, 1.6);
+    d.wait(0.1);
+    let locked_z = d.app.scene.camera.zoom;
+    assert!(locked_z > 1.2);
+    assert!(d.app.place(Hit::Set(Set::Still)).is_none(), "no lock icon while unlocked");
+
+    d.app.tap(Hit::Set(Set::Still));
+    d.wait(0.1);
+    assert!(d.app.shelf.prefs.still);
+    assert!(d.app.place(Hit::Set(Set::Still)).is_some(), "top bar shows lock icon when zoom is locked");
+
+    // Manual zoom, go_page, and look_at must preserve zoom when locked.
+    d.app.zoom(500.0, 300.0, 0.5);
+    assert!((d.app.scene.camera.zoom - locked_z).abs() < 1e-4);
+    d.app.look_at(Some(0));
+    d.wait(0.6);
+    assert!((d.app.scene.camera.zoom - locked_z).abs() < 1e-4);
+    d.app.look_at(None);
+    d.wait(0.6);
+    assert!((d.app.scene.camera.zoom - locked_z).abs() < 1e-4);
+
+    // Tapping the top-bar lock button unlocks zoom again.
+    d.press(Hit::Set(Set::Still));
+    d.wait(0.1);
+    assert!(!d.app.shelf.prefs.still);
+    assert!(d.app.place(Hit::Set(Set::Still)).is_none());
+    d.app.zoom(500.0, 300.0, 0.8);
+    d.wait(0.1);
+    assert!(d.app.scene.camera.zoom < locked_z * 0.9);
+}
+
+#[test]
+fn horizontal_two_finger_zoom_starts_immediately_over_a_live_step() {
+    let mut d = wrong_step_desk();
+    let c = step_screen(&d, 2);
+    let z0 = d.app.scene.camera.zoom;
+    // Finger 0 lands on the live step, finger 1 beside it; moving horizontally
+    // zooms immediately without waiting for an 18px single-finger drag threshold.
+    pinch(&mut d, [c[0] - 20.0, c[1]], [c[0] - 80.0, c[1]], [c[0] + 20.0, c[1]], [c[0] + 80.0, c[1]], 6, 0.0);
+    assert!(d.app.scene.camera.zoom > z0 * 1.25, "two-finger zoom started cleanly over LiveStep");
+}
+
+#[test]
+fn forgiving_step_spread_opens_tip_even_beside_short_equation() {
+    let mut d = wrong_step_desk();
+    dismiss_step_tip(&mut d, 2);
+    let c = step_screen(&d, 2);
+    // Slightly diagonal spread positioned to the right of the equation inside the question frame.
+    let x = c[0] + 180.0;
+    pinch(&mut d, [x - 5.0, c[1] - 20.0], [x - 15.0, c[1] - 75.0], [x + 5.0, c[1] + 20.0], [x + 15.0, c[1] + 75.0], 6, 0.0);
+    assert!(d.app.shown_live_tip().is_some(), "diagonal spread in question band opens the step tip");
+}
+
+#[test]
+fn wrong_step_auto_opens_local_explanation_and_respects_dismissal() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    // Local explanation auto-opens with no tap and no network call.
+    assert!(d.app.shown_live_tip().unwrap().contains("Doesn't match for x = 5"));
+    assert!(d.app.explain_consent().is_none());
+    // Dismissing via pinch keeps it closed across a re-read of the same mistake.
+    dismiss_step_tip(&mut d, 2);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+    d.app.read_due(&mut reader);
+    assert_eq!(d.app.shown_live_tip(), None);
+}
+
+#[test]
+fn wrong_step_has_no_consent_card_and_drags_equation_then_answer_then_closes() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    // No consent card or "Explain online" button on wrong math steps.
+    assert!(d.app.shown_live_tip().is_some());
+    assert!(d.app.explain_consent().is_none());
+    assert_eq!(d.app.place(Hit::ExplainOnline), None);
+    // Starts at Issue level (corrected equation hidden until dragged down).
+    assert_eq!(d.app.place(Hit::LiveTipGhost(0, 1)), None);
+    // Drag down on the wrong step -> expands to show corrected equation `2x=8`.
+    let step = step_screen(&d, 1);
+    d.send(1, Kind::Finger, Phase::Down, step[0], step[1]);
+    d.send(1, Kind::Finger, Phase::Move, step[0], step[1] + 44.0);
+    d.send(1, Kind::Finger, Phase::Up, step[0], step[1] + 44.0);
+    d.wait(0.3);
+    assert!(d.app.explain_consent().is_none());
+    assert!(d.app.place(Hit::LiveTipGhost(0, 1)).is_some(), "corrected equation row revealed");
+    assert_eq!(d.app.shown_live_equation(), Some("2x=8"));
+    assert_eq!(d.app.shown_live_answer(), None);
+    // Drag down on the corrected equation row -> reveals final answer `x = 4`.
+    let ghost = d.find(Hit::LiveTipGhost(0, 1));
+    d.send(1, Kind::Finger, Phase::Down, ghost[0], ghost[1]);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] + 44.0);
+    d.send(1, Kind::Finger, Phase::Up, ghost[0], ghost[1] + 44.0);
+    d.wait(0.3);
+    assert_eq!(d.app.shown_live_answer(), Some("x = 4"));
+    // Drag up easily closes the tip (from the equation row itself).
+    let ghost = d.find(Hit::LiveTipGhost(0, 1));
+    d.send(1, Kind::Finger, Phase::Down, ghost[0], ghost[1]);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 44.0);
+    d.send(1, Kind::Finger, Phase::Up, ghost[0], ghost[1] - 44.0);
+    d.wait(0.4);
+    assert_eq!(d.app.shown_live_tip(), None);
+}
+
+#[test]
+fn freeform_blocks_reflexive_tautologies_and_keeps_contradiction_chains() {
+    let mut cache = smartnotes::check::CheckCache::new();
+    for tautology in ["6=6", "0=0", "x=x"] {
+        let (states, _) =
+            smartnotes::check::check_freeform_with_cache_and_deps(&["2x+6=14", tautology], &mut cache);
+        assert_eq!(states.lines[0], LineState::Premise);
+        assert!(
+            matches!(states.lines[1], LineState::Wrong { .. }),
+            "reflexive tautology {tautology} after 2x+6=14 must be Wrong, got {:?}",
+            states.lines
+        );
+    }
+    let (contra, _) =
+        smartnotes::check::check_freeform_with_cache_and_deps(&["x+1=x", "1=0", "0=1"], &mut cache);
+    assert_eq!(contra.lines, vec![LineState::Premise, LineState::Proven, LineState::Proven]);
+}
+
+#[test]
+fn invisible_auto_region_stays_hidden_from_worksheet_header_and_helper_ui() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // Write ink on a blank note to create an invisible auto freeform region.
+    let (a, b) = (screen(&d, 160.0, 140.0), screen(&d, 320.0, 180.0));
+    d.path(Kind::Pen, &[a, b]);
+    d.wait(0.2);
+
+    let n = d.app.note().unwrap();
+    assert_eq!(n.questions.len(), 1);
+    assert!(n.questions[0].auto);
+    assert!(!n.worksheet(), "blank note with auto region is not a worksheet");
+    assert_eq!(n.number(0), 0, "invisible auto region has no visible question number");
+    assert_eq!(
+        d.app.place(Hit::Question(0)),
+        None,
+        "header bar must not show a question chip for an invisible auto region"
+    );
+
+    // Spark menu must not list the invisible auto region as "Question 1".
+    d.press(Hit::Menu(Menu::Ai));
+    assert_eq!(d.app.place(Hit::Question(0)), None);
+    d.press(Hit::Menu(Menu::Ai));
+
+    // Adding a manual box on page 2 gives it visible number 1 (not 2).
+    if let Screen::Note(i) = d.app.screen {
+        let manual = d.app.notes[i]
+            .frame(smartnotes::draw::rect(80.0, smartnotes::model::STRIDE + 80.0, 400.0, 300.0))
+            .expect("manual box on page 2");
+        assert_eq!(d.app.notes[i].number(manual), 1);
+        assert!(d.app.notes[i].worksheet());
+    }
+}
+
+#[test]
+fn freeform_multi_block_feedback_stays_isolated_per_column() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    let draw_at = |d: &mut Desk, x: f32, y: f32, w: f32| {
+        let (a, b) = (screen(d, x, y), screen(d, x + w, y + 44.0));
+        d.path(Kind::Pen, &[a, b]);
+    };
+    draw_at(&mut d, 140.0, 140.0, 200.0); // idx 0: left  2x+6=14
+    draw_at(&mut d, 520.0, 140.0, 200.0); // idx 1: right 3x-1=8
+    draw_at(&mut d, 140.0, 220.0, 160.0); // idx 2: left  2x=8 (sits before idx 3 globally!)
+    draw_at(&mut d, 520.0, 220.0, 160.0); // idx 3: right 3x=10 (wrong vs right column's 3x-1=8)
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("four lines reach the reader");
+    assert_eq!(batch.freeform_blocks.as_deref(), Some(&[0, 1, 0, 1][..]));
+    assert!(d.app.finish_reader_batch(
+        batch.id,
+        vec![
+            strong_read("2x+6=14"),
+            strong_read("3x-1=8"),
+            strong_read("2x=8"),
+            strong_read("3x=10"),
+        ],
+    ));
+    d.wait(0.4);
+    // The auto-opened feedback for right-column idx 3 must derive its repair
+    // from right-column idx 1 (`3x-1=8` -> `3x=9`), NOT left-column idx 2 (`2x=8`).
+    assert!(d.app.shown_live_tip().is_some());
+    assert_eq!(d.app.live_tip_answer(), Some("3x=9"));
+}
+
+#[test]
+fn tip_drag_up_dismiss_never_pans_or_flings_canvas() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    assert!(d.app.shown_live_tip().is_some());
+
+    // Drag down on wrong step to reveal corrected equation, then settle camera.
+    let step = step_screen(&d, 1);
+    d.send(1, Kind::Finger, Phase::Down, step[0], step[1]);
+    d.send(1, Kind::Finger, Phase::Move, step[0], step[1] + 44.0);
+    d.send(1, Kind::Finger, Phase::Up, step[0], step[1] + 44.0);
+    d.wait(0.5);
+    let cam_before = d.app.scene.camera;
+
+    // Drag up past the close threshold (-22px) and keep moving up -100px across
+    // multiple events before lifting: must close the tip with zero pan or fling.
+    let ghost = d.find(Hit::LiveTipGhost(0, 1));
+    d.send(1, Kind::Finger, Phase::Down, ghost[0], ghost[1]);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 20.0);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 32.0);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 72.0);
+    d.send(1, Kind::Finger, Phase::Move, ghost[0], ghost[1] - 120.0);
+    d.send(1, Kind::Finger, Phase::Up, ghost[0], ghost[1] - 120.0);
+    d.wait(0.6);
+    assert_eq!(d.app.shown_live_tip(), None);
+    let cam_after = d.app.scene.camera;
+    assert!(
+        (cam_after.x - cam_before.x).abs() < 0.5 && (cam_after.y - cam_before.y).abs() < 0.5,
+        "drag-up dismiss must not pan or fling canvas: before={cam_before:?} after={cam_after:?}"
+    );
+}
+
+#[test]
+fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    let before = d.app.note().unwrap().live_items().count();
+    // Switch active tool to Lasso; hardware stylus eraser must still erase ink
+    // when starting directly on a checked Hit::LiveStep.
+    d.press(Hit::Tool(Tool::Lasso));
+    let step = step_screen(&d, 1);
+    d.send(1, Kind::Eraser, Phase::Down, step[0], step[1]);
+    d.send(1, Kind::Eraser, Phase::Move, step[0] + 40.0, step[1]);
+    d.send(1, Kind::Eraser, Phase::Move, step[0] - 40.0, step[1]);
+    d.send(1, Kind::Eraser, Phase::Up, step[0] - 40.0, step[1]);
+    d.wait(0.2);
+    let after = d.app.note().unwrap().live_items().count();
+    assert!(
+        after < before,
+        "hardware Kind::Eraser over Hit::LiveStep under Tool::Lasso must erase ink ({before} -> {after})"
+    );
 }

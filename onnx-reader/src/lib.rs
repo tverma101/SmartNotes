@@ -127,11 +127,16 @@ unsafe impl Sync for Library {}
 
 static LOADED: Mutex<Option<Vec<Library>>> = Mutex::new(None);
 
+fn dladdr_ok(rc: c_int, fname: *const c_char) -> bool {
+    rc != 0 && !fname.is_null()
+}
+
 fn sibling_library() -> Option<String> {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "linux"))]
     unsafe {
         let mut info = DlInfo { fname: std::ptr::null(), fbase: std::ptr::null_mut(), sname: std::ptr::null(), saddr: std::ptr::null_mut() };
-        if dladdr(sibling_library as *const c_void, &mut info) != 0 || info.fname.is_null() {
+        // POSIX/Darwin/glibc/Bionic dladdr returns non-zero on success and 0 on failure.
+        if !dladdr_ok(dladdr(sibling_library as *const c_void, &mut info), info.fname) {
             return None;
         }
         let path = CStr::from_ptr(info.fname).to_string_lossy().into_owned();
@@ -280,29 +285,37 @@ fn validated_count(elem: c_int, dims: &[i64], element_count: usize, want: usize)
 }
 
 /// Releases tracked `OrtValue` pointers on every exit path, including
-/// FFI error returns that bypass the manual release loops.
+/// FFI error returns that bypass the manual release loops. Uses a fixed
+/// stack array (32 slots >= 19 inputs + 9 outputs) to avoid per-step heap
+/// allocations.
 struct ReleaseGuard {
     api: *const c_void,
-    ptrs: Vec<*mut c_void>,
+    ptrs: [*mut c_void; 32],
+    len: usize,
 }
 
 impl ReleaseGuard {
     fn new(api: *const c_void) -> ReleaseGuard {
-        ReleaseGuard { api, ptrs: Vec::new() }
+        ReleaseGuard { api, ptrs: [std::ptr::null_mut(); 32], len: 0 }
     }
 
     fn track(&mut self, ptr: *mut c_void) {
         if !ptr.is_null() {
-            self.ptrs.push(ptr);
+            debug_assert!(self.len < self.ptrs.len());
+            if self.len < self.ptrs.len() {
+                self.ptrs[self.len] = ptr;
+                self.len += 1;
+            }
         }
     }
 
     fn release_all(&mut self) {
         unsafe {
             let rel: ReleaseOne = slot(self.api, slot::RELEASE_VALUE);
-            for ptr in self.ptrs.drain(..) {
+            for &ptr in self.ptrs.iter().take(self.len) {
                 rel(ptr);
             }
+            self.len = 0;
         }
     }
 }
@@ -419,7 +432,7 @@ impl Session {
         Ok(ptr)
     }
 
-    unsafe fn copy_out(&mut self, value: *mut c_void, dst: &mut [f32]) -> Result<(), String> {
+    unsafe fn copy_out_raw(&mut self, value: *mut c_void, dst: *mut f32, want: usize) -> Result<(), String> {
         if value.is_null() {
             return Err("null output tensor".into());
         }
@@ -441,13 +454,13 @@ impl Session {
             if ndims > 32 {
                 return Err(format!("output tensor rank {ndims} is implausible"));
             }
-            let mut dims = vec![0i64; ndims];
+            let mut dims = [0i64; 32];
             let get_dims: GetDims = slot(s.api, slot::GET_DIMENSIONS);
             s.check(get_dims(info, dims.as_mut_ptr(), ndims))?;
             let get_count: GetDimCount = slot(s.api, slot::GET_TENSOR_SHAPE_ELEMENT_COUNT);
             let mut count: usize = 0;
             s.check(get_count(info, &mut count))?;
-            validated_count(elem, &dims, count, dst.len())
+            validated_count(elem, &dims[..ndims], count, want)
         })(self);
         let rel_info: ReleaseOne = slot(self.api, slot::RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
         rel_info(info);
@@ -456,38 +469,67 @@ impl Session {
         if ptr.is_null() {
             return Err("output tensor data is null".into());
         }
-        std::ptr::copy_nonoverlapping(ptr as *const f32, dst.as_mut_ptr(), count);
+        std::ptr::copy_nonoverlapping(ptr as *const f32, dst, count);
         Ok(())
     }
 
     unsafe fn run(
         &mut self,
         session: *mut c_void,
-        in_names: &[CString],
+        in_names: &[*const c_char],
         inputs: &[*mut c_void],
-        out_names: &[CString],
-    ) -> Result<Vec<*mut c_void>, String> {
+        out_names: &[*const c_char],
+        outputs: &mut [*mut c_void],
+    ) -> Result<(), String> {
         let run_fn: Run = slot(self.api, slot::RUN);
-        let in_ptrs: Vec<*const c_char> = in_names.iter().map(|n| n.as_ptr()).collect();
-        let out_ptrs: Vec<*const c_char> = out_names.iter().map(|n| n.as_ptr()).collect();
-        let mut outputs = vec![std::ptr::null_mut(); out_names.len()];
-        let st = run_fn(session, std::ptr::null(), in_ptrs.as_ptr(), inputs.as_ptr(), inputs.len(), out_ptrs.as_ptr(), outputs.len(), outputs.as_mut_ptr());
+        let st = run_fn(session, std::ptr::null(), in_names.as_ptr(), inputs.as_ptr(), inputs.len(), out_names.as_ptr(), outputs.len(), outputs.as_mut_ptr());
         if let Err(e) = self.check(st) {
             // A failed run may still have allocated some outputs;
             // release whatever landed in the array before grey-ing.
             let mut guard = ReleaseGuard::new(self.api);
-            for ptr in &outputs {
+            for ptr in outputs.iter() {
                 guard.track(*ptr);
             }
             return Err(e);
         }
-        Ok(outputs)
+        Ok(())
     }
 }
 
-const CROSS_NAMES: [&str; 8] = ["cross_k0", "cross_v0", "cross_k1", "cross_v1", "cross_k2", "cross_v2", "cross_k3", "cross_v3"];
-const PRESENT_NAMES: [&str; 8] = ["present_self_k0", "present_self_v0", "present_self_k1", "present_self_v1", "present_self_k2", "present_self_v2", "present_self_k3", "present_self_v3"];
-const PAST_NAMES: [&str; 8] = ["past_self_k0", "past_self_v0", "past_self_k1", "past_self_v1", "past_self_k2", "past_self_v2", "past_self_k3", "past_self_v3"];
+const ENCODER_IN_NAMES: [&CStr; 1] = [c"pixel_values"];
+const CROSS_NAMES: [&CStr; 8] = [c"cross_k0", c"cross_v0", c"cross_k1", c"cross_v1", c"cross_k2", c"cross_v2", c"cross_k3", c"cross_v3"];
+const DECODER_IN_NAMES: [&CStr; 19] = [
+    c"token_id",
+    c"step_pos",
+    c"self_attn_mask",
+    c"past_self_k0",
+    c"past_self_v0",
+    c"past_self_k1",
+    c"past_self_v1",
+    c"past_self_k2",
+    c"past_self_v2",
+    c"past_self_k3",
+    c"past_self_v3",
+    c"cross_k0",
+    c"cross_v0",
+    c"cross_k1",
+    c"cross_v1",
+    c"cross_k2",
+    c"cross_v2",
+    c"cross_k3",
+    c"cross_v3",
+];
+const DECODER_OUT_NAMES: [&CStr; 9] = [
+    c"logits",
+    c"present_self_k0",
+    c"present_self_v0",
+    c"present_self_k1",
+    c"present_self_v1",
+    c"present_self_k2",
+    c"present_self_v2",
+    c"present_self_k3",
+    c"present_self_v3",
+];
 
 impl StepSession for Session {
     fn encode(&mut self, pixels: &[f32]) -> Option<Vec<f32>> {
@@ -521,17 +563,19 @@ impl Session {
             let mut guard = ReleaseGuard::new(self.api);
             let input = self.tensor(pixels.as_ptr() as *mut c_void, pixels.len() * 4, &shape, ELEM_FLOAT)?;
             guard.track(input);
-            let names_in = [cstr("pixel_values")];
-            let names_out: Vec<CString> = CROSS_NAMES.iter().map(|n| cstr(n)).collect();
-            let outputs = self.run(self.encoder, &names_in, &[input], &names_out)?;
+            let in_names = [ENCODER_IN_NAMES[0].as_ptr()];
+            let out_names = CROSS_NAMES.map(CStr::as_ptr);
+            let mut outputs = [std::ptr::null_mut(); 8];
+            self.run(self.encoder, &in_names, &[input], &out_names, &mut outputs)?;
             for out in &outputs {
                 guard.track(*out);
             }
-            let mut flat = vec![0.0f32; CROSS_LEN];
+            let mut flat = Vec::<f32>::with_capacity(CROSS_LEN);
             let each = CROSS_LEN / 8;
             for (i, out) in outputs.iter().enumerate() {
-                self.copy_out(*out, &mut flat[i * each..(i + 1) * each])?;
+                self.copy_out_raw(*out, flat.as_mut_ptr().add(i * each), each)?;
             }
+            flat.set_len(CROSS_LEN);
             guard.release_all();
             Ok(flat)
         }
@@ -547,41 +591,44 @@ impl Session {
             let each_self = past_self.len() / 8;
             let past_seq = (each_self / (16 * 24)) as i64;
             let each_cross = CROSS_LEN / 8;
-            let mut inputs: Vec<*mut c_void> = Vec::new();
+            let mut inputs = [std::ptr::null_mut(); 19];
+            let mut idx = 0usize;
             let mut guard = ReleaseGuard::new(self.api);
-            let make = |s: &mut Session, data: *mut c_void, bytes: usize, shape: &[i64], elem: c_int, guard: &mut ReleaseGuard, inputs: &mut Vec<*mut c_void>| -> Result<(), String> {
+            let mut make = |s: &mut Session, data: *mut c_void, bytes: usize, shape: &[i64], elem: c_int, guard: &mut ReleaseGuard| -> Result<(), String> {
                 let v = s.tensor(data, bytes, shape, elem)?;
                 guard.track(v);
-                inputs.push(v);
+                inputs[idx] = v;
+                idx += 1;
                 Ok(())
             };
-            make(self, tok.as_mut_ptr() as *mut c_void, 8, &[1, 1], ELEM_INT64, &mut guard, &mut inputs)?;
-            make(self, pos.as_mut_ptr() as *mut c_void, 8, &[1], ELEM_INT64, &mut guard, &mut inputs)?;
-            make(self, mask.as_ptr() as *mut c_void, mask.len() * 4, &[1, 1, 1, mask.len() as i64], ELEM_FLOAT, &mut guard, &mut inputs)?;
+            make(self, tok.as_mut_ptr() as *mut c_void, 8, &[1, 1], ELEM_INT64, &mut guard)?;
+            make(self, pos.as_mut_ptr() as *mut c_void, 8, &[1], ELEM_INT64, &mut guard)?;
+            make(self, mask.as_ptr() as *mut c_void, mask.len() * 4, &[1, 1, 1, mask.len() as i64], ELEM_FLOAT, &mut guard)?;
             for i in 0..8 {
                 let chunk = &past_self[i * each_self..(i + 1) * each_self];
-                make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, past_seq, 24], ELEM_FLOAT, &mut guard, &mut inputs)?;
+                make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, past_seq, 24], ELEM_FLOAT, &mut guard)?;
             }
             for i in 0..8 {
                 let chunk = &cross[i * each_cross..(i + 1) * each_cross];
-                make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, 512, 24], ELEM_FLOAT, &mut guard, &mut inputs)?;
+                make(self, chunk.as_ptr() as *mut c_void, chunk.len() * 4, &[1, 16, 512, 24], ELEM_FLOAT, &mut guard)?;
             }
-            let mut names_in: Vec<CString> = vec![cstr("token_id"), cstr("step_pos"), cstr("self_attn_mask")];
-            names_in.extend(PAST_NAMES.iter().map(|n| cstr(n)));
-            names_in.extend(CROSS_NAMES.iter().map(|n| cstr(n)));
-            let mut names_out: Vec<CString> = vec![cstr("logits")];
-            names_out.extend(PRESENT_NAMES.iter().map(|n| cstr(n)));
-            let outputs = self.run(self.decoder, &names_in, &inputs, &names_out)?;
+            let in_names = DECODER_IN_NAMES.map(CStr::as_ptr);
+            let out_names = DECODER_OUT_NAMES.map(CStr::as_ptr);
+            let mut outputs = [std::ptr::null_mut(); 9];
+            self.run(self.decoder, &in_names, &inputs, &out_names, &mut outputs)?;
             for out in &outputs {
                 guard.track(*out);
             }
-            let mut logits = vec![0.0f32; VOCAB];
-            self.copy_out(outputs[0], &mut logits)?;
+            let mut logits = Vec::<f32>::with_capacity(VOCAB);
+            self.copy_out_raw(outputs[0], logits.as_mut_ptr(), VOCAB)?;
+            logits.set_len(VOCAB);
             let each_present = each_self + 16 * 24;
-            let mut present = vec![0.0f32; each_present * 8];
+            let total_present = each_present * 8;
+            let mut present = Vec::<f32>::with_capacity(total_present);
             for (i, out) in outputs[1..].iter().enumerate() {
-                self.copy_out(*out, &mut present[i * each_present..(i + 1) * each_present])?;
+                self.copy_out_raw(*out, present.as_mut_ptr().add(i * each_present), each_present)?;
             }
+            present.set_len(total_present);
             guard.release_all();
             Ok((logits, present))
         }
@@ -592,15 +639,23 @@ impl Session {
 /// file, when the directory holds one, is parsed here; core refuses it
 /// unless its recognizer identity matches this bundle.
 pub fn open_reader(bundle_dir: &Path, library: Option<&Path>) -> Result<OnnxReader<Session>, String> {
-    let bundle = Bundle::load(bundle_dir).map_err(|e| format!("bundle refused: {e:?}"))?;
-    let session = Session::open(library, &bundle_dir.join(smartnotes::reader_onnx::ENCODER_FILE), &bundle_dir.join(smartnotes::reader_onnx::DECODER_FILE))?;
-    let mut reader = OnnxReader::new(bundle, session);
-    let calib_path = bundle_dir.join("tablet-reading-calibration.json");
-    if calib_path.is_file() {
-        let text = std::fs::read_to_string(&calib_path).map_err(|_| "calibration unreadable".to_string())?;
-        reader.calibration = Some(Calibration::parse(&text).ok_or_else(|| "calibration malformed".to_string())?);
-    }
-    Ok(reader)
+    Bundle::load_with(bundle_dir, |bundle| {
+        let session = Session::open(
+            library,
+            &bundle_dir.join(smartnotes::reader_onnx::ENCODER_FILE),
+            &bundle_dir.join(smartnotes::reader_onnx::DECODER_FILE),
+        )?;
+        let mut reader = OnnxReader::new(bundle, session);
+        let calib_path = bundle_dir.join("tablet-reading-calibration.json");
+        if calib_path.is_file() {
+            let text = std::fs::read_to_string(&calib_path)
+                .map_err(|_| "calibration unreadable".to_string())?;
+            reader.calibration = Some(
+                Calibration::parse(&text).ok_or_else(|| "calibration malformed".to_string())?,
+            );
+        }
+        Ok(reader)
+    })
 }
 
 impl Drop for Session {
@@ -748,7 +803,7 @@ mod tests {
         app.new_note();
         let Screen::Note(i) = app.screen else { panic!("a note is open") };
         let n = &mut app.notes[i];
-        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None });
+        n.questions.push(Question { frame: smartnotes::draw::rect(20.0, 20.0, 500.0, 420.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         for (row, text) in ["2x+6=14", "2x=8", "x=4", "x=5"].iter().enumerate() {
             let y = 100.0 + row as f32 * 70.0;
             for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 7 + row as u32) {
@@ -806,5 +861,13 @@ mod tests {
         assert_eq!(app.note().unwrap().lines(0)[3].state, State::Wrong);
         app.frame(5.0);
         assert!(app.wake().is_none(), "wake after explanation: {:?}", app.wake());
+    }
+
+    #[test]
+    fn dladdr_ok_treats_nonzero_with_fname_as_success() {
+        let name = c"libsmartnotes.so";
+        assert!(!dladdr_ok(0, name.as_ptr()));
+        assert!(!dladdr_ok(1, std::ptr::null()));
+        assert!(dladdr_ok(1, name.as_ptr()));
     }
 }

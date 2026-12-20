@@ -861,6 +861,83 @@ struct MixedForm {
     value: MixedCanon,
     poles: Vec<AtomPoly>,
     zeros: Vec<AtomPoly>,
+    /// Rational radicands `(num, den)` that must stay `>= 0` (from written
+    /// `sqrt(...)` and `asin(...)`/`acos(...)` subexpressions, even if they
+    /// later simplify away algebraically, such as `sqrt(x)^2` or `0*asin(x)`).
+    nonneg: Vec<(Polynomial, Polynomial)>,
+}
+
+fn merge_nonneg(into: &mut Vec<(Polynomial, Polynomial)>, from: Vec<(Polynomial, Polynomial)>) {
+    for item in from {
+        if !into
+            .iter()
+            .any(|existing| nonneg_positively_proportional(existing, &item))
+        {
+            into.push(item);
+        }
+    }
+}
+
+/// Whether `a.0 / a.1 = k * (b.0 / b.1)` for a strictly positive rational `k`.
+fn nonneg_positively_proportional(
+    a: &(Polynomial, Polynomial),
+    b: &(Polynomial, Polynomial),
+) -> bool {
+    let (Ok(left), Ok(right)) = (a.0.mul(&b.1), b.0.mul(&a.1)) else {
+        return false;
+    };
+    if left.degree() != right.degree() || left.is_zero() {
+        return false;
+    }
+    let Some(scale) = left.leading().over(right.leading()) else {
+        return false;
+    };
+    if scale.numer() <= 0 {
+        return false;
+    }
+    right
+        .mul(&Polynomial::constant(scale))
+        .is_ok_and(|scaled| scaled == left)
+}
+
+fn poly_everywhere_positive(poly: &Polynomial) -> bool {
+    if poly.is_zero() {
+        return false;
+    }
+    if poly.is_constant() {
+        return poly.coeff(0).numer() > 0;
+    }
+    if poly.leading().numer() <= 0 || !poly.degree().is_some_and(|d| d % 2 == 0) {
+        return false;
+    }
+    if matches!(poly.real_roots(), Ok(0)) {
+        return true;
+    }
+    // Non-square-free polynomials such as `(1 + x^2)^2` still have no real
+    // roots when their square-free part has no real roots.
+    let Ok(sf) = poly.squarefree() else {
+        return false;
+    };
+    sf.degree().is_some_and(|d| d % 2 == 0) && matches!(sf.real_roots(), Ok(0))
+}
+
+fn nonneg_covered(
+    claimed: &[(Polynomial, Polynomial)],
+    original: &[(Polynomial, Polynomial)],
+) -> bool {
+    for req in claimed {
+        if poly_everywhere_positive(&req.0) && poly_everywhere_positive(&req.1) {
+            continue;
+        }
+        if original
+            .iter()
+            .any(|orig| nonneg_positively_proportional(req, orig))
+        {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 fn merge_factors(into: &mut Vec<AtomPoly>, from: Vec<AtomPoly>) {
@@ -1017,6 +1094,7 @@ fn mixed_neg(form: MixedForm) -> Result<MixedForm, StepError> {
         value: form.value.neg()?,
         poles: form.poles,
         zeros: form.zeros,
+        nonneg: form.nonneg,
     })
 }
 
@@ -1028,12 +1106,14 @@ fn mixed_add_sub(l: MixedForm, r: MixedForm, subtract: bool) -> Result<MixedForm
     };
     let mut poles = l.poles;
     merge_factors(&mut poles, r.poles);
+    let mut nonneg = l.nonneg;
+    merge_nonneg(&mut nonneg, r.nonneg);
     let zeros = if value.num.is_zero() || value.num.is_constant_factor() {
         Vec::new()
     } else {
         vec![value.num.clone()]
     };
-    Ok(MixedForm { value, poles, zeros })
+    Ok(MixedForm { value, poles, zeros, nonneg })
 }
 
 fn mixed_mul(l: MixedForm, r: MixedForm) -> Result<MixedForm, StepError> {
@@ -1042,7 +1122,9 @@ fn mixed_mul(l: MixedForm, r: MixedForm) -> Result<MixedForm, StepError> {
     merge_factors(&mut poles, r.poles);
     let mut zeros = l.zeros;
     merge_factors(&mut zeros, r.zeros);
-    Ok(MixedForm { value, poles, zeros })
+    let mut nonneg = l.nonneg;
+    merge_nonneg(&mut nonneg, r.nonneg);
+    Ok(MixedForm { value, poles, zeros, nonneg })
 }
 
 fn mixed_div(l: MixedForm, r: MixedForm) -> Result<MixedForm, StepError> {
@@ -1050,10 +1132,13 @@ fn mixed_div(l: MixedForm, r: MixedForm) -> Result<MixedForm, StepError> {
     let mut poles = l.poles;
     merge_factors(&mut poles, r.poles);
     merge_factors(&mut poles, r.zeros);
+    let mut nonneg = l.nonneg;
+    merge_nonneg(&mut nonneg, r.nonneg);
     Ok(MixedForm {
         value,
         poles,
         zeros: l.zeros,
+        nonneg,
     })
 }
 
@@ -1064,7 +1149,7 @@ fn mixed_pow(f: MixedForm, by: i32) -> Result<MixedForm, StepError> {
         merge_factors(&mut poles, f.zeros.clone());
     }
     let zeros = if by > 0 { f.zeros } else { Vec::new() };
-    Ok(MixedForm { value, poles, zeros })
+    Ok(MixedForm { value, poles, zeros, nonneg: f.nonneg })
 }
 
 fn mixed_sqrt(f: MixedForm) -> Result<MixedForm, StepError> {
@@ -1086,6 +1171,7 @@ fn mixed_sqrt(f: MixedForm) -> Result<MixedForm, StepError> {
             value: MixedCanon::constant(root),
             poles: f.poles,
             zeros,
+            nonneg: f.nonneg,
         });
     }
     // A radicand that is never positive has no open domain: it is
@@ -1101,10 +1187,16 @@ fn mixed_sqrt(f: MixedForm) -> Result<MixedForm, StepError> {
     }
     let mut poles = f.poles;
     merge_factors(&mut poles, vec![f.value.num.clone()]);
+    let mut nonneg = f.nonneg;
+    merge_nonneg(
+        &mut nonneg,
+        vec![(radicand.clone(), Polynomial::constant(Rational::ONE))],
+    );
     Ok(MixedForm {
         value: MixedCanon::from_atom(AtomPoly::sqrt_term(radicand)),
         poles,
         zeros: vec![f.value.num.clone()],
+        nonneg,
     })
 }
 
@@ -1115,6 +1207,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
         value,
         poles: Vec::new(),
         zeros: Vec::new(),
+        nonneg: Vec::new(),
     };
     match expr {
         Expr::Number(rational) => Ok(bare(MixedCanon::constant(Algebraic::from_rat(
@@ -1126,6 +1219,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
                 value: MixedCanon::mixed(variable.clone()),
                 poles: Vec::new(),
                 zeros: vec![AtomPoly::mixed(variable)],
+                nonneg: Vec::new(),
             })
         }
         Expr::Sin(arg) | Expr::Cos(arg) => {
@@ -1140,6 +1234,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
                 value: MixedCanon::mixed(poly.clone()),
                 poles: Vec::new(),
                 zeros: vec![AtomPoly::mixed(poly)],
+                nonneg: Vec::new(),
             })
         }
         Expr::Tan(arg) => {
@@ -1152,6 +1247,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
                 value,
                 poles: vec![AtomPoly::mixed(cos)],
                 zeros: vec![AtomPoly::mixed(sin)],
+                nonneg: Vec::new(),
             })
         }
         Expr::Sec(arg) => {
@@ -1163,6 +1259,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
                 value,
                 poles: vec![AtomPoly::mixed(cos)],
                 zeros: Vec::new(),
+                nonneg: Vec::new(),
             })
         }
         Expr::Csc(arg) => {
@@ -1174,6 +1271,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
                 value,
                 poles: vec![AtomPoly::mixed(sin)],
                 zeros: Vec::new(),
+                nonneg: Vec::new(),
             })
         }
         Expr::Cot(arg) => {
@@ -1186,6 +1284,7 @@ fn mixed_leaf(expr: &Expr) -> Result<MixedForm, StepError> {
                 value,
                 poles: vec![AtomPoly::mixed(sin)],
                 zeros: vec![AtomPoly::mixed(cos)],
+                nonneg: Vec::new(),
             })
         }
         Expr::Pi | Expr::E | Expr::Angle(_, _) | Expr::Exp(_, _) | Expr::Log { .. } => {
@@ -1471,6 +1570,9 @@ fn ensure_open_domain(form: &MixedForm) -> Result<(), StepError> {
     for radicand in sqrt_radicands {
         radicands.push((radicand, Polynomial::constant(Rational::ONE)));
     }
+    for (num, den) in &form.nonneg {
+        radicands.push((num.clone(), den.clone()));
+    }
     if radicands_positive_together(&radicands) != Some(true) {
         return Err(StepError::Undefined);
     }
@@ -1496,6 +1598,7 @@ fn mixed_inv_form(
         arg: atom_arg.clone(),
     }));
     let mut poles = inner.poles;
+    let mut nonneg = inner.nonneg;
     if kind != InvKind::Atan {
         let (numerator, denominator) = inv_radicand(&atom_arg)?;
         // The normalized radicand decides the domain, not the written
@@ -1511,6 +1614,7 @@ fn mixed_inv_form(
             &mut poles,
             vec![AtomPoly::mixed(MixedPoly::from_polynomial(&numerator))],
         );
+        merge_nonneg(&mut nonneg, vec![(numerator, denominator)]);
     }
     let zeros = match kind {
         InvKind::Acos => {
@@ -1519,7 +1623,7 @@ fn mixed_inv_form(
         }
         _ => vec![inner.value.num.clone()],
     };
-    Ok(MixedForm { value, poles, zeros })
+    Ok(MixedForm { value, poles, zeros, nonneg })
 }
 
 /// Whether every claimed pole factor is already an original pole factor, or
@@ -2000,7 +2104,9 @@ pub(super) fn mixed_derivative_claim(
         Err(error) => return Err(error),
     };
     if equal {
-        if poles_covered(&claimed.poles, &function.poles)? {
+        if poles_covered(&claimed.poles, &function.poles)?
+            && nonneg_covered(&claimed.nonneg, &function.nonneg)
+        {
             return Ok(DerivativeCheck::Right { domain });
         }
         return match mixed_domain_witness(&derivative, &claimed.value) {

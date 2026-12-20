@@ -35,18 +35,17 @@ impl App {
 
     pub(crate) fn draw_library(&mut self) {
         self.bare();
-        // A tag section lives by its name: when no live note wears it, the
-        // view goes back to All notes instead of showing nothing.
-        if self.section == Section::Tag
-            && !self.notes.iter().any(|n| n.trashed.is_none() && self.tag.as_ref().is_some_and(|t| n.tags.contains(t)))
-        {
-            (self.section, self.tag) = (Section::All, None);
-        }
-        let shown = self.shown();
         let over = self.drawer_over();
         let wide = self.shut() + (OPEN - self.shut()) * self.drawn.now(self.now);
         let left = if over { self.shut() } else { wide };
         let area = rect(left, TOP, self.w - left, self.h - TOP);
+        let (mut shown, counts, tag_live) = self.shown_and_counts(wide > 1.0);
+        // A tag section lives by its name: when no live note wears it, the
+        // view goes back to All notes instead of showing nothing.
+        if self.section == Section::Tag && !tag_live {
+            (self.section, self.tag) = (Section::All, None);
+            shown = self.shown();
+        }
         if shown.is_empty() {
             self.draw_empty(area);
         } else {
@@ -57,7 +56,7 @@ impl App {
             }
         }
         self.draw_top(left, shown.len());
-        if self.picked.is_some() {
+        if self.picked.active {
             self.draw_actions(left);
         } else if self.section != Section::Trash {
             let b = rect(self.w - 100.0, self.h - 100.0, 64.0, 64.0);
@@ -75,7 +74,7 @@ impl App {
             }
         }
         if wide > 1.0 {
-            self.draw_side(wide);
+            self.draw_side(wide, &counts);
         }
     }
 
@@ -98,7 +97,7 @@ impl App {
         l.text_mid(&mut self.scene.text, Face::Regular, 16.0, cx, cy + 30.0, IDLE, sub);
     }
 
-    fn draw_side(&mut self, w: f32) {
+    fn draw_side(&mut self, w: f32, counts: &DrawerCounts) {
         const H: f32 = 52.0;
         let h = self.h;
         self.side_w = w;
@@ -107,24 +106,26 @@ impl App {
         self.hit(rect(0.0, 0.0, w, HEAD), Hit::Chrome);
         self.hit(rect(0.0, low, w, h - low), Hit::Chrome);
         self.hit(rect(12.0, 8.0, 48.0, 48.0), Hit::Drawer);
-        let (all, starred, trashed, per_folder, per_tag) = side_counts(&self.notes);
         let mut rows = vec![
-            (NOTE, TEXT, "All notes".to_string(), all, Hit::Section(Section::All), 0),
-            (STAR, TEXT, "Favorites".to_string(), starred, Hit::Section(Section::Starred), 0),
-            (TRASH, TEXT, "Trash".to_string(), trashed, Hit::Section(Section::Trash), 0),
+            (NOTE, TEXT, "All notes".to_string(), counts.all, Hit::Section(Section::All), 0),
+            (STAR, TEXT, "Favorites".to_string(), counts.starred, Hit::Section(Section::Starred), 0),
+            (TRASH, TEXT, "Trash".to_string(), counts.trashed, Hit::Section(Section::Trash), 0),
         ];
         let mut breaks = vec![rows.len()];
         for (deep, i) in self.tree() {
             let f = &self.shelf.folders[i];
-            let count = per_folder.get(&f.id).copied().unwrap_or(0);
+            let count = counts.folders.get(&f.id).copied().unwrap_or(0);
             rows.push((FOLDER, mix(f.color, INK, 0.12), f.name.clone(), count, Hit::Section(Section::Folder(f.id)), deep.min(4)));
         }
         rows.push((PLUS, SOFT, "New folder".into(), 0, Hit::NewFolder, 0));
-        if !per_tag.is_empty() {
+        if !counts.tags.is_empty() {
             breaks.push(rows.len());
         }
         let tag_start = rows.len();
-        let selected = self.tag.as_deref().and_then(|t| per_tag.keys().position(|k| *k == t));
+        let selected = self
+            .tag
+            .as_deref()
+            .and_then(|t| counts.tags.iter().position(|c| self.notes[c.note].tags[c.tag] == t));
         let over = self.drawer_over() && w > SHUT;
         let names = w > OPEN * 0.8;
         let l = &mut self.scene.ui;
@@ -133,7 +134,7 @@ impl App {
         }
         l.fill(rect(0.0, 0.0, w, h), BASE);
         let top = HEAD + 8.0;
-        let long = (rows.len() + per_tag.len()) as f32 * H + breaks.len() as f32 * 17.0;
+        let long = (rows.len() + counts.tags.len()) as f32 * H + breaks.len() as f32 * 17.0;
         self.side_tall = long - (low - top);
         self.side_y = self.side_y.clamp(0.0, self.side_tall.max(0.0));
         let mut y = top - self.side_y;
@@ -150,14 +151,15 @@ impl App {
             }
             y += H;
         }
-        for (i, (t, count)) in per_tag.iter().enumerate() {
+        for (i, tag) in counts.tags.iter().enumerate() {
             if i == 0 && breaks.contains(&tag_start) {
                 self.scene.ui.fill(rect(24.0, y + 8.0, w - 48.0, 1.0), LINE);
                 y += 17.0;
             }
             if y < low && y + H > HEAD {
                 let on = self.section == Section::Tag && selected == Some(i);
-                Self::side_row(&mut self.scene, &mut self.hits, y, w, names, 0.0, (TAG, TEXT, *t), Some(*count), on, Hit::Tag(i));
+                let name = &self.notes[tag.note].tags[tag.tag];
+                Self::side_row(&mut self.scene, &mut self.hits, y, w, names, 0.0, (TAG, TEXT, name), Some(tag.count), on, Hit::Tag(i));
             }
             y += H;
         }
@@ -202,8 +204,8 @@ impl App {
         let w = self.w;
         let typing = matches!(&self.typing, Some(t) if t.field == Field::Search);
         let searching = typing || !self.search.is_empty();
-        let (title, sub) = match (&self.picked, self.section) {
-            (Some(p), _) => (format!("{} selected", p.len()), None),
+        let (title, sub) = match (self.picked.active, self.section) {
+            (true, _) => (format!("{} selected", self.picked.notes.len()), None),
             _ if searching => ("Search".into(), Some(count)),
             (_, Section::All) => ("All notes".into(), Some(count)),
             (_, Section::Starred) => ("Favorites".into(), Some(count)),
@@ -230,7 +232,7 @@ impl App {
             icon(l, LIST, 36.0, HEAD / 2.0, 1.0, TEXT);
             spots.push((rect(12.0, 8.0, 48.0, 48.0), Hit::Drawer));
         }
-        if self.picked.is_some() {
+        if self.picked.active {
             icon(l, CLOSE, x + 24.0, HEAD / 2.0, 0.85, TEXT);
             spots.push((rect(x, 8.0, 48.0, 48.0), Hit::DoneSelecting));
             x += 56.0;
@@ -288,16 +290,17 @@ impl App {
         let bar = rect(left + (self.w - left - wide) / 2.0, self.h - 92.0, wide, 72.0);
         self.scene.ui.raised(bar, 18.0, CARD);
         self.hit(bar, Hit::Chrome);
-        let delete = if self.section == Section::Trash { "Delete forever" } else { "Delete" };
-        let star = if self.picked.as_ref().is_some_and(|p| p.iter().all(|&i| self.notes[i].starred)) { "Unfavorite" } else { "Favorite" };
-        let all = [(ALL, "Select all", Hit::PickAll), (STAR, star, Hit::StarPicked), (FOLDER, "Move", Hit::MovePicked), (TRASH, delete, Hit::TrashPicked)];
-        let empty = self.picked.as_ref().is_some_and(|p| p.is_empty());
-        for (i, (glyph, name, hit)) in all.into_iter().enumerate() {
-            if empty && i > 0 { continue; }
-            let c = rect(bar.x + i as f32 * wide / 4.0, bar.y, wide / 4.0, 72.0);
+        let picking = !self.picked.notes.is_empty();
+        let star = picking.then(|| if self.star_picked_on() { "Favorite" } else { "Unfavorite" });
+        let delete = picking.then(|| if self.section == Section::Trash { "Delete forever" } else { "Delete" });
+        let all = [(ALL, Some("Select all"), Hit::PickAll), (STAR, star, Hit::StarPicked), (FOLDER, Some("Move"), Hit::MovePicked), (TRASH, delete, Hit::TrashPicked)];
+        let shown = if picking { all.len() } else { 1 };
+        let each = wide / shown as f32;
+        for (i, (glyph, name, hit)) in all.into_iter().take(shown).enumerate() {
+            let c = rect(bar.x + i as f32 * each, bar.y, each, 72.0);
             let l = &mut self.scene.ui;
             icon(l, glyph, c.x + c.w / 2.0, c.y + 28.0, 0.95, TEXT);
-            let name = self.scene.text.fit(Face::Regular, 14.0, name, c.w - 8.0);
+            let name = self.scene.text.fit(Face::Regular, 14.0, name.unwrap_or_default(), c.w - 8.0);
             l.text_mid(&mut self.scene.text, Face::Regular, 14.0, c.x + c.w / 2.0, c.y + 59.0, TEXT, &name);
             self.hit(c.grow(-4.0), hit);
         }
@@ -305,8 +308,10 @@ impl App {
 
     /// The tick a note wears while several are being picked.
     fn draw_tick(&mut self, i: usize, x: f32, y: f32) {
-        let Some(p) = &self.picked else { return };
-        let on = p.contains(&i);
+        if !self.picked.active {
+            return;
+        }
+        let on = self.picked.notes.contains(&i);
         let l = &mut self.scene.mid;
         l.round(rect(x, y, 28.0, 28.0), 8.0, EDGE, if on { PICK } else { CARD }, if on { CARD } else { SOFT });
         if on {
@@ -320,7 +325,8 @@ impl App {
         // How far along a worksheet is. The writer's own marks, never a
         // checker verdict or a guess from ink.
         if n.worksheet() && !n.locked {
-            s = format!("{} of {} marked done  ·  {s}", n.completed_count(), n.alive().count());
+            let total = n.alive().filter(|&q| !n.questions[q].auto).count();
+            s = format!("{} of {} marked done  ·  {s}", n.completed_count(), total);
         } else if n.pages.len() > 1 {
             s += &format!("  ·  {} pages", n.pages.len());
         }
@@ -344,7 +350,7 @@ impl App {
             if c.y > self.h || c.bottom() < 0.0 {
                 continue;
             }
-            let picked = self.picked.as_ref().is_some_and(|p| p.contains(&i));
+            let picked = self.picked.notes.contains(&i);
             let popped = picked || matches!(self.pressed, Some((_, Hit::Card(k), ..)) if k == i);
             let up = if popped { 3.0 } else { 0.0 };
             let r = rect(c.x - up, c.y - up, w, thumb);
@@ -381,7 +387,7 @@ impl App {
             if c.y > self.h || c.bottom() < 0.0 {
                 continue;
             }
-            let picked = self.picked.as_ref().is_some_and(|p| p.contains(&i));
+            let picked = self.picked.notes.contains(&i);
             if picked {
                 self.scene.under.chosen(rect(c.x + 8.0, c.y + 2.0, c.w - 16.0, H - 4.0), 12.0);
             }
@@ -402,7 +408,7 @@ impl App {
                 icon(l, STAR, end + 16.0, c.y + 32.0, 0.6, on_pick(picked));
             }
             l.text(t, Face::Regular, 15.0, c.x + 94.0, c.y + 62.0, if picked { CARD } else { SOFT }, &caption);
-            if self.picked.is_none() {
+            if !self.picked.active {
                 let fw = t.width(Face::Regular, 15.0, folder);
                 l.text(t, Face::Regular, 15.0, c.right() - 28.0 - fw, c.y + 48.0, SOFT, folder);
             }
@@ -425,8 +431,9 @@ impl App {
         let ox = area.x + area.w / 2.0 - (cols as f32 - rows as f32) * PITCH * u / 2.0;
         let oy = area.y + ((area.h - span * v + top) / 2.0).max(top + 40.0) - self.scroll_y;
         let at = |i: f32, j: f32, z: f32| [ox + (i - j) * u, oy + (i + j) * v - z];
-        // One pass over the ink per note, not two.
-        let much: Vec<f32> = shown.iter().map(|&i| self.notes[i].live_items().map(|s| s.points().len() as f32 + 60.0).sum::<f32>()).collect();
+        // Cached per note until its ink changes, so a still library does
+        // not walk every stroke on every frame.
+        let much: Vec<f32> = shown.iter().map(|&i| self.notes[i].ink_mass()).collect();
         let most = much.iter().copied().fold(1.0, f32::max);
         // They rise one after another.
         let rise = |n: usize| (self.rise.now(self.now) * 1.6 - 0.6 * n as f32 / count as f32).clamp(0.0, 1.0);
@@ -443,12 +450,24 @@ impl App {
         }
         let pad = (PITCH - 1.0) / 2.0;
         let spot = |n: usize| ((n % cols) as f32 * PITCH + pad, (n / cols) as f32 * PITCH + pad);
-        for &n in &order {
+        // A block is at its highest while it rises, so cull with that
+        // height: one that is below the screen now may still come up.
+        let (vw, vh) = (self.w, self.h);
+        // A label is at most 2u wide, and its tap box grows 6 more; a line
+        // is 2 wide. Keep both when deciding what is off screen.
+        let (over, edge) = (u + 24.0, 6.0);
+        let visible = |n: usize| {
+            let (i, j) = spot(n);
+            let (x0, x1) = (ox + (i - j - 1.0) * u - over, ox + (i - j + 1.0) * u + over);
+            let (y0, y1) = (oy + (i + j) * v - top - edge, oy + (i + j + 2.0) * v + edge);
+            x1 >= 0.0 && x0 <= vw && y1 >= 0.0 && y0 <= vh
+        };
+        for &n in order.iter().filter(|&&n| visible(n)) {
             let (i, j) = spot(n);
             l.face(at(i, j, 0.0), [u, v], [-u, v], 1.0, CARD, LINE);
         }
         let (mut tags, mut faces) = (Vec::new(), Vec::new());
-        for &n in order.iter().filter(|&&n| n < count) {
+        for &n in order.iter().filter(|&&n| n < count && visible(n)) {
             let z = high[n];
             let (i, j) = spot(n);
             let c = self.notes[shown[n]].color;
@@ -469,51 +488,31 @@ impl App {
             self.hit_hex(hex, Hit::Card(n));
         }
         for (n, p) in tags {
-            let picked = self.picked.as_ref().is_some_and(|k| k.contains(&n));
+            let picked = self.picked.notes.contains(&n);
             let t = &mut self.scene.text;
-            let name = t.fit(Face::SemiBold, 15.0, &self.notes[n].name, u * 2.0);
-            let w = t.width(Face::SemiBold, 15.0, &name) + 24.0;
+            let (name, name_w) = t.fit_width(Face::SemiBold, 15.0, &self.notes[n].name, u * 2.0);
+            let w = name_w + 24.0;
             let b = rect(p[0] - w / 2.0, p[1] - 15.0, w, 30.0);
             let l = &mut self.scene.mid;
             l.round(b, 8.0, EDGE, if picked { PICK } else { CARD }, TEXT);
-            l.text_mid(t, Face::SemiBold, 15.0, p[0], p[1] + 5.0, on_pick(picked), &name);
+            l.text_mid_at(t, Face::SemiBold, 15.0, p[0], p[1] + 5.0, on_pick(picked), &name, w - 24.0);
             self.hit(b.grow(6.0), Hit::Card(n));
         }
     }
 }
 
-/// How many notes each drawer row counts: all, favorites, trash, then per
-/// folder and per tag. One pass over the notes, because a scan per row would
-/// cost notes times rows and the drawer has a row for each folder and tag.
-fn side_counts(
-    notes: &[crate::model::Note],
-) -> (usize, usize, usize, std::collections::HashMap<crate::model::Id, usize>, std::collections::BTreeMap<&str, usize>) {
-    let (mut all, mut starred, mut trashed) = (0, 0, 0);
-    let mut per_folder: std::collections::HashMap<crate::model::Id, usize> = std::collections::HashMap::new();
-    let mut per_tag: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for n in notes {
-        if n.trashed.is_some() {
-            trashed += 1;
-            continue;
-        }
-        all += 1;
-        starred += n.starred as usize;
-        if let Some(f) = n.folder {
-            *per_folder.entry(f).or_default() += 1;
-        }
-        for (k, t) in n.tags.iter().enumerate() {
-            // A note that wears a tag twice still counts once for it.
-            if !n.tags[..k].contains(t) {
-                *per_tag.entry(t.as_str()).or_default() += 1;
-            }
-        }
-    }
-    (all, starred, trashed, per_folder, per_tag)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_label_does_not_measure_its_text_again() {
+        let mut app = App::new(800.0, 400.0, 2.0);
+        app.notes.push(crate::model::Note::blank(1, "A note", crate::theme::INK));
+        app.bare();
+        app.draw_blocks(&[0], crate::draw::rect(72.0, 168.0, 728.0, 232.0));
+        assert_eq!(app.scene.mid.measured, 0, "the card's width is reused for the text");
+    }
 
     #[test]
     fn the_drawer_counts_each_row_once_per_note() {
@@ -522,7 +521,7 @@ mod tests {
             (n.folder, n.tags, n.starred, n.trashed) = (folder, tags.iter().map(|s| s.to_string()).collect(), starred, trashed);
             n
         };
-        let notes = vec![
+        let notes = [
             note(1, Some(10), &["a", "b"], false, None),
             note(2, Some(10), &["a"], true, None),
             note(3, Some(11), &["a", "a"], false, None),
@@ -530,15 +529,58 @@ mod tests {
             // not count in any live row.
             note(4, Some(10), &["a"], false, Some(5)),
         ];
-        let (all, starred, trashed, folders, tags) = side_counts(&notes);
-        assert_eq!((all, starred, trashed), (3, 1, 1));
-        assert_eq!(folders.get(&10), Some(&2));
-        assert_eq!(folders.get(&11), Some(&1));
+        let mut tally = Tally::default();
+        for (i, n) in notes.iter().enumerate() {
+            tally.add(i, n);
+        }
+        let counts = tally.finish();
+        assert_eq!((counts.all, counts.starred, counts.trashed), (3, 1, 1));
+        assert_eq!(counts.folders.get(&10), Some(&2));
+        assert_eq!(counts.folders.get(&11), Some(&1));
         // A folder nothing lives in shows no count, not its folder number.
-        assert_eq!(folders.get(&12), None);
+        assert_eq!(counts.folders.get(&12), None);
         // Three live notes wear `a`, and the third wears it twice: once each.
-        assert_eq!(tags.get("a"), Some(&3));
-        assert_eq!(tags.get("b"), Some(&1));
-        assert_eq!(tags.keys().copied().collect::<Vec<_>>(), ["a", "b"]);
+        let names: Vec<&str> = counts.tags.iter().map(|t| notes[t.note].tags[t.tag].as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(counts.tags.iter().map(|t| t.count).collect::<Vec<_>>(), [3, 1]);
+    }
+
+    #[test]
+    fn the_library_counts_the_drawer_in_the_same_walk() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        let n = app.notes.len();
+        app.scanned.set(0);
+        app.draw_library();
+        assert_eq!(app.scanned.get(), n, "one pass for the page and the drawer");
+    }
+
+    #[test]
+    fn a_tag_page_counts_the_drawer_in_one_walk() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.truncate(7);
+        for (i, n) in app.notes.iter_mut().enumerate() {
+            n.tags = vec!["algebra".into()];
+            n.name = if i < 3 { "Match".into() } else { "Other".into() };
+        }
+        app.notes[4].trashed = Some(5);
+        app.search = "Match".into();
+        (app.section, app.tag) = (Section::Tag, Some("algebra".into()));
+        let mut page = app.shown();
+        page.sort();
+        assert_eq!(page, [0, 1, 2], "the tag page keeps live search matches only");
+        let n = app.notes.len();
+        app.scanned.set(0);
+        app.draw_library();
+        assert_eq!(app.scanned.get(), n, "one pass for a tag page and the drawer");
+        assert_eq!(app.section, Section::Tag, "an active tag stays open even with a search");
+    }
+
+    #[test]
+    fn a_vanished_tag_falls_back_to_all_notes() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        (app.section, app.tag) = (Section::Tag, Some("missing".into()));
+        app.draw_library();
+        assert_eq!(app.section, Section::All);
+        assert_eq!(app.tag, None);
     }
 }

@@ -38,7 +38,7 @@ const HANDLE_GAP: f32 = 4.0;
 /// box at all, so a stroke in that box is always its ink. "Add room"
 /// still works wherever no grip fits.
 pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
-    let frame = note.questions.get(q).filter(|x| x.alive)?.frame;
+    let frame = note.questions.get(q).filter(|x| x.alive && !x.auto)?.frame;
     let page = page_at(frame.y);
     if !note.pages.get(page).is_some_and(|p| p.back.is_some()) {
         return None;
@@ -48,7 +48,9 @@ pub fn grow_handle(note: &Note, q: usize) -> Option<Rect> {
     if grip.x < pr.x || grip.right() > pr.right() || grip.bottom() > pr.bottom() {
         return None;
     }
-    let covered = note.alive().any(|o| o != q && note.questions[o].frame.overlaps(&grip));
+    let covered = note
+        .alive()
+        .any(|o| o != q && !note.questions[o].auto && note.questions[o].frame.overlaps(&grip));
     (!covered).then_some(grip)
 }
 
@@ -179,7 +181,9 @@ impl App {
     /// to leave the page as it was.
     pub(crate) fn lay_out_room(&mut self, i: usize, page: usize, b: &Bitmap, found: &[find::Found], occ: &[bool]) -> Option<Laid> {
         let n = &self.notes[i];
-        if n.live_items().any(|s| page_at(s.middle()[1]) == page) || n.alive().any(|q| page_at(n.questions[q].frame.y) == page) {
+        if n.live_items().any(|s| page_at(s.middle()[1]) == page)
+            || n.alive().any(|q| !n.questions[q].auto && page_at(n.questions[q].frame.y) == page)
+        {
             return None;
         }
         let dir = self.store_dir()?;
@@ -248,10 +252,17 @@ impl App {
     /// on its page, and no lower question's print may be torn by the
     /// split. The refusal is the reason `add_room` shows; nothing is
     /// changed, so a caller deciding whether a gesture may be claimed
-    /// can ask first and stay silent.
-    pub(crate) fn room_check(&mut self, q: usize, want: f32) -> Result<f32, &'static str> {
+    /// can ask first and stay silent. Reuses an already-built `StrictMask`
+    /// when provided and returns any newly built mask so `add_room` and
+    /// `pinch_target` scan each page bitmap at most once.
+    fn room_check_with(
+        &mut self,
+        q: usize,
+        want: f32,
+        cached: Option<&find::StrictMask>,
+    ) -> Result<(f32, Option<find::StrictMask>), &'static str> {
         let Screen::Note(i) = self.screen else { return Err("That space is taken by another question") };
-        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else {
+        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive && !x.auto).map(|x| x.frame) else {
             return Err("That space is taken by another question");
         };
         let page = page_at(f.y);
@@ -260,13 +271,20 @@ impl App {
         if extra < ROOM_MIN {
             return Err("No room below this question on this page");
         }
+        let mut built: Option<find::StrictMask> = None;
         if let Some(back) = self.notes[i].pages.get(page).and_then(|p| p.back) {
             if self.store_dir().is_none() {
                 return Err("That page won't save");
             }
-            let Some(b) = self.picture(back) else { return Err("That page won't open") };
+            let mask = match cached {
+                Some(m) => m,
+                None => {
+                    let Some(b) = self.picture(back) else { return Err("That page won't open") };
+                    built.insert(find::StrictMask::of(&b))
+                }
+            };
             let cut = f.bottom();
-            if !find::blank_at(&b, cut - pr.y) {
+            if !mask.blank_at(cut - pr.y) {
                 return Err("Another question is in the way there");
             }
             // The split sends every row below PAGE_H - extra to the next
@@ -279,28 +297,29 @@ impl App {
             // likewise refuses when a clamped box would strand its ink.)
             let boundary = PAGE_H - extra;
             let torn = self.notes[i].alive().any(|o| {
-                if o == q {
+                if o == q || self.notes[i].questions[o].auto {
                     return false;
                 }
                 let g = self.notes[i].questions[o].frame;
                 page_at(g.y) == page
                     && g.y >= cut
                     && g.y - pr.y < boundary
-                    && find::print_bottom_in(&b, g.x, g.right(), g.y - pr.y, g.bottom() - pr.y)
+                    && mask
+                        .print_bottom_in(g.x, g.right(), g.y - pr.y, g.bottom() - pr.y)
                         .is_some_and(|bottom| bottom > boundary)
             });
             if torn {
                 return Err("That space is taken by another question");
             }
         }
-        Ok(extra)
+        Ok((extra, built))
     }
 
     pub(crate) fn add_room(&mut self, q: usize, want: f32) -> bool {
         let Screen::Note(i) = self.screen else { return false };
-        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive).map(|x| x.frame) else { return false };
-        let extra = match self.room_check(q, want) {
-            Ok(extra) => extra,
+        let Some(f) = self.notes[i].questions.get(q).filter(|x| x.alive && !x.auto).map(|x| x.frame) else { return false };
+        let (extra, mask) = match self.room_check_with(q, want, None) {
+            Ok(ok) => ok,
             Err(why) => {
                 self.say(why);
                 return false;
@@ -321,7 +340,10 @@ impl App {
                 return false;
             };
             let boundary = PAGE_H - extra;
-            overflow_page = find::print_bottom_in(&b, 0.0, PAGE_W, boundary, PAGE_H).is_some();
+            overflow_page = match &mask {
+                Some(m) => m.print_bottom_in(0.0, PAGE_W, boundary, PAGE_H).is_some(),
+                None => find::print_bottom_in(&b, 0.0, PAGE_W, boundary, PAGE_H).is_some(),
+            };
             let (here, next) = split(&b, cut - pr.y, extra);
             let (here_id, next_id) = (self.new_id(), self.new_id());
             if store::save_picture(&dir, here_id, &here).is_err() {
@@ -380,11 +402,14 @@ impl App {
         let cam = self.scene.camera;
         // The touch slop around a grip never reaches into another box: a
         // stroke that starts inside a box is that box's ink.
-        let in_a_box = n.alive().any(|o| cam.to_screen(n.questions[o].frame).has(p.x, p.y));
+        let in_a_box = n
+            .alive()
+            .any(|o| !n.questions[o].auto && cam.to_screen(n.questions[o].frame).has(p.x, p.y));
         if in_a_box {
             return None;
         }
-        n.alive().find(|&q| grow_handle(n, q).is_some_and(|grip| cam.to_screen(grip).grow(4.0).has(p.x, p.y)))
+        n.alive()
+            .find(|&q| !n.questions[q].auto && grow_handle(n, q).is_some_and(|grip| cam.to_screen(grip).grow(4.0).has(p.x, p.y)))
     }
 }
 
@@ -442,9 +467,9 @@ pub(crate) fn pinch_settles_open(extra: f32, travel: f32, velocity: f32) -> bool
 }
 
 /// The least finger travel, in dp, for a checked-step gesture to count.
-pub(crate) const PINCH_STEP_MIN: f32 = 20.0;
+pub(crate) const PINCH_STEP_MIN: f32 = 16.0;
 /// Travel, in dp, at which a slow checked-step gesture settles on release.
-pub(crate) const PINCH_STEP_TRAVEL: f32 = 44.0;
+pub(crate) const PINCH_STEP_TRAVEL: f32 = 36.0;
 
 /// Decides ownership of a two-finger gesture over one checked step from
 /// how the finger separation changed since the second finger came down:
@@ -458,9 +483,9 @@ pub(crate) fn pinch_decide_two_way(span_dx: f32, span_dy: f32, allow_open: bool,
     if ay < PINCH_SLOP && ax < PINCH_SLOP {
         return Pinch::Undecided;
     }
-    if ay >= ax * 1.5 && span_dy >= PINCH_SLOP {
+    if ay >= ax * 1.2 && span_dy >= PINCH_SLOP {
         if allow_open { Pinch::Claim } else { Pinch::Reject }
-    } else if ay >= ax * 1.5 && span_dy <= -PINCH_SLOP {
+    } else if ay >= ax * 1.2 && span_dy <= -PINCH_SLOP {
         if allow_close { Pinch::Claim } else { Pinch::Reject }
     } else {
         Pinch::Reject
@@ -506,19 +531,29 @@ impl App {
         let margin = 24.0 / cam.zoom.max(0.05);
         let (lo, hi) = (wa[1].min(wb[1]), wa[1].max(wb[1]));
         let mid_y = (wa[1] + wb[1]) / 2.0;
-        let questions: Vec<usize> = self.notes[i].alive().collect();
+        let questions: Vec<usize> = self
+            .notes[i]
+            .alive()
+            .filter(|&q| !self.notes[i].questions[q].auto)
+            .collect();
         let mut best: Option<(f32, usize)> = None;
+        let mut masks: std::collections::HashMap<crate::model::Id, find::StrictMask> = std::collections::HashMap::new();
         for q in questions {
             let f = self.notes[i].questions[q].frame;
             let page = page_at(f.y);
-            if !self.notes[i].pages.get(page).is_some_and(|p| p.back.is_some()) {
+            let Some(back) = self.notes[i].pages.get(page).and_then(|p| p.back) else {
                 continue;
-            }
+            };
             let inside = |x: f32| x >= f.x - margin && x <= f.right() + margin;
             if !inside(wa[0]) || !inside(wb[0]) || !(lo < f.bottom() && hi >= f.bottom()) {
                 continue;
             }
-            if self.room_check(q, ROOM_MAX).is_err() {
+            if let std::collections::hash_map::Entry::Vacant(e) = masks.entry(back) {
+                if let Some(b) = self.picture(back) {
+                    e.insert(find::StrictMask::of(&b));
+                }
+            }
+            if self.room_check_with(q, ROOM_MAX, masks.get(&back)).is_err() {
                 continue;
             }
             let d = (mid_y - f.bottom()).abs();

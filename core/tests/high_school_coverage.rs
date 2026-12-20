@@ -56,6 +56,17 @@ fn two(topic: &'static str, premise: &'static str, step: &'static str, expect: V
     }
 }
 
+/// A two-line derivation whose label reads `premise, then step`.
+fn then(topic: &'static str, premise: &str, step: &str, expect: Verdict) -> Case {
+    Case {
+        topic,
+        step: Box::leak(format!("{premise}, then {step}").into_boxed_str()),
+        text: format!("{premise}\n{step}"),
+        line: 1,
+        expect,
+    }
+}
+
 /// A self-contained claim judged on its own line.
 fn one(topic: &'static str, step: &'static str, expect: Verdict) -> Case {
     Case {
@@ -146,6 +157,8 @@ fn cases() -> Vec<Case> {
         two("Linear equations", "2x + 6 = 14", "2x = 20", Red),
         two("Linear equations", "2x + 6 = 14", "x = 4", Green),
         two("Linear equations", "2x + 6 = 14", "x = 5", Red),
+        two("Linear equations", "2n + 3 = 11", "n = 4", Green),
+        two("Linear equations", "2n + 3 = 11", "n = 5", Red),
         // Quadratic equations.
         two(
             "Quadratic equations",
@@ -243,6 +256,29 @@ fn cases() -> Vec<Case> {
         two("Inequalities", "1 < x + 2 < 4", "-1 < x < 2", Green),
         two("Inequalities", "1 < x + 2 < 4", "-1 < x < 6", Red),
         two("Inequalities", "|x| < 3", "-3 < x < 3", Green),
+        // Proportions and percent: one unknown in a colon proportion, in
+        // any slot, and exact percent values. Two names, or an unknown on
+        // both sides, stay grey.
+        then("Proportions and percent", "2:3 = x:6", "x = 4", Green),
+        then("Proportions and percent", "2:3 = x:6", "x = 5", Red),
+        then("Proportions and percent", "3:x = 4:8", "x = 6", Green),
+        then("Proportions and percent", "x:3 = 4:6", "x = 2", Green),
+        then("Proportions and percent", "2:3 = x/6", "x = 4", Green),
+        then("Proportions and percent", "x/6 = 2:3", "x = 4", Green),
+        then("Proportions and percent", "2/3 = 4:x", "x = 6", Green),
+        then("Proportions and percent", "a:3 = 4:6", "a = 2", Green),
+        then("Proportions and percent", "theta:3 = 4:6", "theta = 2", Green),
+        then("Proportions and percent", "2:x = x:8", "x = 4", Grey),
+        then("Proportions and percent", "a:3 = b:6", "a = 2", Grey),
+        then("Proportions and percent", "y:3 = 4:6", "y = 2", Grey),
+        one("Proportions and percent", "25% of 80 = 20", Green),
+        one("Proportions and percent", "25% of 80 = 25", Red),
+        one("Proportions and percent", "percent change from 80 to 100 = 25%", Green),
+        one("Proportions and percent", "percent change from 100 to 80 = -20%", Green),
+        one("Proportions and percent", "percent change from 80 to 100 = 20%", Red),
+        one("Proportions and percent", "increase 80 by 25% = 100", Green),
+        one("Proportions and percent", "increase 80 by 25% = 110", Red),
+        one("Proportions and percent", "decrease 80 by 25% = 60", Green),
         // Polynomials and rational expressions.
         two(
             "Polynomials and rational expressions",
@@ -626,6 +662,37 @@ fn cases() -> Vec<Case> {
             "x = pi/6 or x = pi/2",
             Red,
         ),
+        two(
+            "Trigonometry",
+            "sin(theta) = 1/2 for 0 <= theta <= 2pi",
+            "theta = pi/6 or theta = 5pi/6",
+            Green,
+        ),
+        two(
+            "Trigonometry",
+            "sin(theta) = 1/2 for 0 <= theta <= 2pi",
+            "theta = pi/6",
+            Grey,
+        ),
+        two(
+            "Trigonometry",
+            "sin(theta) = 1/2 for 0 <= theta <= 2pi",
+            "theta = pi/6 or theta = 7pi/6",
+            Red,
+        ),
+        // One exact given value for one named angle proves the other
+        // functions of that angle by exact identities. A wrong magnitude is
+        // red; a sign the quadrant decides is grey, never green or red.
+        two("Trigonometry", "sin(a)=3/5", "cos(a)=4/5", Grey),
+        two("Trigonometry", "sin(a)=3/5", "cos(a)=3/5", Red),
+        two("Trigonometry", "sin(a)=3/5", "tan(a)=3/4", Grey),
+        two("Trigonometry", "sin(a)=3/5", "cos(a)=-4/5", Grey),
+        two("Trigonometry", "sin(a)=3/5", "csc(a)=5/3", Green),
+        two("Trigonometry", "sin A = 3/5", "cos(a)=4/5", Grey),
+        two("Trigonometry", "sin θ = 3/5", "cos(theta)=4/5", Grey),
+        two("Trigonometry", "sin(a)=1/2", "cos(a)=sqrt(3)/2", Grey),
+        two("Trigonometry", "sin(a)=1/2", "cos(a)=sqrt(3)/3", Red),
+        two("Trigonometry", "sin(a)=1/2", "cos(a)=0.866", Grey),
         // Coordinate geometry.
         twice("Coordinate geometry", "sqrt((4-1)^2 + (6-2)^2) = 5", Green),
         twice("Coordinate geometry", "sqrt((4-1)^2 + (6-2)^2) = 6", Red),
@@ -698,6 +765,18 @@ fn cases() -> Vec<Case> {
         ),
         two(
             "Right triangles and Pythagoras",
+            "a^2 + 3^2 = 5^2",
+            "a = 4 or a = -4",
+            Green,
+        ),
+        two(
+            "Right triangles and Pythagoras",
+            "a^2 + 3^2 = 5^2",
+            "a = 5 or a = -4",
+            Red,
+        ),
+        two(
+            "Right triangles and Pythagoras",
             "x^2 + 3^2 = 5^2",
             "x = 4",
             Grey,
@@ -714,6 +793,12 @@ fn cases() -> Vec<Case> {
             "a = 4",
             Grey,
         ),
+        two(
+            "Right triangles and Pythagoras",
+            "a^2 + 3^2 = 5^2",
+            "a = -4",
+            Grey,
+        ),
         // Area, perimeter and volume.
         one("Area, perimeter and volume", "3 m * 4 m = 12 m^2", Green),
         one("Area, perimeter and volume", "3 m * 4 m = 13 m^2", Red),
@@ -722,7 +807,80 @@ fn cases() -> Vec<Case> {
         twice("Area, perimeter and volume", "pi*2^2*5 = 20pi", Green),
         twice("Area, perimeter and volume", "pi*2^2*5 = 21pi", Red),
         twice("Area, perimeter and volume", "A = pi*r^2", Grey),
+        at(
+            "Area, perimeter and volume",
+            "A = pi*r^2 → r = 3 → A = 9pi",
+            "A = pi*r^2\nr = 3\nA = 9pi",
+            2,
+            Green,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "A = pi*r^2 → r = 3 → A = 18pi",
+            "A = pi*r^2\nr = 3\nA = 18pi",
+            2,
+            Red,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "C = 2*pi*r → r = 3 → C = 6pi",
+            "C = 2*pi*r\nr = 3\nC = 6pi",
+            2,
+            Green,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "V = l*w*h → l = 2 → w = 3 → h = 4 → V = 24",
+            "V = l*w*h\nl = 2\nw = 3\nh = 4\nV = 24",
+            4,
+            Green,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "V = l*w*h → l = 2 → V = 24",
+            "V = l*w*h\nl = 2\nV = 24",
+            2,
+            Grey,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "r = 3 m → m = 2 → A = pi*r^2 → A = 36pi",
+            "r = 3 m\nm = 2\nA = pi*r^2\nA = 36*pi",
+            3,
+            Grey,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "A = 2x+1 → A = pi*r^2 → r = 3 → A = 9pi",
+            "A = 2x+1\nA = pi*r^2\nr = 3\nA = 9*pi",
+            3,
+            Grey,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "A = sqrt(2) → A = pi*r^2 → r = 3 → A = 9pi",
+            "A = sqrt(2)\nA = pi*r^2\nr = 3\nA = 9*pi",
+            3,
+            Grey,
+        ),
+        at(
+            "Area, perimeter and volume",
+            "m = 2 → 2 m = 10",
+            "m = 2\n2 m = 10",
+            1,
+            Grey,
+        ),
         twice("Area, perimeter and volume", "2*3 + 2*4 = 14", Green),
+        // Customary units and temperature: exact conversions, a wrong one,
+        // and a cross-dimension claim with no density to go on.
+        one("Customary units and temperature", "5 ft = 60 in", Green),
+        one("Customary units and temperature", "1 lb = 16 oz", Green),
+        one("Customary units and temperature", "1 gal = 128 fl oz", Green),
+        one("Customary units and temperature", "1 fl oz = 29.5735295625 mL", Green),
+        one("Customary units and temperature", "100 °C = 212 °F", Green),
+        one("Customary units and temperature", "32 °F = 0 °C", Green),
+        one("Customary units and temperature", "5 ft = 2 m", Red),
+        one("Customary units and temperature", "1 kg = 1 L", Grey),
         // Complex numbers: exact rational arithmetic in Q(i), with the
         // imaginary unit only in a coefficient, power, product or division
         // position. Modulus, argument and a bare variable `i` stay grey.
@@ -961,4 +1119,25 @@ fn coverage_doc_matches_the_table() {
             "doc row missing or verdict differs: {row}"
         );
     }
+    // And the other way: every recorded row is measured by a case, so the
+    // doc can never claim a verdict the checker test does not run.
+    let all = cases();
+    let mut unmeasured = Vec::new();
+    for line in doc.lines() {
+        let Some(rest) = line.trim().strip_prefix("| ") else { continue };
+        let Some((step, verdict)) = rest.rsplit_once(" | ") else { continue };
+        let Some(verdict) = verdict.strip_suffix(" |") else { continue };
+        if !matches!(verdict, "green" | "red" | "yellow" | "grey") {
+            continue;
+        }
+        let step = step.replace("\\|", "|");
+        if !all.iter().any(|c| c.step == step && c.expect.word() == verdict) {
+            unmeasured.push(format!("| {step} | {verdict} |"));
+        }
+    }
+    assert!(
+        unmeasured.is_empty(),
+        "doc rows with no test:\n{}",
+        unmeasured.join("\n")
+    );
 }

@@ -3,6 +3,11 @@ use super::*;
 /// Whether a typed paragraph is a complete relation that belongs in a
 /// derivation chain. A sum such as `12 × 4 =` has an empty side and is not.
 pub fn is_relation(input: &str) -> bool {
+    // A mean equation with one missing list value is an ordinary
+    // one-variable equation for that value.
+    if super::stats::mean_equation(input).is_some() {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -17,9 +22,12 @@ pub fn is_relation(input: &str) -> bool {
     }
     if is_trig_claim(input)
         || is_unit_claim(input)
+        || is_percent_claim(input)
+        || is_proportion_claim(input)
         || is_discrete_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || is_mat172_claim(input)
     {
         return true;
     }
@@ -36,6 +44,37 @@ pub fn is_relation(input: &str) -> bool {
         let ops = relation_ops(piece);
         !ops.is_empty() && operands(piece, &ops).is_ok()
     })
+}
+
+/// Whether a line is a complete claim, judged on its own rather than as one
+/// step of a derivation. Its question part is fixed: a repair may only change
+/// the answer.
+pub fn is_self_contained(input: &str) -> bool {
+    is_limit(input)
+        || is_derivative(input)
+        || is_application_claim(input)
+        || is_integral_claim(input)
+        || is_improper_claim(input)
+        || is_multivar_claim(input)
+        || is_series_claim(input)
+        || is_sequence_claim(input)
+        || is_taylor_claim(input)
+        || is_stats_claim(input)
+        || is_trig_claim(input)
+        || is_unit_claim(input)
+        || is_percent_claim(input)
+        || is_proportion_claim(input)
+        || is_discrete_claim(input)
+        || is_coord_claim(input)
+        || is_complex_claim(input)
+        || is_mat172_claim(input)
+        || is_method_claim(input)
+        || is_division_claim(input)
+        || is_matrix_claim(input)
+        || is_vector_claim(input)
+        || is_bounded_trig_equation(input)
+        || is_constant_claim(input)
+        || is_radical_claim(input)
 }
 
 /// Whether a typed paragraph is one expression, with no relation, that can be
@@ -56,6 +95,11 @@ pub fn is_identity(input: &str) -> bool {
 /// Whether a paragraph is one or more complete equations, with no inequality.
 /// This keeps equation-only hints away from inequality lines.
 pub fn is_equation(input: &str) -> bool {
+    // A mean equation with one missing list value is a complete equation,
+    // so a wrong answer line can still find it as context for a hint.
+    if super::stats::mean_equation(input).is_some() {
+        return true;
+    }
     if is_limit(input)
         || is_derivative(input)
         || is_application_claim(input)
@@ -66,10 +110,13 @@ pub fn is_equation(input: &str) -> bool {
         || is_taylor_claim(input)
         || is_trig_claim(input)
         || is_unit_claim(input)
+        || is_percent_claim(input)
+        || is_proportion_claim(input)
         || is_discrete_claim(input)
         || is_stats_claim(input)
         || is_coord_claim(input)
         || is_complex_claim(input)
+        || is_mat172_claim(input)
         || crate::system::shaped(input)
     {
         return false;
@@ -120,9 +167,32 @@ pub const MAX_LINE_BYTES: usize = 8192;
 /// Checks whether `current` has the same exact solution set as `previous`.
 /// `previous` is context, not proof that it is correct; a Right result says
 /// nothing about the first line of a derivation on its own.
+///
+/// A line with `±` is split into its `+` and `-` readings, never rewritten:
+/// both must hold for green, both must fail for red, and one alone stays
+/// grey (see [`check_plus_minus`]).
 pub fn check_step(previous: &str, current: &str) -> Step {
+    if previous.contains('±') || current.contains('±') {
+        return check_plus_minus(previous, current);
+    }
+    check_step_plain(previous, current)
+}
+
+/// The checker proper, on text with no `±` left. `check_step` is the only
+/// caller allowed to expand a written `±`; a lane never invents a sign.
+fn check_step_plain(previous: &str, current: &str) -> Step {
     if previous.trim().len() > MAX_LINE_BYTES || current.trim().len() > MAX_LINE_BYTES {
         return Step::Unsupported(StepError::Overflow);
+    }
+    // A unit shape with a quantity on only one side is not an algebra step.
+    // The typed path keeps these lines out before it reaches here; the reader
+    // path does not, so refuse them here as well instead of turning `2 m=10`
+    // into a false red scalar equation.
+    if is_one_sided_unit_line(previous) || is_one_sided_unit_line(current) {
+        return Step::Unsupported(StepError::UnsupportedQuantity);
+    }
+    if let Some((previous, current, name)) = normalize_pair(previous, current) {
+        return restore(check_step(&previous, &current), name);
     }
     // A bracket-matrix claim states its whole result, so it is judged on
     // its own and is never compared with another lane's line. It is routed
@@ -295,18 +365,28 @@ pub fn check_step(previous: &str, current: &str) -> Step {
     let prev_sequence = is_sequence_claim(previous);
     let cur_sequence = is_sequence_claim(current);
     if prev_sequence || cur_sequence {
-        if !cur_sequence {
+        let scope = SequenceScope::new(&[previous, current]);
+        if scope.claims_line(0) || scope.claims_line(1) {
+            if !scope.claims_line(1) {
+                return Step::Unsupported(StepError::MixedForms);
+            }
+            return match scope.check_at(1, current) {
+                Ok(SequenceVerdict::Right { .. }) => Step::Right,
+                Ok(SequenceVerdict::Wrong { evidence, .. }) => Step::Wrong {
+                    counterexample: Counterexample::series(evidence),
+                },
+                Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
+                Err(error) => Step::Unsupported(error),
+            };
+        }
+    }
+    // A percent claim is self-contained and exact. It names no variable, so
+    // it neither supplies nor breaks algebra context.
+    if is_percent_claim(previous) || is_percent_claim(current) {
+        if !is_percent_claim(current) {
             return Step::Unsupported(StepError::MixedForms);
         }
-        let scope = SequenceScope::new(&[previous, current]);
-        return match scope.check_at(1, current) {
-            Ok(SequenceVerdict::Right { .. }) => Step::Right,
-            Ok(SequenceVerdict::Wrong { evidence, .. }) => Step::Wrong {
-                counterexample: Counterexample::series(evidence),
-            },
-            Ok(SequenceVerdict::Context) => Step::Unsupported(StepError::UnsupportedSeries),
-            Err(error) => Step::Unsupported(error),
-        };
+        return percent_claim(current).unwrap_or_else(Step::Unsupported);
     }
     // A unit claim is self-contained too. The previous line only refuses a
     // line that mixes units with another lane, so no line is judged twice.
@@ -408,6 +488,12 @@ pub fn check_step(previous: &str, current: &str) -> Step {
             Err(error) => Step::Unsupported(error),
         };
     }
+    // A mean equation with one missing list value is solved for that value
+    // and compared as an ordinary one-variable equation. The written letter
+    // is kept in the evidence.
+    if let Some(step) = super::stats::mean_equation_step(previous, current) {
+        return step;
+    }
     // A bounded trig equation and its claimed finite solution set are one
     // lane. They are recognized before the trig value/identity lane so the
     // same line is never judged twice.
@@ -447,9 +533,74 @@ pub fn check_step(previous: &str, current: &str) -> Step {
         }
         return complex_claim(current);
     }
+    // A Wake Tech MAT-172 self-contained claim is judged on its own and never
+    // compared with another lane's line.
+    let prev_mat172 = is_mat172_claim(previous);
+    let cur_mat172 = is_mat172_claim(current);
+    if prev_mat172 || cur_mat172 {
+        if !cur_mat172 {
+            return Step::Unsupported(StepError::MixedForms);
+        }
+        return match mat172_claim(current) {
+            Ok(MethodCheck::Right) => Step::Right,
+            Ok(MethodCheck::Wrong { evidence }) => Step::Wrong {
+                counterexample: Counterexample::integral(evidence),
+            },
+            Err(error) => Step::Unsupported(error),
+        };
+    }
     match check_relations(previous, current) {
         Ok(step) => step,
         Err(e) => Step::Unsupported(e),
+    }
+}
+
+/// Judges one written claim or step with `±` on both signed readings. The
+/// two readings are checked separately, so a stored line is never rewritten
+/// and no sign is ever invented. Both readings right is green; neither right
+/// but both proven wrong is red; anything else (one reading alone, or a
+/// reading the checker cannot decide) is grey. When the line names `x`, the
+/// union of the two readings is also judged as one solution set, so
+/// `x = (5 ± sqrt(1))/2` can prove the complete roots `2` and `3` that a
+/// single reading leaves incomplete.
+fn check_plus_minus(previous: &str, current: &str) -> Step {
+    // More than one ± on a line can mean independent signs. Two matching
+    // readings do not prove every combination, so such a line stays grey.
+    if previous.matches('±').count() > 1 || current.matches('±').count() > 1 {
+        return Step::Unsupported(StepError::MixedBranches);
+    }
+    let plus = check_step_plain(
+        &previous.replace('±', "+"),
+        &current.replace('±', "+"),
+    );
+    let minus = check_step_plain(
+        &previous.replace('±', "-"),
+        &current.replace('±', "-"),
+    );
+    match (&plus, &minus) {
+        (Step::Right, Step::Right) => return Step::Right,
+        (Step::Right, _) | (_, Step::Right) => {
+            return Step::Unsupported(StepError::MixedBranches)
+        }
+        _ => {}
+    }
+    if previous.contains('x') || current.contains('x') {
+        let branches = |line: &str| {
+            if line.contains('±') {
+                format!("{} or {}", line.replace('±', "+"), line.replace('±', "-"))
+            } else {
+                line.to_string()
+            }
+        };
+        match check_step_plain(&branches(previous), &branches(current)) {
+            Step::Right => return Step::Right,
+            Step::Wrong { counterexample } => return Step::Wrong { counterexample },
+            Step::Unsupported(_) => {}
+        }
+    }
+    match (plus, minus) {
+        (Step::Wrong { counterexample }, Step::Wrong { .. }) => Step::Wrong { counterexample },
+        _ => Step::Unsupported(StepError::MixedBranches),
     }
 }
 

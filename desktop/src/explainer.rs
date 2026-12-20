@@ -342,12 +342,20 @@ pub(crate) fn load_settings(dir: &Path) -> ExplainerSettings {
 }
 
 /// The same whole-file replace the note store uses: write `path.new`,
-/// then rename over `path`, so a crash cannot leave half a settings file
-/// and a failed write leaves the old one standing.
+/// fsync it, then rename over `path`, so a crash cannot leave half a settings
+/// file and a failed write leaves the old one standing.
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let fresh = path.with_extension("new");
-    std::fs::write(&fresh, bytes)?;
-    std::fs::rename(fresh, path)
+    let mut file = std::fs::File::create(&fresh)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(fresh, path)?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 /// Writes the settings file and reports whether it persisted. Callers
@@ -371,29 +379,38 @@ pub(crate) fn apply_save(dir: &Path, save: &ExplainerSave) -> bool {
     apply_save_with(dir, save, &*platform_store())
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    let a = smartnotes::explainer::parse_endpoint(a).ok().map(|e| e.origin());
+    let b = smartnotes::explainer::parse_endpoint(b).ok().map(|e| e.origin());
+    a.is_some() && a == b
+}
+
 fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bool {
     let before = read_file_settings(dir);
     let mut settings = before.clone();
     settings.base_url = save.base_url.clone();
     settings.model = save.model.clone();
-    // Persist the address and model first, and only then touch the key:
-    // if the write fails the save reports failure with the old pairing
-    // still standing, never a new key stored against the old address.
+    // When removing the key or switching away from an existing origin, clear
+    // the old key from the secure store BEFORE writing the new URL to disk.
+    // That way a crash between the two operations can never leave `new_url`
+    // paired with `old_key` (at worst `new_url` starts with no saved key).
+    let must_clear_first =
+        save.remove_key || (!before.base_url.is_empty() && !same_origin(&before.base_url, &save.base_url));
+    if must_clear_first && !store.delete() {
+        return false;
+    }
+    // Persist the address and model before storing any new key: if the write
+    // fails, report failure without writing a new key against the old address.
     if !store_settings(dir, &settings) {
         return false;
     }
-    // A failed removal stops here, so a new key is never stored when the
-    // address is about to be put back.
-    let mut key_ok = !save.remove_key || store.delete();
-    if key_ok {
-        if let Some(key) = &save.key {
-            key_ok = store.store(key);
-        }
+    let mut key_ok = true;
+    if let Some(key) = &save.key {
+        key_ok = store.store(key);
     }
     if !key_ok {
-        // The store still holds the old key, or none. Put the old address
-        // back so that key is never sent to the new one; if even that
-        // write fails, drop the key rather than leave the two paired.
+        // Put the old address back so a failed key update never leaves the new
+        // address standing; if even that fails, clear any stored key.
         if !store_settings(dir, &before) {
             let _ = store.delete();
         }
@@ -401,24 +418,46 @@ fn apply_save_with(dir: &Path, save: &ExplainerSave, store: &dyn KeyStore) -> bo
     key_ok
 }
 
+enum SaveJob {
+    Save(PathBuf, ExplainerSave, EventLoopProxy<Event>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+static SAVES: std::sync::OnceLock<std::sync::mpsc::Sender<SaveJob>> = std::sync::OnceLock::new();
+
 /// Saves run one at a time, in the order they were asked for, on a single
 /// worker: core keeps one pending slot, so unordered saves could leave
 /// the older one last on disk and in the store.
 pub(crate) fn apply_save_queued(dir: PathBuf, save: ExplainerSave, proxy: EventLoopProxy<Event>) {
-    use std::sync::OnceLock;
-    static SAVES: OnceLock<std::sync::mpsc::Sender<(PathBuf, ExplainerSave, EventLoopProxy<Event>)>> = OnceLock::new();
     let tx = SAVES.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, ExplainerSave, EventLoopProxy<Event>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<SaveJob>();
         std::thread::spawn(move || {
-            while let Ok((dir, save, proxy)) = rx.recv() {
-                let ok = apply_save(&dir, &save);
-                let _ = proxy.send_event(Event::ExplainerSaved(ok));
+            while let Ok(job) = rx.recv() {
+                match job {
+                    SaveJob::Save(dir, save, proxy) => {
+                        let ok = apply_save(&dir, &save);
+                        let _ = proxy.send_event(Event::ExplainerSaved(ok));
+                    }
+                    SaveJob::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
             }
         });
         tx
     });
-    if tx.send((dir, save, proxy.clone())).is_err() {
+    if tx.send(SaveJob::Save(dir, save, proxy.clone())).is_err() {
         let _ = proxy.send_event(Event::ExplainerSaved(false));
+    }
+}
+
+/// Waits briefly for any queued explainer save to finish before process exit
+/// so closing the window right after Save cannot split a settings/key write.
+pub(crate) fn flush_saves() {
+    let Some(tx) = SAVES.get() else { return };
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(0);
+    if tx.send(SaveJob::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv_timeout(Duration::from_secs(2));
     }
 }
 
@@ -813,5 +852,57 @@ mod tests {
         assert_eq!(store.find().as_deref(), Some("old-key"), "the old key pairing still stands");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn origin_change_deletes_old_key_before_writing_new_address() {
+        struct OrderingStore {
+            path: PathBuf,
+            key: std::sync::Mutex<Option<String>>,
+            saw_old_url_on_delete: std::sync::atomic::AtomicBool,
+        }
+        impl KeyStore for OrderingStore {
+            fn find(&self) -> Option<String> {
+                self.key.lock().unwrap().clone()
+            }
+            fn store(&self, key: &str) -> bool {
+                *self.key.lock().unwrap() = Some(key.to_string());
+                true
+            }
+            fn delete(&self) -> bool {
+                let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+                if text.contains("old.example.com") && !text.contains("new.example.com") {
+                    self.saw_old_url_on_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                *self.key.lock().unwrap() = None;
+                true
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("smartnotes-explainer-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = settings_path(&dir);
+        std::fs::write(&path, r#"{"base_url":"https://old.example.com","model":"old-model"}"#).unwrap();
+
+        let store = OrderingStore {
+            path: path.clone(),
+            key: std::sync::Mutex::new(Some("old-key".into())),
+            saw_old_url_on_delete: std::sync::atomic::AtomicBool::new(false),
+        };
+        let save = ExplainerSave {
+            base_url: "https://new.example.com".into(),
+            model: "new-model".into(),
+            key: Some("new-key".into()),
+            remove_key: true,
+        };
+        assert!(apply_save_with(&dir, &save, &store));
+        assert!(
+            store.saw_old_url_on_delete.load(std::sync::atomic::Ordering::SeqCst),
+            "old key must be deleted while old URL is still on disk so a crash cannot pair old key with new URL"
+        );
+        assert_eq!(store.find().as_deref(), Some("new-key"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("new.example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

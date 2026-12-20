@@ -27,7 +27,7 @@ pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
 
 /// Judges one exact constant claim on its own two exact values. A claim
 /// outside the bounded slice is grey by name, never a guess.
-fn claim(line: &str) -> Step {
+pub(super) fn claim(line: &str) -> Step {
     let unsupported = || Step::Unsupported(StepError::UnsupportedConstant);
     let ops = relation_ops(line);
     if ops.len() != 1 {
@@ -95,11 +95,11 @@ fn claim(line: &str) -> Step {
 }
 
 /// The exact order of two rationals, by their difference.
-fn order(a: Rational, b: Rational) -> Option<std::cmp::Ordering> {
+pub(super) fn order(a: Rational, b: Rational) -> Option<std::cmp::Ordering> {
     a.minus(b).map(|difference| difference.numer().cmp(&0))
 }
 
-fn holds(op: Op, order: std::cmp::Ordering) -> bool {
+pub(super) fn holds(op: Op, order: std::cmp::Ordering) -> bool {
     use std::cmp::Ordering;
     match op {
         Op::Eq => order == Ordering::Equal,
@@ -134,7 +134,11 @@ fn pi_polynomial(expr: &Expr) -> Option<Polynomial> {
             if !(0..=MAX_PI_POWER).contains(by) {
                 return None;
             }
-            pi_polynomial(base)?.pow(*by as u32).ok()
+            let poly = pi_polynomial(base)?;
+            if *by == 0 && poly.is_zero() {
+                return None;
+            }
+            poly.pow(*by as u32).ok()
         }
         _ => None,
     }

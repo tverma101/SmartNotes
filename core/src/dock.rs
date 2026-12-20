@@ -20,7 +20,7 @@ const BACKS: f32 = 2.0 * 44.0;
 /// Room around a dividing line.
 const RULE: f32 = 17.0;
 const CELL: f32 = 54.0;
-/// How wide the settings are. The same for every tool, so nothing moves.
+/// How wide the settings are when there is room. The same for every tool, so nothing moves.
 const SET: f32 = 352.0;
 const ONE_ROW: f32 = 2.0 * PAD + BACKS + 2.0 * RULE + 7.0 * CELL + SET;
 /// How much of the tray shows when it's out of the way.
@@ -76,7 +76,7 @@ impl App {
     }
 
     fn cell(&self) -> f32 {
-        ((self.span() - 2.0 * LOW - 2.0 * PAD - RULE) / 9.0).min(CELL)
+        ((self.span() - 2.0 * LOW - 2.0 * PAD - RULE) / 9.0).clamp(12.0, CELL)
     }
 
     fn backs(&self) -> f32 {
@@ -99,7 +99,7 @@ impl App {
     fn strip(&self) -> Rect {
         let b = self.tray();
         if self.stacked() {
-            let w = (SET + 2.0 * PAD).min(self.span() - 16.0);
+            let w = (SET + 2.0 * PAD).min((self.span() - 16.0).max(120.0));
             return rect(((self.span() - w) / 2.0).round(), b.y - GAP - STRIP, w, STRIP);
         }
         rect(b.right() - PAD - SET, b.y, SET, b.h)
@@ -198,16 +198,19 @@ impl App {
             Tool::Eraser => eraser(l, cx, tip, low),
             Tool::Lasso => icon(l, LASSO, cx, cy, 1.3, ink),
             Tool::Shape => {
-                l.round(rect(cx - 15.0, cy - 13.0, 18.0, 18.0), 3.0, EDGE, COBALT, ink);
-                l.round(rect(cx - 5.0, cy - 5.0, 19.0, 19.0), 9.5, EDGE, AMBER, ink);
+                // Narrow cells shrink the glyph with them.
+                let k = (c.w / 44.0).min(1.0);
+                l.round(rect(cx - 15.0 * k, cy - 13.0 * k, 18.0 * k, 18.0 * k), 3.0 * k, EDGE, COBALT, ink);
+                l.round(rect(cx - 5.0 * k, cy - 5.0 * k, 19.0 * k, 19.0 * k), 9.5 * k, EDGE, AMBER, ink);
             }
             Tool::Words => l.text_mid(&mut self.scene.text, Face::SemiBold, if c.w < 44.0 { 19.0 } else { 24.0 }, cx, cy + if c.w < 44.0 { 7.0 } else { 8.5 }, ink, "Aa"),
             Tool::Question => {
-                // As it looks on the page.
-                l.round(rect(cx - 15.0, cy - 12.0, 30.0, 24.0), 4.0, EDGE, if rise > 0.5 { PICK } else { CARD }, ink);
-                l.fill(rect(cx + 3.0, cy - 12.0, 12.0, 12.0), ink);
-                l.fill(rect(cx - 10.0, cy + 5.0, 14.0, 1.8), IDLE);
-                l.fill(rect(cx - 10.0, cy - 1.0, 9.0, 1.8), IDLE);
+                // As it looks on the page, in the room the cell has.
+                let k = (c.w / 44.0).min(1.0);
+                l.round(rect(cx - 15.0 * k, cy - 12.0 * k, 30.0 * k, 24.0 * k), 4.0 * k, EDGE, if rise > 0.5 { PICK } else { CARD }, ink);
+                l.fill(rect(cx + 3.0 * k, cy - 12.0 * k, 12.0 * k, 12.0 * k), ink);
+                l.fill(rect(cx - 10.0 * k, cy + 5.0 * k, 14.0 * k, 1.8 * k), IDLE);
+                l.fill(rect(cx - 10.0 * k, cy - 1.0 * k, 9.0 * k, 1.8 * k), IDLE);
             }
         }
     }
@@ -224,7 +227,9 @@ impl App {
             Tool::Pen => {
                 self.weigh(at(0.0, 120.0), kit.sizes[kit.nib as usize % 4], kit.color);
                 let five = QUICK.map(|k| (PALETTE[k as usize], Hit::Color(k)));
-                let step = 38.0;
+                // A narrow strip squeezes the colours together so the
+                // wheel stays inside it; at full width this is 38.
+                let step = ((s.w - 124.0) / 6.0).clamp(1.0, 38.0);
                 for (i, (c, hit)) in five.into_iter().chain([(kit.extra, Hit::Ink(kit.extra))]).enumerate() {
                     let r = at(124.0 + i as f32 * step, step);
                     self.swatch(r, c, c == kit.color);
@@ -236,44 +241,63 @@ impl App {
             }
             Tool::Marker => {
                 self.weigh(at(0.0, 120.0), kit.marker_size, kit.marker);
+                let step = ((s.w - 128.0) / MARKERS.len() as f32).clamp(1.0, 37.0);
                 for (i, c) in MARKERS.into_iter().enumerate() {
-                    let r = at(128.0 + i as f32 * 37.0, 37.0);
+                    let r = at(128.0 + i as f32 * step, step);
                     self.swatch(r, c, c == kit.marker);
                     self.hit(r, Hit::Marker(i as u8));
                 }
             }
             Tool::Eraser => {
-                self.weigh(at(0.0, 124.0), kit.rub_size, IDLE);
-                let r = rect(s.x + 138.0, cy - 21.0, s.w - 138.0, 42.0);
+                let sw = 124.0f32.min(s.w * 0.45).max(40.0);
+                let gap = 14.0f32.min((s.w - sw) * 0.1).max(4.0);
+                self.weigh(at(0.0, sw), kit.rub_size, IDLE);
+                let r = rect(s.x + sw + gap, cy - 21.0, (s.w - sw - gap).max(1.0), 42.0);
                 self.choices(r, &[("Whole", Hit::Rub(false), !kit.rub), ("Part", Hit::Rub(true), kit.rub)]);
             }
             Tool::Lasso => {
-                let r = rect(s.x + 4.0, cy - 21.0, 214.0, 42.0);
+                let cw = 214.0f32.min((s.w - 92.0).max(s.w * 0.6)).max(1.0);
+                let r = rect(s.x + 4.0, cy - 21.0, cw, 42.0);
                 self.choices(r, &[("Freehand", Hit::LassoBox(false), !kit.lasso_box), ("Box", Hit::LassoBox(true), kit.lasso_box)]);
-                let r = at(226.0, s.w - 226.0);
-                self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, "Select all");
+                let gap = 12.0f32.min((s.w - cw - 4.0) * 0.15).max(4.0);
+                let ax = cw + 4.0 + gap;
+                let r = at(ax, (s.w - ax).max(1.0));
+                let label = self.scene.text.fit(Face::SemiBold, 15.0, "Select all", (r.w - 4.0).max(12.0));
+                self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, &label);
                 self.hit(r, Hit::SelectAll);
             }
             Tool::Shape => {
                 let all = [(Shape::Any, SCRIBBLE), (Shape::Line, LINE_), (Shape::Arrow, ARROW), (Shape::Box, BOX), (Shape::Ellipse, ROUND), (Shape::Triangle, TRIANGLE)];
+                // The colour stays in the strip, and the shapes share what
+                // is left of it: 49 apart at full width.
+                let color_at = 300.0f32.min(s.w - 46.0).max(0.0);
+                let step = ((color_at - 6.0) / all.len() as f32).clamp(1.0, 49.0);
                 for (i, (shape, glyph)) in all.into_iter().enumerate() {
-                    let ink = self.knob(at(i as f32 * 49.0, 49.0), kit.shape == shape, Hit::Shape(shape));
-                    icon(&mut self.scene.ui, glyph, s.x + i as f32 * 49.0 + 24.5, cy, 0.95, ink);
+                    let ink = self.knob(at(i as f32 * step, step), kit.shape == shape, Hit::Shape(shape));
+                    icon(&mut self.scene.ui, glyph, s.x + i as f32 * step + step / 2.0, cy, 0.95, ink);
                 }
-                self.own_color(at(300.0, 46.0), Menu::Pen);
+                self.own_color(at(color_at, 46.0), Menu::Pen);
             }
             Tool::Words => {
+                let size_w = 46.0f32.min(((s.w - 110.0) / 4.0).max(16.0));
                 for (i, size) in [16.0, 20.0, 25.0, 31.0].into_iter().enumerate() {
-                    let c = at(i as f32 * 46.0, 46.0);
+                    let c = at(i as f32 * size_w, size_w);
                     let ink = self.knob(c, kit.words as usize == i, Hit::Words(i as u8));
-                    self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, size, c.x + 23.0, cy + size * 0.35, ink, "A");
+                    self.scene.ui.text_mid(&mut self.scene.text, Face::Regular, size, c.x + size_w / 2.0, cy + size * 0.35, ink, "A");
                 }
-                let c = at(196.0, 46.0);
+                // Bold, colour and more share what the sizes leave: 46 each
+                // at full width, narrower in a narrow strip.
+                let start = 4.0 * size_w + 12.0f32.min((s.w - 4.0 * size_w) * 0.1).max(2.0);
+                let rem = (s.w - start).max(3.0);
+                let g1 = 8.0f32.min(rem * 0.08);
+                let g2 = 6.0f32.min(rem * 0.06);
+                let w = ((rem - g1 - g2) / 3.0).clamp(1.0, 46.0);
+                let c = at(start, w);
                 let ink = self.knob(c, kit.look.bold, Hit::Bold);
-                self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 20.0, c.x + 23.0, cy + 7.0, ink, "B");
-                self.own_color(at(250.0, 46.0), Menu::Words);
-                let c = at(302.0, 46.0);
-                icon(&mut self.scene.ui, MORE, c.x + 23.0, cy, 1.0, TEXT);
+                self.scene.ui.text_mid(&mut self.scene.text, Face::SemiBold, 20.0, c.x + w / 2.0, cy + 7.0, ink, "B");
+                self.own_color(at(start + w + g1, w), Menu::Words);
+                let c = at(start + 2.0 * w + g1 + g2, w);
+                icon(&mut self.scene.ui, MORE, c.x + w / 2.0, cy, 1.0, TEXT);
                 self.hit(c, Hit::Menu(Menu::Words));
             }
             Tool::Question => {
@@ -282,9 +306,9 @@ impl App {
                 // place; choosing it here is the only setup the scaffold
                 // needs, because its cells take their roles from where
                 // the user drags them.
-                // The settings strip is SET wide for every tool. The choice
-                // stays compact so a hint fits beside it, and on a worksheet
-                // "Find them all" keeps the right end.
+                // The settings strip is SET wide when there is room. The
+                // choice stays compact so a hint fits beside it, and on a
+                // worksheet "Find them all" keeps the right end.
                 let tail = if printed { 162.0 } else { 0.0 };
                 let kinds = rect(s.x + 8.0, cy - 21.0, 160.0, 42.0);
                 self.choices(kinds, &[
@@ -301,11 +325,17 @@ impl App {
                     l.text(&mut self.scene.text, Face::Regular, 15.0, start, cy + 5.0, SOFT, hint);
                 }
                 if printed {
-                    let r = rect(s.right() - 154.0, cy - 21.0, 150.0, 42.0);
-                    let l = &mut self.scene.ui;
-                    l.round(r, 13.0, EDGE, CARD, TEXT);
-                    l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, "Find them all");
-                    self.hit(r, Hit::FindQuestions);
+                    // Kept off the choices, and inside the strip: it is
+                    // only drawn where it fits whole.
+                    let x = (s.right() - 154.0).max(kinds.right() + 8.0);
+                    let w = (s.right() - 4.0 - x).min(150.0);
+                    if w >= 60.0 {
+                        let r = rect(x, cy - 21.0, w, 42.0);
+                        let l = &mut self.scene.ui;
+                        l.round(r, 13.0, EDGE, CARD, TEXT);
+                        l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, r.x + r.w / 2.0, cy + 5.0, TEXT, "Find them all");
+                        self.hit(r, Hit::FindQuestions);
+                    }
                 }
             }
         }

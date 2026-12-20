@@ -12,3 +12,8 @@
 - Never lose a note. A file that won't open is set aside, not overwritten.
 - Test behaviour in `core/tests/app.rs`. To see a change, run
   `cargo run --release -- out/` and look at the pictures.
+- Tablet test builds use `SMARTNOTES_APP_ID=com.tverma101.smartnotes.laneN`
+  (never the production id). `android/build.sh` automatically labels them
+  `SmartNotes Dev L<N>` (requiring `Dev` in any custom lane label) and swaps in
+  the blue `DEV` icon from `android/dev-res/`. Keep device kits, serials, APKs
+  and screenshots outside the repo, and never touch the real app or display 0.
