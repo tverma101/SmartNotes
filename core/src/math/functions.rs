@@ -72,6 +72,7 @@ struct DerivStmt {
 /// How one limit body stands against a claimed value or a previous body:
 /// proved equal in a punctured neighbourhood, proved different at a
 /// named point, or not decided by the exact checks we allow here.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 enum LimitStep {
     Equal,
@@ -2418,12 +2419,6 @@ impl FunctionScope {
         Some(kept)
     }
 
-    /// Whether `c = ...` is inside the interval of the mean value line.
-    pub(crate) fn mean_value_keeps(&self, ratio: &str, answer: &str) -> bool {
-        let value = answer.split_once('=').and_then(|(_, value)| parse(value).ok());
-        self.mean_equation(ratio).zip(value).and_then(|((_, low, high), value)| self.inside(&value, low, high)).unwrap_or(false)
-    }
-
     /// Whether `line` gives just the answers inside the interval of the mean
     /// value line above it, out of all its equation has.
     pub(crate) fn mean_value_answer(&self, ratio: &str, line: &str) -> bool {
@@ -2647,6 +2642,7 @@ enum BodyMode {
     Stated,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 enum StmtStatus {
     Proven,

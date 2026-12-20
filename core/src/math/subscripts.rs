@@ -2,6 +2,7 @@ use super::*;
 use std::collections::HashMap;
 
 /// The verdict for one subscripted line (`x_1 = ...`, `L_4 = ...`).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SubscriptVerdict {
     /// The line supplies a value or a recurrence; it is context.

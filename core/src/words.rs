@@ -138,19 +138,8 @@ pub struct Run {
 pub(crate) struct Set {
     pub lay: std::rc::Rc<crate::mathtext::Layout>,
     /// Letter size, in page units.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub em: f32,
-    /// How far in it starts. It is not as wide as the text it stands for.
-    pub x: f32,
-}
-
-impl Run {
-    /// How far in the line starts and how wide it is as it is drawn now.
-    pub(crate) fn span(&self, editing: bool) -> (f32, f32) {
-        match self.set.as_ref().filter(|_| !editing) {
-            Some(s) => (s.x, s.lay.width * s.em),
-            None => (self.x, self.w),
-        }
-    }
 }
 
 /// Whether a line is maths and nothing else: it says or asks something, with
@@ -824,11 +813,6 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
     })
 }
 
-/// Where the last row ends.
-pub(crate) fn foot(runs: &[Run]) -> f32 {
-    runs.last().map_or(0.0, |r| r.y + r.h)
-}
-
 /// How tall the rows `runs` would make are together, without checking the
 /// text. Sizing a box while typing asks this per keystroke; checking every
 /// line again just to add them up lags the keyboard.
@@ -873,7 +857,7 @@ fn runs_inner(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f3
             let state = if i == last { para_state.clone() } else { None };
             let maths = if last == 0 { set_as_maths(t, para, size, look, room) } else { None };
             let (h, base) = row(maths.as_ref(), size);
-            let set = maths.map(|(lay, em)| Set { x: start(lay.width * em), lay: std::rc::Rc::new(lay), em });
+            let set = maths.map(|(lay, em)| Set { lay: std::rc::Rc::new(lay), em });
             out.push(Run { text: line, x, w, y, h, base, mark, sum, state, para: k, para_state, set });
             y += h;
         }
