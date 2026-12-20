@@ -134,6 +134,8 @@ impl ApplicationHandler<Event> for Shell {
         let d = window.scale_factor() as f32;
         self.app.resize(size.width as f32 / d, size.height as f32 / d, d);
         self.out = Some((screen, window));
+        // A full-screen ask made before the window existed was dropped.
+        self.app.shell_attached();
     }
 
     fn new_events(&mut self, el: &ActiveEventLoop, _: StartCause) {
@@ -197,6 +199,9 @@ impl ApplicationHandler<Event> for Shell {
                     let d = w.scale_factor() as f32;
                     screen.resize(s.width, s.height);
                     self.app.resize(s.width as f32 / d, s.height as f32 / d, d);
+                    // Leaving full screen with the window's own control
+                    // resizes it; follow, so the next F11 isn't lost.
+                    self.app.shell_full(w.fullscreen().is_some());
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {

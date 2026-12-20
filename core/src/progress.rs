@@ -50,6 +50,10 @@ pub struct Event {
 #[serde(default)]
 pub struct History {
     pub events: Vec<Event>,
+    /// The file on disk could not be read or set aside, so it must not be
+    /// written over until it can be read again.
+    #[serde(skip)]
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +119,8 @@ fn hash_text(text: &str) -> u64 {
 }
 
 /// The hashed note number events are keyed by. The note number itself is
-/// never written to the history file.
+/// not written to the history file, but this hash is not secret: note
+/// numbers are small, so anyone with the file can match a hash to its note.
 pub fn note_key(id: crate::model::Id) -> u64 {
     hash(&[0x6e6f_7465, id])
 }
@@ -195,8 +200,9 @@ fn load_from(dir: &Path) -> History {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return History::default(),
-        // There, but unreadable: set aside below like any other bad file.
-        Err(_) => Vec::new(),
+        // There, but not readable just now (permissions, a busy file): leave
+        // it in place and keep saves from writing over it.
+        Err(_) => return History { held: true, ..History::default() },
     };
     let version_ok = serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
@@ -209,8 +215,11 @@ fn load_from(dir: &Path) -> History {
             h
         }
         None => {
-            // Keep what cannot be read, out of the way, as notes are kept.
-            let _ = fs::rename(&path, dir.join("progress.unreadable"));
+            // Keep what cannot be read, out of the way, as notes are kept:
+            // numbered, so a second bad file never replaces the first.
+            if crate::store::set_aside(&path).is_err() {
+                return History { held: true, ..History::default() };
+            }
             History::default()
         }
     }
@@ -235,6 +244,16 @@ fn save_to(dir: &Path, history: &History) -> io::Result<()> {
 
 /// Writes `history` to `dir` atomically, keeping the newest events.
 pub fn save(dir: &Path, history: &mut History) -> io::Result<()> {
+    if history.held {
+        // Try the held-back file again; save only once it has been read
+        // (or set aside), keeping both its events and these.
+        let on_disk = load_from(dir);
+        if on_disk.held {
+            return Err(io::Error::other("progress history not readable; not overwritten"));
+        }
+        history.held = false;
+        history.absorb(on_disk);
+    }
     bound(&mut history.events);
     save_to(dir, history)
 }
@@ -243,6 +262,9 @@ pub fn save(dir: &Path, history: &mut History) -> io::Result<()> {
 /// and writes the result to `dir`. Returns how many events were new.
 pub fn merge(dir: &Path, from: &Path) -> io::Result<usize> {
     let mut here = load_from(dir);
+    if here.held {
+        return Err(io::Error::other("progress history not readable; not overwritten"));
+    }
     let added = here.absorb(load_from(from));
     save_to(dir, &here)?;
     Ok(added)
@@ -625,7 +647,9 @@ impl App {
         let seen_before = self.progress_attempts.contains(&step)
             || self.progress.events.iter().any(|e| e.step == step);
         self.progress_attempts.insert(step);
-        if self.progress.events.iter().any(|e| e.key == key) {
+        // One event per step and verdict: the same line read again, or
+        // lightly rewritten with the same verdict, is not new work.
+        if self.progress.events.iter().any(|e| e.key == key || (e.step == step && e.right == right)) {
             return;
         }
         if !self.shelf.prefs.progress {
@@ -881,9 +905,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let other = dir.join("other");
         fs::create_dir_all(&other).unwrap();
-        let mut h = History { events: vec![ev(Concept::Limits, 10, true, true, false, 7)] };
+        let mut h = History { events: vec![ev(Concept::Limits, 10, true, true, false, 7)], ..History::default() };
         save(&dir, &mut h).unwrap();
-        let mut h2 = History { events: vec![ev(Concept::Limits, 10, true, true, false, 7), ev(Concept::Units, 20, false, false, false, 8)] };
+        let mut h2 = History { events: vec![ev(Concept::Limits, 10, true, true, false, 7), ev(Concept::Units, 20, false, false, false, 8)], ..History::default() };
         save(&other, &mut h2).unwrap();
         assert_eq!(merge(&dir, &other).unwrap(), 1, "the shared event is not duplicated");
         assert_eq!(load(&dir).events.len(), 2);
@@ -894,6 +918,11 @@ mod tests {
         assert!(got.events.is_empty());
         assert!(dir.join("progress.unreadable").exists(), "the unreadable file is kept aside");
         assert!(!dir.join(FILE).exists());
+        // A second bad file is numbered, never written over the first.
+        fs::write(dir.join(FILE), b"also not json").unwrap();
+        assert!(load(&dir).events.is_empty());
+        assert_eq!(fs::read(dir.join("progress.unreadable")).unwrap(), b"not json");
+        assert_eq!(fs::read(dir.join("progress-2.unreadable")).unwrap(), b"also not json");
         let _ = fs::remove_dir_all(&dir);
     }
 }

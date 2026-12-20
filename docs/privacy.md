@@ -21,12 +21,15 @@ public in this repository.
 
 Everything you make in SmartNotes is stored in the app's private storage on
 your tablet: notes, ink, typed text, graphs, pages, folders and tags,
-pictures, imported PDFs, voice recordings and settings. Checking math,
+pictures, imported PDFs, voice recordings, settings and, when it is on,
+your progress history (which topics your checked lines were right or wrong
+in, with times, but not the lines themselves). Checking math,
 including reading handwriting with the optional reader, runs on the tablet.
 
 Android's automatic cloud backup is turned off for SmartNotes. Your notes
 leave the tablet only when you send them yourself: when you save, share or
-print a PDF or picture, or export a backup file to a place you choose.
+print a PDF or picture, or export a backup file to a place you choose. A
+backup file includes the progress history.
 
 ## Permissions
 

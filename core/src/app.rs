@@ -1065,6 +1065,9 @@ pub struct App {
     /// The tablet is in dark mode.
     night: bool,
     told: (bool, bool, bool),
+    /// A shell attached a new surface or window, which starts with its own
+    /// idea of dark, awake and full screen, so all three are said again.
+    retell: bool,
     /// The colour being mixed.
     pub(crate) hsv: [f32; 3],
     dropper: bool,
@@ -1554,6 +1557,7 @@ impl App {
             room: 0,
             night: false,
             told: (false, false, false),
+            retell: false,
             hsv: [0.6, 0.8, 1.0],
             dropper: false,
             asks: Vec::new(),
@@ -1732,6 +1736,27 @@ impl App {
     pub fn set_shut(&mut self, strip: f32) {
         self.shut = strip.max(0.0);
         self.dirty = true;
+    }
+
+    /// A shell has a new surface or window (an Android activity made again,
+    /// a desktop window opened). It starts out not knowing dark, awake or
+    /// full screen, so the next frame says all three again.
+    pub fn shell_attached(&mut self) {
+        self.retell = true;
+        self.dirty = true;
+    }
+
+    /// The shell's window entered or left full screen by itself (the
+    /// system's own control), so the app follows instead of asking again.
+    pub fn shell_full(&mut self, on: bool) {
+        // An ask still on its way is not a change by the system.
+        if self.retell || self.told.2 != self.full {
+            return;
+        }
+        if on != self.full {
+            self.set_full(on);
+        }
+        self.told.2 = on;
     }
 
     /// Gives the page the whole window, or brings the bars back.
@@ -2044,13 +2069,14 @@ impl App {
             self.toast = None;
         }
         let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some(), self.full);
-        if want.0 != self.told.0 {
+        let retell = std::mem::take(&mut self.retell);
+        if retell || want.0 != self.told.0 {
             self.asks.push(Ask::Dark(want.0));
         }
-        if want.1 != self.told.1 {
+        if retell || want.1 != self.told.1 {
             self.asks.push(Ask::Awake(want.1));
         }
-        if want.2 != self.told.2 {
+        if retell || want.2 != self.told.2 {
             self.asks.push(Ask::Full(want.2));
         }
         self.told = want;

@@ -73,7 +73,7 @@ impl App {
             line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums)),
             line("Answer sums as I write", "Handwritten 12 × 4 = shows its answer", End::Switch(Set::LiveSums)),
         ]);
-        self.group(c, "Progress", vec![line("Keep a progress history", "Checked lines are counted on this tablet only", End::Switch(Set::Progress))]);
+        self.group(c, "Progress", vec![line("Keep a progress history", "Counted on this tablet and kept in your backups", End::Switch(Set::Progress))]);
         self.draw_questions(c);
         if self.can.reader_download {
             self.draw_reader_download(c);

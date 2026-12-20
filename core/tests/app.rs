@@ -13323,10 +13323,10 @@ fn restoring_a_backup_merges_progress_without_duplicates() {
     let dir = folder("progress-restore");
     let backup = folder("progress-backup");
     let app = App::load(1200.0, 750.0, 2.0, &dir);
-    let mut h = smartnotes::progress::History { events: vec![ev(1)] };
+    let mut h = smartnotes::progress::History { events: vec![ev(1)], ..Default::default() };
     smartnotes::progress::save(&dir, &mut h).unwrap();
     let bk = App::load(1200.0, 750.0, 2.0, &backup);
-    let mut h2 = smartnotes::progress::History { events: vec![ev(1), ev(2)] };
+    let mut h2 = smartnotes::progress::History { events: vec![ev(1), ev(2)], ..Default::default() };
     smartnotes::progress::save(&backup, &mut h2).unwrap();
     let mut shelf = app.shelf.clone();
     let notes = app.notes.clone();

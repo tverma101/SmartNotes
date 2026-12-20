@@ -133,9 +133,24 @@ fn answer_span(chars: &[char]) -> std::ops::Range<usize> {
     if ["int", "lim", "sum", "d/d", "∫", "∑"].iter().any(|word| tail.contains(word)) {
         return none;
     }
-    let end = [" for ", " where ", " when ", " if ", ","]
+    // A comma ends the answer only outside brackets, so a point or a list
+    // such as (1, 3) stays whole.
+    let mut depth = 0i32;
+    let top_comma = tail
+        .char_indices()
+        .find(|&(_, c)| {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            c == ',' && depth <= 0
+        })
+        .map(|(byte, _)| byte);
+    let end = [" for ", " where ", " when ", " if "]
         .iter()
         .filter_map(|word| tail.find(word))
+        .chain(top_comma)
         .min()
         .map_or(chars.len(), |byte| at + 1 + tail[..byte].chars().count());
     at + 1..end

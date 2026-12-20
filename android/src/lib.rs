@@ -429,7 +429,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     drop(out.take());
                     let (dw, dh) = (w as f32 / density, h as f32 / density);
                     match &mut app {
-                        Some(a) => a.resize(dw, dh, density),
+                        Some(a) => {
+                            a.resize(dw, dh, density);
+                            // A new surface can mean a new activity, which
+                            // starts with the bars shown and light mode.
+                            a.shell_attached();
+                        }
                         None => {
                             // Older builds left a plaintext key file here
                             // when the process died mid-handoff, and a call

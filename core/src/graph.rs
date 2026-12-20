@@ -90,13 +90,13 @@ impl Aid {
     pub fn said(&self) -> bool {
         self.offer.is_some()
     }
-    /// How this stroke was, and how far it has come, if it's being tidied.
     /// Sets the strokes being tidied, as they were, from outside the
     /// graph sketches (the lines-as-I-write tidy in app.rs).
     pub(crate) fn morph_from(&mut self, at: f64, from: Vec<(usize, Vec<Point>)>) {
         self.morph = Some((at, from));
     }
 
+    /// How this stroke was, and how far it has come, if it's being tidied.
     pub fn morphing(&self, i: usize, now: f64) -> Option<(&[Point], f32)> {
         let (start, all) = self.morph.as_ref()?;
         let (_, from) = all.iter().find(|m| m.0 == i)?;

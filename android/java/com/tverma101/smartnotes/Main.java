@@ -91,7 +91,8 @@ public final class Main extends Activity {
             Insets top = in.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
             // A hidden bar can still take the taps where it was. The page
             // goes under it; the app keeps its own buttons above.
-            Insets low = in.getInsets(WindowInsets.Type.tappableElement());
+            // getInsets reports nothing for hidden bars, so ignore visibility.
+            Insets low = in.getInsetsIgnoringVisibility(WindowInsets.Type.tappableElement());
             Pad.shut(low.bottom / getResources().getDisplayMetrics().density);
             if (full) low = Insets.NONE;
             v.setPadding(Math.max(top.left, low.left), top.top, Math.max(top.right, low.right), Math.max(top.bottom, low.bottom));
