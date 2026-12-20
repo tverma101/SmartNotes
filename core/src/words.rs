@@ -1042,7 +1042,7 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key, foot, height, laid_out_bytes, only_maths, runs, MAX_LAID_BYTES};
+    use super::{answer, checks, context, equation, ignore_key, height, laid_out_bytes, only_maths, runs, MAX_LAID_BYTES};
     use crate::draw::Text;
     use crate::model::Look;
     use crate::check::LineState;
@@ -1723,7 +1723,7 @@ mod tests {
             ("lim_{x->0} sin(x)/x = 1\nso\nd/dx (x^2/2) = x", &numbered, 60.0),
         ] {
             let laid = runs(&t, text, 20.0, look, 0, room, false);
-            let (a, b) = (height(&t, text, 20.0, look, room), foot(&laid));
+            let (a, b) = (height(&t, text, 20.0, look, room), laid.last().map_or(0.0, |r| r.y + r.h));
             assert!((a - b).abs() < 0.01, "{text:?} room {room}: {a} against {b}");
             assert!(laid.windows(2).all(|w| w[0].y + w[0].h == w[1].y), "rows meet");
         }
