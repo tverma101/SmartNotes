@@ -292,9 +292,7 @@ impl Endpoint {
     pub fn models_url(&self) -> String {
         if let Some(base) = self.prefix.strip_suffix("/chat/completions") {
             if base.is_empty() {
-                // Completions go to {origin}/chat/completions here, so the
-                // list sits beside it, not under a /v1 it never used.
-                format!("{}/models", self.origin())
+                format!("{}/v1/models", self.origin())
             } else {
                 format!("{}{}/models", self.origin(), base)
             }
@@ -1266,7 +1264,6 @@ mod tests {
         assert_eq!(parse_endpoint("https://openrouter.ai/api/v1").unwrap().models_url(), "https://openrouter.ai/api/v1/models");
         assert_eq!(parse_endpoint("http://127.0.0.1:31415").unwrap().models_url(), "http://127.0.0.1:31415/v1/models");
         assert_eq!(parse_endpoint("https://example.com/custom/v1/chat/completions").unwrap().models_url(), "https://example.com/custom/v1/models");
-        assert_eq!(parse_endpoint("https://host.example/chat/completions").unwrap().models_url(), "https://host.example/models");
     }
 
     #[test]

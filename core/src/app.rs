@@ -4791,13 +4791,7 @@ impl App {
     /// Whether a tip's answer says more than its corrected step does.
     pub(crate) fn tip_has_distinct_answer(tip: &LiveTip) -> bool {
         let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        // Under a corrected step only a worked final answer is drawn, so only
-        // that counts there; with no step the short answer shows as words.
-        let answer = match tip.ghost_text {
-            Some(_) => tip.final_answer.as_deref(),
-            None => tip.final_answer.as_deref().or(tip.answer.as_deref()),
-        }
-        .filter(|a| !a.trim().is_empty());
+        let answer = tip.final_answer.as_deref().or(tip.answer.as_deref()).filter(|a| !a.trim().is_empty());
         match (tip.ghost_text.as_deref(), answer) {
             (Some(eq), Some(ans)) => norm(eq) != norm(ans),
             (None, Some(_)) => true,
@@ -4972,7 +4966,14 @@ impl App {
         self.explain_models_for.clear();
         self.explain_models_loading = false;
         self.explain_models_note.clear();
-        self.explain_models_flight = None;
+        // A list still queued never reaches the shell. One the shell already
+        // took stays as the busy guard until it answers or its deadline
+        // passes; its reply is dropped if the address has changed.
+        let queued = self.explain_request.as_ref().map(|r| r.id);
+        if self.explain_models_flight.as_ref().is_some_and(|f| Some(f.0) == queued) {
+            self.explain_request = None;
+            self.explain_models_flight = None;
+        }
         self.explain_models_filter.clear();
         self.explain_models_scope = explainer::ModelScope::Free;
         self.explain_models_limit = FIRST_MODELS;
@@ -5264,7 +5265,7 @@ impl App {
 
     /// Whether the saved key belongs to the address shown. Saving a new
     /// origin drops the key, so another provider's draft never claims it.
-    fn explainer_key_follows(&self) -> bool {
+    pub(crate) fn explainer_key_follows(&self) -> bool {
         let shown = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
         shown.is_some() && shown == self.explainer.origin()
     }
@@ -5370,6 +5371,13 @@ impl App {
     }
 
     pub(crate) fn remove_explainer_key(&mut self) {
+        // On a pane the saved key does not belong to, the button only
+        // throws away a key typed there.
+        if !(self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none())) {
+            self.explain_key.clear();
+            self.dirty = true;
+            return;
+        }
         if self.explainer_pending.is_some() {
             self.say("Wait for the explainer settings to save");
             return;

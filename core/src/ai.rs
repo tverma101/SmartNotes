@@ -442,11 +442,11 @@ impl App {
         l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, save.x + 52.0, save.y + 26.0, CARD, "Save");
         l.text(&mut self.scene.text, Face::Regular, 14.0, save.right() + 14.0, save.y + 25.5, SOFT, state);
         self.hit(save, Hit::ExplainerSaveSettings);
-        // Remove key deletes the saved provider's key, so it shows only on
-        // that provider's own pane.
-        // A saved address that no longer parses belongs to no pane, so its
-        // key can still be removed from any.
-        if self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none()) {
+        // Remove key deletes the saved provider's key only on that provider's
+        // own pane (or any pane, when the saved address no longer parses);
+        // elsewhere it only throws away a key typed there.
+        let owns = self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none());
+        if owns || !self.explain_key.is_empty() {
             let label = "Remove key";
             let bw = self.scene.text.width(Face::SemiBold, 14.0, label) + 28.0;
             let b = rect(x + w - bw, y, bw, 40.0);

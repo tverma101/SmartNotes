@@ -36,7 +36,7 @@ impl ExplainerSink for Explainer {
     }
 }
 
-pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
+pub(crate) fn start(proxy: EventLoopProxy<Event>, dir: PathBuf) -> Explainer {
     let (tx, rx) = sync_channel::<ExplainerRequest>(1);
     std::thread::spawn(move || {
         let store = platform_store();
@@ -56,8 +56,10 @@ pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
                     agent
                 }
             };
-            // Core says whether this call may carry the key at all.
-            let key = if request.with_key { resolve_key(&*store) } else { None };
+            // Core says whether this call may carry the key at all, and the
+            // key only ever goes to the address saved beside it now: a save
+            // can land while a request waits for this worker.
+            let key = if request.with_key && key_belongs(&dir, &request.url) { resolve_key(&*store) } else { None };
             let reply = perform_on(&agent, &request, key.as_deref());
             let _ = proxy.send_event(Event::ExplainDone(request.id, reply));
         }
@@ -396,6 +398,12 @@ fn store_settings(dir: &Path, settings: &FileSettings) -> bool {
 /// Removal touches only the store; an environment key is never removed.
 pub(crate) fn apply_save(dir: &Path, save: &ExplainerSave) -> bool {
     apply_save_with(dir, save, &*platform_store())
+}
+
+/// Whether `url` is on the saved provider's origin, so the one stored key
+/// (which is not tied to an address) may go there.
+fn key_belongs(dir: &Path, url: &str) -> bool {
+    same_origin(&read_file_settings(dir).base_url, url)
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
