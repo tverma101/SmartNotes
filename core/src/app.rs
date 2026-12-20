@@ -37,6 +37,9 @@ const MARGIN: f32 = 16.0;
 /// Windows at least this wide keep the drawer beside the notes.
 const ROOMY: f32 = 900.0;
 pub(crate) const CHROME_BACK: f64 = 1.1;
+/// Model rows the AI page lists at first, and how many more each "Show more" adds.
+pub(crate) const FIRST_MODELS: usize = 8;
+pub(crate) const MORE_MODELS: usize = 16;
 const HOLD: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -307,6 +310,8 @@ pub(crate) struct LiveTip {
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
+    /// How tall the handwritten line is, so the fix is shown at its scale.
+    pub size: f32,
     pub message: String,
     pub answer: Option<String>,
     /// The read written line for typeset wrong-glyph highlighting.
@@ -571,6 +576,10 @@ pub enum Hit {
     ExplainerModelFilter,
     /// Clear the active model filter query.
     ExplainerModelClearFilter,
+    /// List more of the loaded models.
+    ExplainerModelMore,
+    /// Pick a custom OpenAI-compatible address instead of a listed provider.
+    ExplainerCustom,
     /// Edit the explainer provider address.
     ExplainerEndpoint,
     /// Edit the explainer model name.
@@ -1178,6 +1187,9 @@ pub struct App {
     dismissed_tips: std::collections::HashSet<(Id, usize, usize, String)>,
     /// Active single-finger/mouse drag to expand or dismiss a wrong-step tip.
     tip_drag: Option<TipDrag>,
+    /// How far the open tip is being pulled: up to 1 down (the next level
+    /// shows through), down to -1 up (the tip fades toward closing).
+    pub(crate) tip_pull: f32,
     /// Per-verdict cache of `(wrong_text, wrong_span)` for drawing direct
     /// handwritten character highlights without re-running repairs every frame.
     wrong_span_cache: WrongSpanCache,
@@ -1289,6 +1301,8 @@ pub struct App {
     pub(crate) explain_models_flight: Option<(u64, String, u64)>,
     pub(crate) explain_models_filter: String,
     pub(crate) explain_models_scope: explainer::ModelScope,
+    /// How many model rows the AI page lists before "Show more".
+    pub(crate) explain_models_limit: usize,
 }
 
 /// A clean copy made on a side thread, reported back to the next frame.
@@ -1557,6 +1571,7 @@ impl App {
             tip_shown: None,
             dismissed_tips: std::collections::HashSet::new(),
             tip_drag: None,
+            tip_pull: 0.0,
             wrong_span_cache: ((0, 0, 0), HashMap::new()),
             premise_pick: None,
             reader_seen: false,
@@ -1622,6 +1637,7 @@ impl App {
             explain_models_flight: None,
             explain_models_filter: String::new(),
             explain_models_scope: explainer::ModelScope::Free,
+            explain_models_limit: FIRST_MODELS,
         }
     }
 
@@ -2655,7 +2671,8 @@ impl App {
     fn draw_press(&mut self) {
         let Some((_, h, x, y, _)) = self.pressed else { return };
         // Notes in the grid pop out instead.
-        if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
+        // A tip on the page follows the finger instead of greying under it.
+        if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight | Hit::LiveTipCard(..) | Hit::LiveTipGhost(..)) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
             return;
         }
         if let Some((Area::Box(r), _)) = self.hits.iter().rev().find(|(a, _)| a.has(x, y)) {
@@ -2802,6 +2819,8 @@ impl App {
                 });
                 if self.tip_drag.is_some_and(|td| td.id == p.id) {
                     self.tip_drag = None;
+                    self.tip_pull = 0.0;
+                    self.dirty = true;
                 }
                 if dragged_tip {
                     self.pressed = None;
@@ -2855,6 +2874,7 @@ impl App {
                 }
                 if self.tip_drag.is_some_and(|td| td.id == p.id) {
                     self.tip_drag = None;
+                    self.tip_pull = 0.0;
                 }
                 if let Some(pos) = self.touches.down.iter().position(|d| d.0 == p.id) {
                     self.touches.down.remove(pos);
@@ -2935,6 +2955,7 @@ impl App {
                         .as_ref()
                         .filter(|t| t.q == q && t.line == l && self.hint_open.to == 1.0)
                         .map(|t| t.reveal);
+                    self.tip_pull = 0.0;
                     self.tip_drag = Some(TipDrag {
                         id: p.id,
                         q,
@@ -3350,21 +3371,19 @@ impl App {
                 }
             }
             Hit::LiveStep(q, l) => {
-                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) && self.hint_open.to == 1.0 {
+                // On a wrong step a tap shows one more level, then closes.
+                let open = self.live_tip.as_ref().filter(|t| t.q == q && t.line == l && self.hint_open.to == 1.0);
+                let wrong = self.note().is_some_and(|n| n.lines(q).get(l).is_some_and(|line| line.state == State::Wrong));
+                if wrong && open.is_some_and(|t| Self::next_tip_level(t) > t.reveal) {
+                    self.advance_live_tip(q, l);
+                } else if open.is_some() {
                     self.dismiss_live_tip(q, l);
                 } else {
                     self.open_live_tip(q, l);
                 }
             }
-            Hit::LiveTipGhost(q, l) => {
-                if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == q && t.line == l) {
-                    if tip.reveal < TipReveal::Answer {
-                        tip.reveal = TipReveal::Answer;
-                        self.dirty = true;
-                    }
-                }
-            }
-            Hit::LiveTipCard(_, _) => {}
+            // A tap shows one more level, the same as a pull down.
+            Hit::LiveTipGhost(q, l) | Hit::LiveTipCard(q, l) => self.advance_live_tip(q, l),
             Hit::Word(k, para) => {
                 if self.typing.is_some() {
                     self.stop_typing(true);
@@ -4054,6 +4073,7 @@ impl App {
             Field::ExplainerModel if keep => self.explain_model = Some(text),
             Field::ExplainerModelFilter if keep => {
                 self.explain_models_filter = text;
+                self.explain_models_limit = FIRST_MODELS;
                 self.dirty = true;
             }
             Field::ExplainerKey if keep => self.explain_key = text,
@@ -4739,6 +4759,7 @@ impl App {
             bottom: line.bottom,
             x,
             w,
+            size: line.bottom - line.top,
             message: fb.message,
             answer: fb.answer,
             wrong_text: fb.wrong_text,
@@ -4751,6 +4772,44 @@ impl App {
         });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// The level a tip shows next: the corrected step, then the answer. A
+    /// tip with no corrected step but an answer goes straight to it.
+    pub(crate) fn next_tip_level(tip: &LiveTip) -> TipReveal {
+        let has_answer = Self::tip_has_distinct_answer(tip);
+        match tip.reveal {
+            TipReveal::Issue if tip.ghost_text.is_some() => TipReveal::Equation,
+            TipReveal::Issue | TipReveal::Equation if has_answer => TipReveal::Answer,
+            r => r,
+        }
+    }
+
+    /// Whether a tip's answer says more than its corrected step does.
+    pub(crate) fn tip_has_distinct_answer(tip: &LiveTip) -> bool {
+        let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let answer = tip.final_answer.as_deref().or(tip.answer.as_deref()).filter(|a| !a.trim().is_empty());
+        match (tip.ghost_text.as_deref(), answer) {
+            (Some(eq), Some(ans)) => norm(eq) != norm(ans),
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// How far the open tip is being pulled right now (0 when no finger is).
+    pub(crate) fn tip_pulling(&self) -> f32 {
+        if self.tip_drag.is_some() { self.tip_pull } else { 0.0 }
+    }
+
+    /// Shows one more level of an open tip, if it has one.
+    fn advance_live_tip(&mut self, q: usize, l: usize) {
+        if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == q && t.line == l) {
+            let next = Self::next_tip_level(tip);
+            if next > tip.reveal {
+                tip.reveal = next;
+                self.dirty = true;
+            }
+        }
     }
 
     /// Closes an open live tip and records its dismissal so adaptive auto-open
@@ -4803,32 +4862,29 @@ impl App {
             td.advanced = true;
             self.pressed = None;
             self.held = None;
-            let next = match td.start_reveal {
-                None => {
-                    self.open_live_tip(td.q, td.line);
-                    TipReveal::Equation
-                }
-                Some(TipReveal::Issue) => TipReveal::Equation,
-                Some(TipReveal::Equation) => TipReveal::Answer,
-                Some(TipReveal::Answer) => TipReveal::Answer,
-            };
-            if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == td.q && t.line == td.line) {
-                let target = if next == TipReveal::Equation
-                    && tip.ghost_text.is_none()
-                    && (tip.final_answer.is_some() || tip.answer.is_some())
-                {
-                    TipReveal::Answer
-                } else {
-                    next
-                };
-                if target > tip.reveal {
-                    tip.reveal = target;
-                    self.dirty = true;
-                }
+            if td.start_reveal.is_none() {
+                self.open_live_tip(td.q, td.line);
             }
+            self.advance_live_tip(td.q, td.line);
+            self.tip_pull = 0.0;
             td.start_y = p.y;
             self.tip_drag = Some(td);
             return true;
+        }
+        // Until a level is reached, the tip follows the finger: the next
+        // level shows through on the way down, the tip fades on the way up.
+        // Past a small slop it is a pull, not a tap, so letting go short of
+        // a level leaves the tip as it was.
+        let open = td.start_reveal.is_some() && !td.advanced;
+        if open && dy.abs() > 6.0 && !td.moved {
+            td.moved = true;
+            self.pressed = None;
+            self.tip_drag = Some(td);
+        }
+        let pull = if open { (dy / if dy < 0.0 { -DRAG_UP_CLOSE } else { DRAG_DOWN_EXPAND }).clamp(-1.0, 1.0) } else { 0.0 };
+        if (pull - self.tip_pull).abs() > 0.02 {
+            self.tip_pull = pull;
+            self.dirty = true;
         }
         // Consume vertical drag motion inside an open tip card/equation row so
         // dragging up to close or down to expand never scrolls the canvas
@@ -4908,6 +4964,7 @@ impl App {
         self.explain_models_flight = None;
         self.explain_models_filter.clear();
         self.explain_models_scope = explainer::ModelScope::Free;
+        self.explain_models_limit = FIRST_MODELS;
     }
 
     /// Turning online explaining off in fact: forget every cached answer,
@@ -4968,11 +5025,21 @@ impl App {
     /// a saved key there.
     pub(crate) fn pick_explainer_preset(&mut self, k: u8) {
         let Some(p) = explainer::FREE_PRESETS.get(k as usize) else { return };
+        if self.explainer_preset_shown() == Some(k as usize) {
+            // Already shown: keep whatever model was picked for it.
+            return;
+        }
         if self.explain_models_for != p.base_url {
             self.clear_explainer_models();
         }
-        self.explain_endpoint = Some(p.base_url.to_string());
-        self.explain_model = Some(p.model.to_string());
+        if self.explainer.base_url.trim().trim_end_matches('/') == p.base_url && self.explainer.configured() {
+            // Back to the saved provider: show what is saved, model included.
+            self.explain_endpoint = None;
+            self.explain_model = None;
+        } else {
+            self.explain_endpoint = Some(p.base_url.to_string());
+            self.explain_model = Some(p.model.to_string());
+        }
         self.explainer_error.clear();
         self.say(p.note);
         self.dirty = true;
@@ -5050,11 +5117,13 @@ impl App {
         let tabs = self.explainer_model_tabs(&entries);
         let Some((scope, _, _)) = tabs.get(index as usize) else { return };
         self.explain_models_scope = scope.clone();
+        self.explain_models_limit = FIRST_MODELS;
         self.dirty = true;
     }
 
     pub(crate) fn clear_explainer_model_filter(&mut self) {
         self.explain_models_filter.clear();
+        self.explain_models_limit = FIRST_MODELS;
         self.dirty = true;
     }
 
@@ -5064,7 +5133,7 @@ impl App {
         let Some(model) = choices.get(index as usize) else { return };
         self.explain_model = Some(model.clone());
         self.explainer_error.clear();
-        self.say(&format!("Model set to {model}. Tap Save explainer settings."));
+        self.say(&format!("Model set to {model}. Tap Save to keep it."));
         self.dirty = true;
     }
 
@@ -5148,15 +5217,6 @@ impl App {
         }
     }
 
-    /// What the AI page shows for the model field.
-    pub(crate) fn explain_model_word(&self) -> String {
-        match &self.explain_model {
-            Some(text) => text.clone(),
-            None if self.explainer.model.is_empty() => "Not set".into(),
-            None => self.explainer.model.clone(),
-        }
-    }
-
     /// What the AI page shows for the key field. The key is never shown.
     /// A key from the environment wins over a saved one, because the shell
     /// resolves it first; it is never persisted or removed by a save.
@@ -5165,13 +5225,33 @@ impl App {
             "Typed - not saved yet".into()
         } else if self.explainer.key_from_environment {
             "from environment".into()
-        } else if self.explainer.key_saved {
+        } else if self.explainer.key_saved && self.explainer_key_follows() {
             "Saved".into()
         } else if explainer::key_optional_for_url(self.explain_shown_base()) {
-            "Optional (no key needed)".into()
+            "Optional - works without one".into()
         } else {
-            "Not saved (required)".into()
+            "Needed - tap to add".into()
         }
+    }
+
+    /// Whether the saved key belongs to the address shown. Saving a new
+    /// origin drops the key, so another provider's draft never claims it.
+    fn explainer_key_follows(&self) -> bool {
+        let shown = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
+        shown.is_some() && shown == self.explainer.origin()
+    }
+
+    /// Whether the AI page shows anything Save would change.
+    pub(crate) fn explainer_draft_changed(&self) -> bool {
+        let base = self.explain_endpoint.as_deref().is_some_and(|e| e.trim().trim_end_matches('/') != self.explainer.base_url.trim().trim_end_matches('/'));
+        let model = self.explain_model.as_deref().is_some_and(|m| m.trim() != self.explainer.model.trim());
+        base || model || !self.explain_key.is_empty()
+    }
+
+    /// Show more of the loaded model list.
+    pub(crate) fn more_explainer_models(&mut self) {
+        self.explain_models_limit += MORE_MODELS;
+        self.dirty = true;
     }
 
     /// Save the AI-page explainer fields. Validation failures stay on the

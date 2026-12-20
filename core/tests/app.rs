@@ -6794,7 +6794,7 @@ fn a_low_wrong_step_tip_glides_clear_of_the_tools_when_expanded() {
     if let Screen::Note(i) = d.app.screen {
         d.app.notes[i].questions[0].frame.h = 620.0;
     }
-    draw_line(&mut d, 430.0);
+    draw_line(&mut d, 590.0);
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(
         &n,
@@ -6805,7 +6805,8 @@ fn a_low_wrong_step_tip_glides_clear_of_the_tools_when_expanded() {
     d.wait(0.8);
     assert!(d.app.shown_live_tip().is_some(), "wrong tip auto-opened");
     let before = d.app.scene.camera;
-    let card = d.find(Hit::LiveTipCard(0, 2));
+    // A quiet tip draws nothing; the pull starts on the wrong line itself.
+    let card = d.find(Hit::LiveStep(0, 2));
     d.send(1, Kind::Finger, Phase::Down, card[0], card[1]);
     d.send(1, Kind::Finger, Phase::Move, card[0], card[1] + 50.0);
     d.send(1, Kind::Finger, Phase::Up, card[0], card[1] + 50.0);
@@ -8675,6 +8676,18 @@ fn draw_line(d: &mut Desk, page_y: f32) {
     let jitter = c.zoom * 4.0;
     d.path(Kind::Pen, &[[x, y], [x + 100.0, y - jitter], [x + 200.0, y + jitter]]);
     d.wait(0.3);
+}
+
+/// Taps a wrong line until its tip closes: each tap shows one more level,
+/// and the tap after the last one closes it.
+fn close_live_tip(d: &mut Desk, q: usize, l: usize) {
+    for _ in 0..3 {
+        if d.app.shown_live_tip().is_none() {
+            return;
+        }
+        tap_live_line(d, q, l);
+    }
+    assert_eq!(d.app.shown_live_tip(), None, "the tip closes after its last level");
 }
 
 fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
@@ -12753,7 +12766,8 @@ fn a_replaced_transcript_takes_its_explanation_with_it() {
     // the box afresh: the third line now reads x=4, the step the checker
     // proves. The old words belong to a step that is no longer on the
     // page, cached or not.
-    tap_live_line(&mut d, 0, 2);
+    // Taps on a wrong line show the fix, then the answer, then close.
+    close_live_tip(&mut d, 0, 2);
     assert_eq!(d.app.shown_explanation(), None, "closing the tip takes the words with it");
     d.app.tap(Hit::Undo);
     d.wait(0.3);
@@ -12860,7 +12874,7 @@ fn a_late_reply_does_not_wipe_a_newer_consent_card() {
     // A tap spends the layout it came from, so the line is tapped again
     // only after a frame has laid it out.
     d.wait(0.05);
-    tap_live_line(&mut d, 0, 2);
+    close_live_tip(&mut d, 0, 2);
     tap_live_line(&mut d, 0, 2);
     d.app.tap(Hit::ExplainOnline);
     assert!(d.app.explain_consent().is_some(), "a fresh consent card");
@@ -14941,6 +14955,64 @@ fn wrong_step_has_no_consent_card_and_drags_equation_then_answer_then_closes() {
 }
 
 #[test]
+fn wrong_step_tip_is_quiet_until_a_tap_or_pull_on_the_line() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    let message = d.app.shown_live_tip().expect("the wrong step's tip is open").to_string();
+    // At rest nothing is written under the line: no sentence, no labels,
+    // no instructions, and no hit area over the empty paper.
+    d.app.scene.text.record_text(true);
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    let words = d.app.scene.text.drawn_text().to_vec();
+    assert!(!words.contains(&message), "no sentence at rest: {words:?}");
+    assert!(
+        !words.iter().any(|s| s == "Fix" || s == "Answer" || s.contains("Pull ") || s.contains("close")),
+        "no labels or how-to text: {words:?}"
+    );
+    assert!(!words.iter().any(|s| s == "8"), "the fix 2x=8 waits: {words:?}");
+    assert_eq!(d.app.place(Hit::LiveTipCard(0, 1)), None, "empty paper stays paper");
+
+    // A short pull on the line lets the fix show through without committing.
+    let line = d.find(Hit::LiveStep(0, 1));
+    d.app.scene.text.record_text(true);
+    d.send(1, Kind::Finger, Phase::Down, line[0], line[1]);
+    d.send(1, Kind::Finger, Phase::Move, line[0], line[1] + 14.0);
+    d.wait(0.1);
+    let words = d.app.scene.text.drawn_text().to_vec();
+    assert!(words.iter().any(|s| s == "8"), "the fix 2x=8 peeks while pulling: {words:?}");
+    d.send(1, Kind::Finger, Phase::Move, line[0], line[1]);
+    d.send(1, Kind::Finger, Phase::Up, line[0], line[1]);
+    d.wait(0.3);
+    assert_eq!(d.app.shown_live_equation(), None, "letting go early keeps the tip as it was");
+    assert!(d.app.shown_live_tip().is_some());
+
+    // Taps on the line show one more level each, then close.
+    d.app.tap(Hit::LiveStep(0, 1));
+    d.wait(0.2);
+    assert_eq!(d.app.shown_live_equation(), Some("2x=8"));
+    assert_eq!(d.app.shown_live_answer(), None);
+    d.app.scene.text.record_text(true);
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    let words = d.app.scene.text.drawn_text().to_vec();
+    assert!(!words.contains(&message), "the fix shows without the sentence: {words:?}");
+    d.app.tap(Hit::LiveTipCard(0, 1));
+    d.wait(0.2);
+    assert_eq!(d.app.shown_live_answer(), Some("x = 4"));
+    assert!(d.app.wake().is_none(), "a settled tip draws nothing more");
+    d.app.tap(Hit::LiveStep(0, 1));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_live_tip(), None, "one more tap closes it");
+    assert!(d.app.wake().is_none());
+}
+
+#[test]
 fn freeform_blocks_reflexive_tautologies_and_keeps_contradiction_chains() {
     let mut cache = smartnotes::check::CheckCache::new();
     for tautology in ["6=6", "0=0", "x=x"] {
@@ -15085,4 +15157,104 @@ fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
         after < before,
         "hardware Kind::Eraser over Hit::LiveStep under Tool::Lasso must erase ink ({before} -> {after})"
     );
+}
+
+#[test]
+fn the_provider_list_says_what_each_needs_and_keeps_picks() {
+    use smartnotes::app::Ask;
+    use smartnotes::explainer::{ExplainerReply, ExplainerRequest, ExplainerSink, Transport};
+    use smartnotes::settings::Topic;
+    struct Catch(std::cell::RefCell<Option<ExplainerRequest>>);
+    impl ExplainerSink for Catch {
+        fn send(&self, request: ExplainerRequest) -> bool {
+            *self.0.borrow_mut() = Some(request);
+            true
+        }
+    }
+    fn drawn(d: &mut Desk) -> Vec<String> {
+        d.app.scene.text.record_text(true);
+        // Same size, but it makes the page draw again.
+        d.app.resize(1200.0, 750.0, 2.0);
+        d.wait(0.1);
+        let words = d.app.scene.text.drawn_text().to_vec();
+        d.app.scene.text.record_text(false);
+        words
+    }
+    fn saved(d: &mut Desk) -> smartnotes::app::ExplainerSave {
+        d.app.tap(Hit::ExplainerSaveSettings);
+        let save = std::mem::take(&mut d.app.asks)
+            .into_iter()
+            .find_map(|a| match a {
+                Ask::ExplainerSave(s) => Some(s),
+                _ => None,
+            })
+            .expect("Save goes to the shell");
+        d.app.explainer_saved(true);
+        save
+    }
+    let kilo = "https://api.kilo.ai/api/gateway";
+    let app = App::load(1200.0, 750.0, 2.0, &folder("explainer-rail"));
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: kilo.into(),
+        model: "kilo-auto/free".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let words = drawn(&mut d);
+    for want in ["In use · No key needed", "Needs a free key", "On this device", "Custom", "Saved"] {
+        assert!(words.iter().any(|s| s == want), "{want:?} is on the page: {words:?}");
+    }
+
+    // Tapping the provider already shown keeps the model picked for it.
+    d.app.tap(Hit::ExplainerPickModel(1));
+    d.app.tap(Hit::ExplainerPreset(0));
+    assert!(drawn(&mut d).iter().any(|s| s == "Not saved yet"), "an unsaved pick says so");
+    let save = saved(&mut d);
+    assert_eq!((save.base_url.as_str(), save.model.as_str()), (kilo, "kilo-auto/efficient"));
+
+    // Another provider's draft never claims Kilo's key, and going back to
+    // Kilo shows what is saved for it, key and model included.
+    d.app.tap(Hit::ExplainerPreset(1));
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "Needed - tap to add"), "OpenRouter has no key yet: {words:?}");
+    d.app.tap(Hit::ExplainerPreset(0));
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "kilo-auto/efficient"), "the saved model is back: {words:?}");
+    assert!(words.iter().any(|s| s == "Saved"), "and so is the key: {words:?}");
+
+    // A long model list shows a few rows, then more on request.
+    d.app.tap(Hit::ExplainerLoadModels);
+    let sink = Catch(std::cell::RefCell::new(None));
+    d.app.pump_explainer(&sink);
+    let request = sink.0.borrow_mut().take().expect("a catalog request");
+    let ids: Vec<String> = (0..12).map(|k| format!(r#"{{"id":"vendor/model-{k}:free"}}"#)).collect();
+    assert!(d.app.finish_explainer(
+        request.id,
+        ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: format!(r#"{{"data":[{}]}}"#, ids.join(",")).into_bytes(),
+            transport: Transport::None,
+        },
+    ));
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "Show 4 more"), "{words:?}");
+    assert!(!words.iter().any(|s| s == "model-11"), "the last model waits: {words:?}");
+    d.app.tap(Hit::ExplainerModelMore);
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "model-11"), "now every model is listed: {words:?}");
+    assert!(!words.iter().any(|s| s.starts_with("Show ") && s.ends_with(" more")), "{words:?}");
+    d.app.tap(Hit::ExplainerPickModel(11));
+    assert_eq!(saved(&mut d).model, "vendor/model-11:free", "the exact wire slug is kept");
+
+    // Custom starts from an empty address, not the listed provider's.
+    d.app.tap(Hit::ExplainerCustom);
+    d.write("https://llm.example.com/v1");
+    d.app.key('\n');
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "Custom provider"), "{words:?}");
+    assert_eq!(saved(&mut d).base_url, "https://llm.example.com/v1");
 }

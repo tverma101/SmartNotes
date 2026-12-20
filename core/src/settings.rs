@@ -312,6 +312,17 @@ impl App {
                 self.type_into(Field::ExplainerModelFilter, current);
             }
             Hit::ExplainerModelClearFilter => self.clear_explainer_model_filter(),
+            Hit::ExplainerModelMore => self.more_explainer_models(),
+            Hit::ExplainerCustom => {
+                // A listed provider's address is no start for a custom one.
+                let current = if self.explainer_preset_shown().is_some() {
+                    String::new()
+                } else {
+                    self.explain_endpoint.clone().unwrap_or_else(|| self.explainer.base_url.clone())
+                };
+                self.explainer_error.clear();
+                self.type_into(Field::ExplainerEndpoint, current);
+            }
             Hit::ExplainerEndpoint => {
                 let current = self
                     .explain_endpoint

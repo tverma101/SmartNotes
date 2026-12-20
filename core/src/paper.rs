@@ -1416,185 +1416,107 @@ impl App {
         };
         let ink = seen(TEXT, paper);
         let muted = seen(SOFT, paper);
-        let wrong_color = self.mark(State::Wrong);
         let right_color = self.mark(State::Right);
 
-        // Pre-compute typeset layouts for the read written line and ghost correction.
-        let wrong_lay = h.wrong_text.as_deref().and_then(|s| crate::mathtext::layout(s, &self.scene.text));
-        let show_equation = h.reveal >= crate::app::TipReveal::Equation;
-        let show_answer = h.reveal >= crate::app::TipReveal::Answer;
-        let ghost_lay = if show_equation {
+        // The wrong character is marked on the handwriting itself, so the
+        // tip never repeats the line. It says what is wrong, then, one level
+        // at a time, the fix and the answer at the handwriting's own size.
+        use crate::app::TipReveal;
+        let em = (h.size * 0.6).clamp(24.0, 40.0);
+        // While a finger pulls the open tip, the next level shows through
+        // on the way down and the whole tip fades on the way up.
+        let pull = self.tip_pulling();
+        let k = k * (1.0 + pull.min(0.0) * 0.7);
+        let next = Self::next_tip_level(&h);
+        let shows = |level: TipReveal| {
+            if h.reveal >= level {
+                1.0
+            } else if next == level && next > h.reveal {
+                pull.max(0.0) * 0.6
+            } else {
+                0.0
+            }
+        };
+        let (fix_a, answer_a) = (shows(TipReveal::Equation), shows(TipReveal::Answer));
+        let ghost_lay = if fix_a > 0.0 {
             h.ghost_text.as_deref().and_then(|s| crate::mathtext::layout(s, &self.scene.text))
         } else {
             None
         };
-        let has_equation = h.ghost_text.is_some();
-        let has_distinct_answer = match (h.ghost_text.as_deref(), h.final_answer.as_deref()) {
-            (Some(eq), Some(ans)) => {
-                let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-                !ans.trim().is_empty() && norm(eq) != norm(ans)
-            }
-            (None, Some(ans)) => !ans.trim().is_empty(),
-            _ => false,
-        };
-        let answer_lay = if show_answer && has_distinct_answer {
-            h.final_answer
-                .as_deref()
-                .and_then(|s| crate::mathtext::layout(s, &self.scene.text))
+        let has_distinct_answer = h.final_answer.is_some() && Self::tip_has_distinct_answer(&h);
+        let answer_lay = if answer_a > 0.0 && has_distinct_answer {
+            h.final_answer.as_deref().and_then(|s| crate::mathtext::layout(s, &self.scene.text))
         } else {
             None
         };
-        // Omit the redundant "Read as ..." suffix when the read line is
-        // already rendered above with its wrong glyphs highlighted.
-        let shown_message = if wrong_lay.is_some() {
-            h.wrong_text
-                .as_deref()
-                .and_then(|cur| h.message.strip_suffix(&format!(" Read as {cur}.")))
-                .unwrap_or(&h.message)
-        } else {
-            &h.message
-        };
-        let text = match (&h.answer, show_equation, ghost_lay.is_some()) {
+        // "Read as ..." only repeats the line the highlight already sits on.
+        let shown_message = h
+            .wrong_text
+            .as_deref()
+            .and_then(|cur| h.message.strip_suffix(&format!(" Read as {cur}.")))
+            .unwrap_or(&h.message);
+        // A wrong step with a fix or an answer to show says nothing at rest:
+        // the red mark on the character and the cross already say where.
+        // A tap or pull on the line shows the fix, then the answer. Only a
+        // wrong step with nothing more to show keeps its words.
+        let quiet = can_explain && (h.ghost_text.is_some() || h.final_answer.is_some() || h.answer.is_some());
+        let revealed = h.reveal >= TipReveal::Equation || answer_a >= 1.0;
+        let text = match (&h.answer, revealed, ghost_lay.is_some() || answer_lay.is_some()) {
+            (Some(answer), true, false) if quiet => format!("Try {answer}."),
+            _ if quiet => String::new(),
             (Some(answer), true, false) => format!("{shown_message} Try {answer}."),
             _ => shown_message.to_string(),
         };
-        let cue = if !show_equation && has_equation {
-            Some("Drag down for corrected step")
-        } else if show_equation && !show_answer && has_distinct_answer {
-            Some("Drag equation for answer  ·  up to close")
-        } else if show_equation || show_answer {
-            Some("Drag up to close")
-        } else {
-            None
-        };
-        let t = &mut self.scene.text;
-        let lines = t.wrap(Face::Regular, 19.0, &text, w);
-        let em = 20.0;
-        let wrong_h = wrong_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 6.0);
-        let ghost_h = ghost_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 10.0);
-        let answer_h = answer_lay.as_ref().map_or(0.0, |lay| (lay.ascent + lay.descent) * em + 10.0);
-        let cue_h = if cue.is_some() { 24.0 } else { 0.0 };
-        let ghost_gap = if ghost_lay.is_some() { 6.0 } else { 0.0 };
-        let answer_gap = if answer_lay.is_some() { 4.0 } else { 0.0 };
-        let math_h = wrong_h + ghost_gap + ghost_h + answer_gap + answer_h;
-        let tip_h = 8.0 + math_h + 14.0 + lines.len() as f32 * 23.0 + cue_h + 6.0;
-        let card_rect = rect(x - 8.0, y + 2.0, w + 16.0, tip_h);
-        // Seamless on-paper layout: no opaque box fill, no hairline divider,
-        // and no tinted strip — let the dot-grid background show right through.
-        let card_screen = self.camera.to_screen(card_rect);
-        let mut yy = y + 8.0;
-        if let Some(ref wl) = wrong_lay {
-            let base = yy + wl.ascent * em + 2.0;
-            crate::mathtext::draw_wrong_row(
-                &mut self.scene.over,
-                &mut self.scene.text,
-                wl,
+        let lines = if text.is_empty() { Vec::new() } else { self.scene.text.wrap(Face::Regular, 19.0, &text, w) };
+        let mut yy = y + 10.0;
+        for line in &lines {
+            self.scene.over.text(&mut self.scene.text, Face::Regular, 19.0, x, yy + 18.0, alpha(ink, 0.82 * k), line.trim_end());
+            yy += 25.0;
+        }
+        // One typeset row, faded in by `a`, starting where the words start.
+        let row = |app: &mut App, lay: &crate::mathtext::Layout, a: f32, changed: Option<(usize, usize)>, yy: &mut f32| {
+            let h_row = (lay.ascent + lay.descent) * em;
+            let top = *yy + 12.0 * a - (1.0 - a) * 10.0;
+            let base = top + lay.ascent * em;
+            crate::mathtext::draw_ghost_row(
+                &mut app.scene.over,
+                &mut app.scene.text,
+                lay,
                 em,
                 x,
                 base,
                 crate::mathtext::SpanStyle {
-                    base: alpha(ink, k),
-                    highlight: h.wrong_span,
-                    color: alpha(wrong_color, k),
+                    base: alpha(ink, a * k),
+                    highlight: changed,
+                    color: alpha(if changed.is_some() { right_color } else { ink }, a * k),
                 },
             );
-            yy += wrong_h;
-        }
-        let text_top = yy + 14.0;
-        for (i, line) in lines.iter().enumerate() {
-            self.scene.over.text(
-                &mut self.scene.text,
-                Face::Regular,
-                18.5,
-                x,
-                text_top + i as f32 * 23.0,
-                alpha(muted, k),
-                line.trim_end(),
-            );
-        }
-        let mut yy = text_top + lines.len() as f32 * 23.0;
-        // Level 2: proved corrected equation (draggable down to reveal the answer).
+            let r = rect(x - 4.0, top - 6.0, (lay.width * em + 16.0).min(w + 8.0), h_row + 12.0);
+            *yy += (12.0 + h_row) * a;
+            r
+        };
         let mut ghost_hit: Option<Rect> = None;
         if let Some(ref gl) = ghost_lay {
-            let row_top = yy + 6.0;
-            let row_rect = rect(x - 4.0, row_top, w + 8.0, ghost_h);
-            let ax = self.scene.over.text(
-                &mut self.scene.text,
-                Face::Regular,
-                18.0,
-                x,
-                row_top + gl.ascent * em + 4.0,
-                alpha(muted, k),
-                "→",
-            );
-            crate::mathtext::draw_ghost_row(
-                &mut self.scene.over,
-                &mut self.scene.text,
-                gl,
-                em,
-                ax + 8.0,
-                row_top + gl.ascent * em + 4.0,
-                crate::mathtext::SpanStyle {
-                    base: alpha(ink, k),
-                    highlight: h.ghost_changed,
-                    color: alpha(right_color, k),
-                },
-            );
-            ghost_hit = Some(self.camera.to_screen(row_rect));
-            yy += 6.0 + ghost_h;
+            let r = row(self, gl, fix_a, h.ghost_changed, &mut yy);
+            ghost_hit = Some(self.camera.to_screen(r));
         }
-        // Level 3: proved final answer (shown after dragging the corrected equation).
         if let Some(ref al) = answer_lay {
-            let row_top = yy + 4.0;
-            let base = row_top + al.ascent * em + 4.0;
-            let ax = self.scene.over.text(
-                &mut self.scene.text,
-                Face::Regular,
-                16.0,
-                x,
-                base,
-                alpha(muted, k),
-                "Answer: ",
-            );
-            crate::mathtext::draw_ghost_row(
-                &mut self.scene.over,
-                &mut self.scene.text,
-                al,
-                em,
-                ax + 2.0,
-                base,
-                crate::mathtext::SpanStyle {
-                    base: alpha(ink, k),
-                    highlight: None,
-                    color: alpha(ink, k),
-                },
-            );
-            yy += 4.0 + answer_h;
+            row(self, al, answer_a, None, &mut yy);
         }
-        if let Some(cue_text) = cue {
-            yy += 6.0;
-            self.scene.over.text(
-                &mut self.scene.text,
-                Face::Regular,
-                13.5,
-                x,
-                yy + 14.0,
-                alpha(muted, 0.72 * k),
-                cue_text,
-            );
-            yy += 18.0;
-        }
-        // Register card drag target only for wrong steps (proven/grey tips stay
-        // transparent to two-finger pinch/zoom gestures).
+        // The whole tip is the handle: a tap or pull anywhere on it moves it
+        // on. Only wrong steps take it, so other tips stay out of the way of
+        // two-finger pinch and zoom.
         let (hq, hline) = (h.q, h.line);
         let explain = h.explain.clone();
-        if wrong_lay.is_some() {
+        let card_screen = self.camera.to_screen(rect(x - 8.0, y, w + 16.0, yy - y + 8.0));
+        // Empty paper under a quiet tip stays paper.
+        if can_explain && yy > y + 10.5 {
             self.hit(card_screen, Hit::LiveTipCard(hq, hline));
         }
         if let Some(gr) = ghost_hit {
             self.hit(gr, Hit::LiveTipGhost(hq, hline));
         }
-        let mut tip_bottom = yy.max(y + 2.0 + tip_h) + 8.0;
+        let mut tip_bottom = yy + 8.0;
         if can_explain {
             // An underlined text button, like Ignore on a typed hint.
             let button = |app: &mut App, bx: f32, baseline: f32, label: &str, bold: bool, hit: Hit| {
