@@ -4085,7 +4085,14 @@ impl App {
                 let color = BLOCKS[self.shelf.folders.len() % BLOCKS.len()];
                 self.shelf.folders.push(Folder { id, name: text, color, parent });
             }
-            Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
+            Field::ExplainerEndpoint if keep => {
+                self.explain_endpoint = Some(text);
+                // A key typed while no address was set belongs to the first
+                // address given after it.
+                if !self.explain_key.is_empty() && self.explain_key_for.is_none() {
+                    self.explain_key_for = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
+                }
+            }
             Field::ExplainerModel if keep => self.explain_model = Some(text),
             Field::ExplainerModelFilter if keep => {
                 self.explain_models_filter = text;
@@ -5232,7 +5239,7 @@ impl App {
         // The saved key goes only to the saved provider's own origin. A
         // provider being browsed, or an address only typed, gets no key.
         let saved_origin = explainer::parse_endpoint(&self.explainer.base_url).ok().map(|e| e.origin());
-        let with_key = saved_origin.is_some_and(|o| o == endpoint.origin());
+        let with_key = saved_origin.is_some_and(|o| o == endpoint.origin()) && (self.explainer.key_saved || self.explainer.key_from_environment);
         self.explain_serial += 1;
         let id = self.explain_serial;
         self.explain_models_loading = true;
@@ -5375,16 +5382,16 @@ impl App {
                 return;
             }
         };
+        let mut dropped_key = false;
         let new_key = if self.explain_key.trim().is_empty() {
             None
         } else if self.explain_key_for.as_deref() != Some(endpoint.origin().as_str()) {
             // The key was typed for another address than the one saved now:
-            // it is never stored for (or sent to) this one.
+            // it is never stored for (or sent to) this one. The address and
+            // model still save; the key has to be typed again here.
             self.explain_key.clear();
-            let message = "The key you typed was for another address. Type it again for this one.".to_string();
-            self.explainer_error = message.clone();
-            self.say(&message);
-            return;
+            dropped_key = true;
+            None
         } else {
             match explainer::validate_key(&self.explain_key) {
                 Ok(key) => Some(key),
@@ -5437,6 +5444,11 @@ impl App {
             key: new_key,
             remove_key,
         }));
+        if dropped_key {
+            let message = "The key you typed was for another address, so it wasn't saved. Type it again for this one.".to_string();
+            self.explainer_error = message.clone();
+            self.say(&message);
+        }
         self.dirty = true;
     }
 

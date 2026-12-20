@@ -15374,7 +15374,10 @@ fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
             _ => None,
         })
         .collect();
-    assert!(saves.iter().all(|s| s.key.is_none()), "the key typed for a.example.com is never saved for b.example.com");
+    assert_eq!(saves.len(), 1, "the address still saves");
+    assert_eq!(saves[0].base_url, "https://b.example.com/v1");
+    assert!(saves[0].key.is_none(), "the key typed for a.example.com is never saved for b.example.com");
+    d.app.explainer_saved(true);
 
     // Typed again for this address, it saves.
     d.app.tap(Hit::ExplainerKey);
@@ -15390,5 +15393,28 @@ fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
         .expect("Save goes to the shell");
     assert_eq!(save.base_url, "https://b.example.com/v1");
     assert_eq!(save.key.as_deref(), Some("key-for-b"));
+
+    // A key typed before any address is set belongs to the first one given.
+    let fresh = folder("explainer-key-first-address");
+    let mut e = Desk::of(App::load(1200.0, 750.0, 2.0, &fresh), |_| {});
+    e.app.tap(Hit::Settings(Topic::Ai));
+    e.wait(0.3);
+    e.app.tap(Hit::ExplainerKey);
+    e.write("early-key");
+    e.app.key('\n');
+    address(&mut e, "https://c.example.com/v1");
+    e.app.tap(Hit::ExplainerModel);
+    e.write("demo-model");
+    e.app.key('\n');
+    e.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut e.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.key.as_deref(), Some("early-key"));
+    let _ = std::fs::remove_dir_all(&fresh);
     let _ = std::fs::remove_dir_all(&dirpath);
 }
