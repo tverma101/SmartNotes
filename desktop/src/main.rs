@@ -17,7 +17,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 enum Event {
     /// A reader batch the worker has already checked in core; the UI
@@ -103,6 +103,11 @@ impl Shell {
                 // second save can never land before the first.
                 explainer::apply_save_queued(self.dir.clone(), save, self.proxy.clone());
             }
+            Ask::Full(on) => {
+                if let Some((_, w)) = &self.out {
+                    w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+                }
+            }
             _ => {}
         }
     }
@@ -136,6 +141,8 @@ impl ApplicationHandler<Event> for Shell {
         let d = window.scale_factor() as f32;
         self.app.resize(size.width as f32 / d, size.height as f32 / d, d);
         self.out = Some((screen, window));
+        // A full-screen ask made before the window existed was dropped.
+        self.app.shell_attached();
     }
 
     fn new_events(&mut self, el: &ActiveEventLoop, _: StartCause) {
@@ -200,6 +207,9 @@ impl ApplicationHandler<Event> for Shell {
                     let d = w.scale_factor() as f32;
                     screen.resize(s.width, s.height);
                     self.app.resize(s.width as f32 / d, s.height as f32 / d, d);
+                    // Leaving full screen with the window's own control
+                    // resizes it; follow, so the next F11 isn't lost.
+                    self.app.shell_full(w.fullscreen().is_some());
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -256,6 +266,7 @@ impl ApplicationHandler<Event> for Shell {
                     Key::Named(NamedKey::Escape) => {
                         self.app.back();
                     }
+                    Key::Named(NamedKey::F11) => self.app.toggle_full(),
                     Key::Named(NamedKey::Backspace) => self.app.key('\u{8}'),
                     Key::Character("z" | "Z") if command => {
                         if self.keys.shift_key() { self.app.redo() } else { self.app.undo() }
