@@ -1063,6 +1063,7 @@ fn expr_nodes_capped(expr: &Expr, limit: usize) -> usize {
             Expr::Neg(a)
             | Expr::Pow(a, _)
             | Expr::Sqrt(a)
+            | Expr::Abs(a)
             | Expr::Sin(a)
             | Expr::Cos(a)
             | Expr::Tan(a)

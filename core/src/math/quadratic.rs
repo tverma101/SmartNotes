@@ -996,6 +996,7 @@ fn has_sqrt(expr: &Expr) -> bool {
     match expr {
         Expr::Sqrt(_) => true,
         Expr::Neg(a)
+        | Expr::Abs(a)
         | Expr::Pow(a, _)
         | Expr::Sin(a)
         | Expr::Cos(a)

@@ -6145,11 +6145,6 @@ impl App {
                         number(*at),
                         application_line(*slope, *intercept)
                     ),
-                    ApplicationEvidence::MonotonicMissing { at, increases } => format!(
-                        "the function {} at x = {} too",
-                        if *increases { "increases" } else { "decreases" },
-                        number(*at)
-                    ),
                     ApplicationEvidence::MonotonicExtra { at, increases } => format!(
                         "the function does not {} at x = {}",
                         if *increases { "increase" } else { "decrease" },
@@ -6200,10 +6195,6 @@ impl App {
                         at.display(),
                         actual.display(),
                         claimed.display()
-                    ),
-                    DerivativeEvidence::TrigDomain { at } => format!(
-                        "the claimed side is undefined at x = {}, where the original function is differentiable",
-                        at.display()
                     ),
                     DerivativeEvidence::MixedTrigValue { at, actual, claimed } => format!(
                         "at x = {}, the derivative is {}, not {}",
@@ -6457,6 +6448,13 @@ impl App {
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
                     crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::IncompleteSolutions => "Grey: those solutions are correct, but the full set is not there yet.",
+                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None),
+                    crate::math::StepError::Rounded => "Grey: right to the places written, but not equal. Write ≈ for a rounded value.",
+                    crate::math::StepError::ExtraSolutions => "Grey: this also has an answer the equation above does not. Try each answer in the equation you started from.",
+                    crate::math::StepError::UnsupportedConic => "Grey: this conic claim is outside the exact forms (an ellipse, hyperbola or parabola with no xy term).",
+                    crate::math::StepError::UnsupportedPolar => "Grey: this polar or parametric claim is outside the exact forms at special angles.",
+                    crate::math::StepError::UnsupportedTriangle => "Grey: these triangle givens do not determine that value exactly at special angles.",
+                    crate::math::StepError::UnsupportedSignChart => "Grey: this sign chart or domain claim is outside the exact rational forms.",
                     crate::math::StepError::MixedBranches => "Grey: this ± claim does not hold on both the + and - readings, so it is not marked.",
                     crate::math::StepError::NoContext => "Grey: an earlier line was not proven.",
                     crate::math::StepError::UnclearPrecision => "Grey: write the rounded result as a decimal so its precision is clear.",
@@ -6627,8 +6625,7 @@ impl App {
                 } else if application_claim {
                     let prefix = match counterexample.application_evidence() {
                         Some(ApplicationEvidence::Tangent { .. }) => "Not the tangent",
-                        Some(ApplicationEvidence::MonotonicMissing { .. })
-                        | Some(ApplicationEvidence::MonotonicExtra { .. }) => {
+                        Some(ApplicationEvidence::MonotonicExtra { .. }) => {
                             "Wrong interval"
                         }
                         _ => "Not the extremum",
