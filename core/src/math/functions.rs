@@ -803,7 +803,8 @@ fn parse_deriv_compare(text: &str) -> Option<LineShape> {
                     '\u{2264}' => ("<=", 1),
                     _ => (">=", 1),
                 };
-                found = Some((byte_at, byte_at + width, op));
+                let end = chars.get(at + width).map_or(text.len(), |&(b, _)| b);
+                found = Some((byte_at, end, op));
                 at += width;
                 continue;
             }

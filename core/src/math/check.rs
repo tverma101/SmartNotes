@@ -290,12 +290,18 @@ fn solve_step(previous: &str, current: &str) -> Step {
     if !matches!(step, Step::Unsupported(_)) || previous.len().max(current.len()) > MAX_LINE_BYTES {
         return step;
     }
+    // A one-sided unit line stays out of algebra, as the line above says.
+    if is_one_sided_unit_line(previous) || is_one_sided_unit_line(current) {
+        return step;
+    }
     if let Some(step) = exp_solve::check(previous, current) {
         return step;
     }
     // The same algebra in another letter, or with its answers listed the
     // short way.
-    let letter = sole_letter(&[previous, current]);
+    // Another letter only where the box would rename it anyway: a reserved
+    // name such as `y` keeps the box as written.
+    let letter = sole_letter(&[previous, current]).filter(|_| one_unknown(&[previous, current]).is_some());
     let (before, after) = (answers_listed(previous), answers_listed(current));
     if letter.is_none() && before.is_none() && after.is_none() {
         return step;

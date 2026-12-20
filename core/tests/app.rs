@@ -9404,7 +9404,10 @@ fn live_trig_derivative_claims_show_exact_angle_evidence() {
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
     assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Diamond));
 
-    tap_live_line(&mut d, 0, 1);
+    // The only red line's tip may already be open on its own.
+    if d.app.shown_live_tip().is_none() {
+        tap_live_line(&mut d, 0, 1);
+    }
     let tip = d.app.shown_live_tip().unwrap();
     assert!(tip.contains("at x = 0"), "the exact angle is shown: {tip}");
     assert!(tip.contains("1, not -1"), "the exact values are shown: {tip}");

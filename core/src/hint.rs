@@ -114,16 +114,19 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     let alone = matches!(check_step("", current), Step::Wrong { .. });
     let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let previous_numbers = numbers(previous);
-    let mut best: Option<(u8, Repair)> = None;
+    let mut best: Option<(u8, u8, Repair)> = None;
     let mut proven: std::collections::HashSet<(usize, usize, String)> = std::collections::HashSet::new();
     for edit in edits(&chars, &previous_numbers, min_start, !answer_only) {
         if edit.start < min_start || edit.start < open.start || edit.end > open.end {
             continue;
         }
         let line = apply(&chars, &edit);
-        if line == current || clumsy(&line) > clumsy(current) || check_step(previous, &line) != Step::Right {
+        if line == current || check_step(previous, &line) != Step::Right {
             continue;
         }
+        // A true repair that writes the answer clumsily still counts, but
+        // any plainer one is shown first.
+        let awkward = u8::from(clumsy(&line) > clumsy(current));
         proven.insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
             kind: edit.kind,
@@ -132,15 +135,15 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
             from: chars[edit.start..edit.end].iter().collect(),
             to: edit.replacement.clone(),
         };
-        let key = (edit.rank, edit.start, edit.end, repair.to.clone());
+        let key = (awkward, edit.rank, edit.start, edit.end, repair.to.clone());
         let better = best
             .as_ref()
-            .is_none_or(|(rank, old)| key < (*rank, old.start, old.end, old.to.clone()));
+            .is_none_or(|(old_awkward, rank, old)| key < (*old_awkward, *rank, old.start, old.end, old.to.clone()));
         if better {
-            best = Some((edit.rank, repair));
+            best = Some((awkward, edit.rank, repair));
         }
     }
-    let best = best.and_then(|(_, repair)| match map {
+    let best = best.and_then(|(_, _, repair)| match map {
         Some(map) => written_repair(repair, original_current, map),
         None => Some(repair),
     });
@@ -186,14 +189,17 @@ fn answer_span(chars: &[char]) -> std::ops::Range<usize> {
 /// How many roots and powers of nought or one a line holds. A repair that
 /// adds one may be true, but it is not how anybody writes the answer.
 fn clumsy(line: &str) -> usize {
-    ["sqrt(0)", "sqrt(1)", "^0", "^1", "^(0)", "^(1)"]
-        .iter()
-        .map(|form| {
-            line.match_indices(form)
-                .filter(|(at, _)| form.ends_with(')') || !line[at + form.len()..].starts_with(|c: char| c.is_ascii_digit() || c == '.'))
-                .count()
-        })
-        .sum()
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let signs = ["+-", "-+", "--", "++"].iter().map(|run| compact.matches(run).count()).sum::<usize>();
+    signs
+        + ["sqrt(0)", "sqrt(1)", "^0", "^1", "^(0)", "^(1)"]
+            .iter()
+            .map(|form| {
+                line.match_indices(form)
+                    .filter(|(at, _)| form.ends_with(')') || !line[at + form.len()..].starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                    .count()
+            })
+            .sum::<usize>()
 }
 
 struct Edit {

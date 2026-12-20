@@ -527,9 +527,27 @@ fn check_exact_with_deps(
     // box) names its own quantities, such as `A = x(24 - 2x)` and later
     // `A = 72`. Those are judged by the calculus lanes, so the scalar
     // quantity scope stays out of the box.
+    let leibniz = |line: &str| {
+        let line = line.trim_start();
+        line.contains('=')
+            && line.strip_prefix('d').and_then(|rest| rest.split_once("/d")).is_some_and(|(top, bottom)| {
+                top.chars().count() == 1
+                    && top.chars().all(char::is_alphabetic)
+                    && bottom.chars().next().is_some_and(char::is_alphabetic)
+            })
+    };
     let calculus_page = lines.iter().enumerate().any(|(j, line)| {
-        is_derivative(line) || is_limit(line) || is_integral_claim(line) || implicit_scope.owns(j)
+        is_derivative(line)
+            || leibniz(line)
+            || is_limit(line)
+            || is_integral_claim(line)
+            || implicit_scope.owns(j)
+            || crate::math::is_polar_relation_line(line)
+            || is_conic_equation(line)
     });
+    // A partial-fraction page is main's own derivation: the implicit, chain
+    // and named-function lanes leave its lines alone.
+    let partial_page = lines.iter().any(|line| crate::math::parse_partial_context(line, None).is_some());
     let quantities = if calculus_page { QuantityScope::default() } else { quantities };
     // One value carried by equals signs: the question line's value, the
     // last proven value, this run's own wrong root, and the last line
@@ -585,7 +603,7 @@ fn check_exact_with_deps(
         // An equation with a logarithm is this page's algebra when it has only
         // the one unknown, and so is the answer it solves to.
         let solving = crate::math::solves_alone(line) || last_proven.is_some_and(|last| !broken && crate::math::solves(lines[last], line));
-        if !solving && implicit_scope.owns(i) {
+        if !solving && !partial_page && implicit_scope.owns(i) {
             if implicit_scope.starts(i) {
                 implicit = ImplicitRun::default();
             }
@@ -606,7 +624,7 @@ fn check_exact_with_deps(
                 continue;
             }
         }
-        if !solving && chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
+        if !solving && !partial_page && chain_ctx.is_context_line(line) && !function_scope.claims_at(i, line) {
             bounded = None;
             bounded_root = None;
             if let Some(var) = ChainContext::differential_letter(line) {
@@ -968,7 +986,7 @@ fn check_exact_with_deps(
         // marked right; a claim naming a defined function is judged
         // against that definition and is never cached without it. Lines
         // no definition claims keep their existing lanes below.
-        if function_scope.claims_at(i, line) {
+        if !partial_page && function_scope.claims_at(i, line) {
             mean_value = function_scope.is_mean_value(line).then_some(i);
             bounded = None;
             bounded_root = None;
