@@ -367,16 +367,14 @@ pub(crate) fn gives_triangle(lines: &[&str]) -> bool {
     let triangles = TriangleScope::new(lines);
     (0..lines.len()).any(|at| {
         triangles.is_given_line(at) && {
-            let text: String = lines[at].chars().filter(|c| !c.is_whitespace()).collect();
-            ['a', 'b', 'c', 'A', 'B', 'C']
-                .iter()
-                .filter(|name| {
-                    text.match_indices(&format!("{name}=")).any(|(at, _)| {
-                        !text[..at].ends_with(|c: char| c.is_alphanumeric())
-                    })
-                })
-                .count()
-                >= 3
+            let text = lines[at].trim();
+            let text = text.strip_prefix("given").unwrap_or(text);
+            let named: std::collections::HashSet<&str> = text
+                .split([',', ';'])
+                .filter_map(|part| part.split_once('=').map(|(name, _)| name.trim()))
+                .filter(|name| matches!(*name, "a" | "b" | "c" | "A" | "B" | "C"))
+                .collect();
+            named.len() >= 3
         }
     })
 }
