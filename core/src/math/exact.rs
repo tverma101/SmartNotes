@@ -281,6 +281,31 @@ impl Expr {
     /// undefined arithmetic; this is evaluation, not solving. Trig values are
     /// evaluated by the trig lane, not this generic rational evaluator.
     pub fn constant(&self) -> Option<Rational> {
+        // A long sum is walked down its left side in a loop, so a written
+        // sum of many terms costs one stack frame, not one per term.
+        if matches!(self, Expr::Add(..) | Expr::Sub(..)) {
+            let mut terms = Vec::new();
+            let mut at = self;
+            loop {
+                match at {
+                    Expr::Add(a, b) => {
+                        terms.push((false, &**b));
+                        at = a;
+                    }
+                    Expr::Sub(a, b) => {
+                        terms.push((true, &**b));
+                        at = a;
+                    }
+                    _ => break,
+                }
+            }
+            let mut total = at.constant()?;
+            for (minus, term) in terms.into_iter().rev() {
+                let value = term.constant()?;
+                total = if minus { total.minus(value)? } else { total.plus(value)? };
+            }
+            return Some(total);
+        }
         match self {
             Expr::Number(v) => Some(*v),
             Expr::X => None,

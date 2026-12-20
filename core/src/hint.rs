@@ -115,7 +115,9 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let previous_numbers = numbers(previous);
     let mut best: Option<(u8, u8, Repair)> = None;
-    let mut proven: std::collections::HashSet<(usize, usize, String)> = std::collections::HashSet::new();
+    // Plain repairs and clumsy ones are counted apart: a clumsy repair
+    // beside a plain one does not make the plain one's place uncertain.
+    let mut proven: [std::collections::HashSet<(usize, usize, String)>; 2] = Default::default();
     for edit in edits(&chars, &previous_numbers, min_start, !answer_only) {
         if edit.start < min_start || edit.start < open.start || edit.end > open.end {
             continue;
@@ -127,7 +129,7 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
         // A true repair that writes the answer clumsily still counts, but
         // any plainer one is shown first.
         let awkward = u8::from(clumsy(&line) > clumsy(current));
-        proven.insert((edit.start, edit.end, edit.replacement.clone()));
+        proven[usize::from(awkward)].insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
             kind: edit.kind,
             start: edit.start,
@@ -147,7 +149,8 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
         Some(map) => written_repair(repair, original_current, map),
         None => Some(repair),
     });
-    Some(Repairs { best, unique: proven.len() == 1 })
+    let counted = if proven[0].is_empty() { &proven[1] } else { &proven[0] };
+    Some(Repairs { best, unique: counted.len() == 1 })
 }
 
 /// The characters of a claim that state its answer: after its last equals

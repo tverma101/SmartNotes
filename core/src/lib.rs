@@ -49,3 +49,5 @@ pub mod theme;
 mod tools;
 mod transcript;
 pub mod words;
+#[cfg(test)]
+mod diag302;

@@ -299,9 +299,11 @@ fn solve_step(previous: &str, current: &str) -> Step {
     }
     // The same algebra in another letter, or with its answers listed the
     // short way.
-    // Another letter, except the names main's one-unknown rule reserves:
-    // `y`, `C` and `P` keep the box as written.
-    let letter = sole_letter(&[previous, current]).filter(|c| !matches!(c, 'y' | 'Y' | 'C' | 'P'));
+    // Another letter, except `C` and `P`, which name a constant and a
+    // point, and `y` in a proportion, which main leaves grey.
+    let ratio = previous.contains(':') || current.contains(':');
+    let letter = sole_letter(&[previous, current])
+        .filter(|c| !matches!(c, 'C' | 'P') && !(ratio && matches!(c, 'y' | 'Y')));
     let (before, after) = (answers_listed(previous), answers_listed(current));
     if letter.is_none() && before.is_none() && after.is_none() {
         return step;

@@ -14,6 +14,8 @@ jobs:
         with:
           key: test
           save-if: false
+      - name: Probe
+        run: cargo test -p smartnotes --lib --locked diag_302_probe -- --nocapture 2>&1 | grep -E "PROBE|error|panicked" || true
       - name: Earlier failing lib tests
         run: cargo test -p smartnotes --lib --locked -- multi_step_partial_fractions_track_and_catch_wrong_steps precalculus_work_is_never_marked_on_a_guess a_claim_repair_keeps_its_question inequality_flip_and_missing_minus_repairs_are_proved listed_steps_get_tight_sure_spans audit_math_soundness_and_hardening_regressions one_sided_unit_lines_do_not_reach_algebra one_unknown_colon_proportions_are_solved_exactly || true
       - name: Backtrace of the stack overflow
