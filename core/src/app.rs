@@ -1302,6 +1302,9 @@ pub struct App {
     /// settings generation it was sent under, and when it is given up on.
     pub(crate) explain_models_flight: Option<(u64, String, u64, f64)>,
     pub(crate) explain_models_filter: String,
+    /// The model slugs as last drawn, so a tap picks the row it was on even
+    /// if a reply changed the list since.
+    pub(crate) explain_models_drawn: Vec<String>,
     pub(crate) explain_models_scope: explainer::ModelScope,
     /// How many model rows the AI page lists before "Show more".
     pub(crate) explain_models_limit: usize,
@@ -1638,6 +1641,7 @@ impl App {
             explain_models_note: String::new(),
             explain_models_flight: None,
             explain_models_filter: String::new(),
+            explain_models_drawn: Vec::new(),
             explain_models_scope: explainer::ModelScope::Free,
             explain_models_limit: FIRST_MODELS,
         }
@@ -3383,6 +3387,11 @@ impl App {
                     self.dismiss_live_tip(q, l);
                 } else {
                     self.open_live_tip(q, l);
+                    // A wrong step with a fix says nothing at rest, so the
+                    // tap that opens it shows the fix straight away.
+                    if wrong {
+                        self.advance_live_tip(q, l);
+                    }
                 }
             }
             // A tap shows one more level, the same as a pull down.
@@ -4750,7 +4759,7 @@ impl App {
         // Adaptively attach an already-cached AI explanation (zero network call).
         let cached_explain = self
             .explain_context_for(i, q, l)
-            .filter(|_| self.explainer.has_key())
+            .filter(|_| self.explainer.can_send())
             .and_then(|ctx| self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).map(str::to_string))
             .map(ExplainUi::Done);
         self.hint = None;
@@ -4791,7 +4800,14 @@ impl App {
     /// Whether a tip's answer says more than its corrected step does.
     pub(crate) fn tip_has_distinct_answer(tip: &LiveTip) -> bool {
         let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        let answer = tip.final_answer.as_deref().or(tip.answer.as_deref()).filter(|a| !a.trim().is_empty());
+        // Under a corrected step only `final_answer` is drawn as a row, so
+        // only it makes a further level there; with no step the short
+        // answer shows as words.
+        let answer = match tip.ghost_text {
+            Some(_) => tip.final_answer.as_deref(),
+            None => tip.final_answer.as_deref().or(tip.answer.as_deref()),
+        }
+        .filter(|a| !a.trim().is_empty());
         match (tip.ghost_text.as_deref(), answer) {
             (Some(eq), Some(ans)) => norm(eq) != norm(ans),
             (None, Some(_)) => true,
@@ -4893,7 +4909,7 @@ impl App {
         let pull = if open && td.moved {
             // Measured from the slop's edge, so the tip starts to move from
             // where it stood instead of jumping.
-            let past = dy - SLOP.copysign(dy);
+            let past = (dy.abs() - SLOP).max(0.0).copysign(dy);
             (past / if dy < 0.0 { -(DRAG_UP_CLOSE + SLOP) } else { DRAG_DOWN_EXPAND - SLOP }).clamp(-1.0, 1.0)
         } else {
             0.0
@@ -5061,6 +5077,9 @@ impl App {
             // Already shown: keep whatever model was picked for it.
             return;
         }
+        // A key typed on one provider's pane is that provider's; it never
+        // follows the writer to another pane, where Save would send it.
+        self.explain_key.clear();
         if self.explain_models_for != p.base_url {
             self.clear_explainer_models();
         }
@@ -5162,6 +5181,11 @@ impl App {
     /// Select one model chip from the displayed list.
     pub(crate) fn pick_explainer_model(&mut self, index: u16) {
         let (choices, _) = self.explainer_model_choices();
+        // Pick from the list the row was drawn from; a list that changed
+        // since then has no row for this tap.
+        if !self.explain_models_drawn.is_empty() && self.explain_models_drawn != choices {
+            return;
+        }
         let Some(model) = choices.get(index as usize) else { return };
         self.explain_model = Some(model.clone());
         self.explainer_error.clear();
@@ -7938,7 +7962,7 @@ impl App {
     /// it sends nothing; only the card's own Send does.
     fn step_explain_eligible(&self, i: usize, q: usize, l: usize) -> bool {
         let Some(ctx) = self.explain_context_for(i, q, l) else { return false };
-        if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
+        if self.explainer.can_send() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
             return true;
         }
         explainer::build(&self.explainer, &ctx).is_ok()

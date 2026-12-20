@@ -256,6 +256,7 @@ impl App {
         const ROW_H: f32 = 40.0;
         const HEAD_H: f32 = 28.0;
         let (entries, is_live) = self.explainer_model_entries();
+        self.explain_models_drawn = entries.iter().map(|e| e.slug.clone()).collect();
         let total = entries.len();
         let shown_model = self.explain_model.clone().unwrap_or_else(|| self.explainer.model.clone());
         let loading = self.explain_models_loading;

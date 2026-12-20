@@ -316,6 +316,9 @@ impl App {
             Hit::ExplainerCustom => {
                 // A listed provider's address is no start for a custom one.
                 let current = if self.explainer_preset_shown().is_some() {
+                    // Leaving a listed provider's pane: a key typed there
+                    // stays with it, and never goes to the custom address.
+                    self.explain_key.clear();
                     String::new()
                 } else {
                     self.explain_endpoint.clone().unwrap_or_else(|| self.explainer.base_url.clone())
