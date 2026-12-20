@@ -247,6 +247,7 @@ impl App {
             Sure::DropClip(i, k) => (format!("Delete recording {}?", k + 1), "It will be gone for good.", "Delete", Hit::DropClipSure(i, k)),
             Sure::ResetSettings => ("Reset settings?".into(), "Your notes, pens and PIN stay.", "Reset", Hit::ResetSettings),
             Sure::DropPin => ("Remove your PIN?".into(), "Every locked note will be unlocked.", "Remove", Hit::DropPin),
+            Sure::ClearProgress => ("Clear progress history?".into(), "Checked-line counts for every topic will be gone. Your notes stay.", "Clear", Hit::ClearProgress),
             Sure::DeleteReader => ("Delete the reader?".into(), "Handwriting reading turns off and lines stay grey. You can download it again.", "Delete", Hit::ReaderDelete),
         };
         let all = rect(0.0, 0.0, self.w, self.h);

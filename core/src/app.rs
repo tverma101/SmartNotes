@@ -194,6 +194,7 @@ pub enum Sure {
     ResetSettings,
     DropPin,
     DeleteReader,
+    ClearProgress,
 }
 
 /// Where the opt-in handwriting reader download has got to. The bundle
@@ -639,6 +640,8 @@ pub enum Hit {
     // Anywhere
     Menu(Menu),
     Sure(Sure),
+    Progress,
+    ClearProgress,
     Save,
     Dismiss,
     /// Covers the page, does nothing.
@@ -667,6 +670,7 @@ impl Area {
 pub enum Screen {
     Library,
     Settings,
+    Progress,
     Note(usize),
 }
 
@@ -1084,6 +1088,13 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
+    /// The private history of checked lines, and what is not saved yet.
+    pub progress: crate::progress::History,
+    pub(crate) progress_dirty: bool,
+    pub(crate) progress_attempts: std::collections::HashSet<u64>,
+    pub(crate) progress_help: std::collections::HashSet<u64>,
+    pub(crate) progress_y: f32,
+    pub(crate) progress_tall: f32,
     /// The note settings were opened from (by stable note ID, never vec index).
     came: Option<Id>,
     /// The last switch flipped, on its way over.
@@ -1484,6 +1495,12 @@ impl App {
             topic: Topic::Ai,
             topic_y: 0.0,
             topic_tall: 0.0,
+            progress: crate::progress::History::default(),
+            progress_dirty: false,
+            progress_attempts: Default::default(),
+            progress_help: Default::default(),
+            progress_y: 0.0,
+            progress_tall: 0.0,
             came: None,
             flip: None,
             side_y: 0.0,
@@ -1631,6 +1648,7 @@ impl App {
         if app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
             app.say("Locked notes have no PIN, so they open without asking.");
         }
+        app.progress = crate::progress::load(dir);
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
         app.sweep();
@@ -1804,6 +1822,10 @@ impl App {
             }
             failed |= err;
         }
+        if self.progress_dirty {
+            self.progress_dirty = crate::progress::save(&dir, &mut self.progress).is_err();
+            failed |= self.progress_dirty;
+        }
         if wrote_any {
             store::sync_dir(&dir);
         }
@@ -1965,6 +1987,7 @@ impl App {
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
             let crate::reader::Outcome { states, texts } = outcome;
             if self.apply_read(&job, states) {
+                self.record_handwritten(i, q, &texts);
                 self.notes[i].line_texts.insert(q, texts);
                 self.maybe_auto_open_live_tip(q);
                 read = true;
@@ -2501,6 +2524,7 @@ impl App {
         let crate::reader::Outcome { states, texts } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
+                self.record_handwritten(i, job.question, &texts);
                 self.notes[i].line_texts.insert(job.question, texts);
                 self.maybe_auto_open_live_tip(job.question);
             }
@@ -2587,6 +2611,7 @@ impl App {
         match self.screen {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
+            Screen::Progress => self.draw_progress(),
             Screen::Note(_) => self.draw_note(),
         }
         self.draw_menu();
@@ -3025,6 +3050,7 @@ impl App {
         } else {
             self.tap_library(h);
             self.tap_settings(h);
+            self.tap_progress(h);
             self.tap_note(h, menu);
         }
         self.keep_picked_visible();
@@ -4030,6 +4056,15 @@ impl App {
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
                 self.finish_words(k, was, text.is_empty() || equation && text == "y =");
+                if keep {
+                    if let Screen::Note(i) = self.screen {
+                        if let Some(text) = crate::progress::words_text(&self.notes[i], k).map(str::to_string) {
+                            if self.notes[i].items().get(k).is_some_and(|it| it.alive) {
+                                self.record_typed(i, k, &text);
+                            }
+                        }
+                    }
+                }
                 if equation && keep {
                     self.graph_it(k);
                 }
@@ -4388,9 +4423,15 @@ impl App {
     pub fn restored(&mut self) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
+        // Whatever is counted in memory is written first, so the merge
+        // below sees it.
+        self.save();
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
             Ok(v) => {
                 let n = v.len();
+                // Anything the save above could not write is still in memory.
+                let held = std::mem::replace(&mut self.progress, crate::progress::load(&dir));
+                self.progress_dirty = self.progress.absorb(held) > 0;
                 self.notes.extend(v);
                 self.shelf_changed();
                 self.save();
@@ -4691,6 +4732,7 @@ impl App {
         let Some(line) = self.notes[i].lines(q).get(l).copied() else { return };
         let frame = self.notes[i].questions[q].frame;
         let fb = self.live_feedback(i, q, l);
+        self.note_help_handwritten(i, q, l);
         let x = line.left.max(frame.x + 16.0);
         let w = (frame.right() - x - 24.0).max(180.0);
         // Adaptively attach an already-cached AI explanation (zero network call).
@@ -6978,6 +7020,7 @@ impl App {
             let Some(card) = self.word_hint_content(text, para) else { return };
             card
         };
+        self.note_help_typed(i, k, para);
         self.hint = None;
         self.live_tip = None;
         self.word_hint = Some(WordHint {
@@ -7350,6 +7393,8 @@ impl App {
         let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
+        } else if self.screen == Screen::Progress {
+            self.progress_y = (self.progress_y - dy).clamp(0.0, (self.progress_tall - self.h).max(0.0));
         } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {

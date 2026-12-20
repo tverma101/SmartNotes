@@ -200,7 +200,7 @@ fn recover_new(dir: &Path) {
 /// Moves a file that will not open out of the way. A second file with the
 /// same name must not replace the first, so the names gain `-2`, `-3`, and
 /// so on. The first choice keeps the original file name and bytes.
-fn set_aside(path: &Path) -> io::Result<()> {
+pub(crate) fn set_aside(path: &Path) -> io::Result<()> {
     let mut at = path.with_extension("unreadable");
     let stem = path.file_stem().map_or_else(|| "note".into(), |s| s.to_string_lossy());
     let mut n = 1;
@@ -458,7 +458,13 @@ pub fn collect_orphans(dir: &Path, notes: &[Note]) {
         let Ok(e) = e else { return };
         entries.push(e);
     }
-    if entries.iter().any(|e| e.file_name().to_string_lossy().ends_with(".unreadable")) {
+    // A set-aside progress history names no pictures, so it never stops
+    // the sweep.
+    if entries.iter().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.ends_with(".unreadable") && !name.starts_with("progress")
+    }) {
         return;
     }
     let loaded: HashSet<Id> = notes.iter().map(|n| n.id).collect();
@@ -860,6 +866,12 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
         made.push(n);
     }
     *shelf_out = shelf;
+    // The progress history travels with a backup, merged rather than
+    // copied over: restoring must not lose lines counted since the
+    // backup was made, nor count the same line twice.
+    if from.join(crate::progress::FILE).exists() {
+        let _ = crate::progress::merge(dir, from);
+    }
     Ok(made)
 }
 

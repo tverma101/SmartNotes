@@ -83,11 +83,19 @@ pub struct Prefs {
     pub sums: bool,
     /// A new worksheet gets its questions boxed.
     pub find: bool,
+    /// Keep a private history of checked lines, on this tablet only.
+    /// On unless turned off; an old shelf without the field means on.
+    #[serde(default = "progress_default")]
+    pub progress: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
+}
+
+fn progress_default() -> bool {
+    true
 }
 
 impl Default for Prefs {
@@ -116,6 +124,7 @@ impl Default for Prefs {
             party: true,
             sums: true,
             find: true,
+            progress: true,
             room: true,
             pens: Vec::new(),
             inks: Vec::new(),
@@ -147,6 +156,7 @@ pub enum Set {
     Party,
     Sums,
     Find,
+    Progress,
     Room,
     Finger,
     /// Sort the other way round.
@@ -237,6 +247,7 @@ impl App {
             Set::Party => p.party,
             Set::Sums => p.sums,
             Set::Find => p.find,
+            Set::Progress => p.progress,
             Set::Room => p.room,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
@@ -269,6 +280,7 @@ impl App {
             Set::Party => p.party ^= true,
             Set::Sums => p.sums ^= true,
             Set::Find => p.find ^= true,
+            Set::Progress => p.progress ^= true,
             Set::Room => p.room ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,

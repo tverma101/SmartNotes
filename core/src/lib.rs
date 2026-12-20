@@ -31,6 +31,9 @@ mod numeric;
 mod paper;
 pub mod pdftext;
 pub mod print;
+pub mod progress;
+mod progress_view;
+pub mod concepts;
 pub mod read;
 pub mod reader;
 #[cfg(feature = "onnx-reader")]
