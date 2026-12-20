@@ -1919,6 +1919,38 @@ fn ink_wrong_rect(note: &crate::model::Note, q: usize, line_idx: usize, text: &s
     let rows = note.rows(q);
     let group = rows.groups.get(line_idx)?;
     let (s, e) = span;
+    // Which strokes drew the wrong stretch, matched for certain from the
+    // read text: the exact ink when the match is sure, a caret in the gap
+    // for a missing term.
+    let bounds: Vec<Rect> = group
+        .strokes
+        .iter()
+        .filter_map(|&si| {
+            let item = note.items().get(*rows.ids.get(si)?)?;
+            let Body::Ink { points: ref pts, .. } = item.body else { return None };
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for p in pts {
+                x0 = x0.min(p.x);
+                y0 = y0.min(p.y);
+                x1 = x1.max(p.x);
+                y1 = y1.max(p.y);
+            }
+            x0.is_finite().then(|| rect(x0, y0, x1 - x0, y1 - y0))
+        })
+        .collect();
+    if bounds.len() == group.strokes.len() {
+        let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(b, _)| b);
+        if s == e {
+            return crate::glyphs::caret_of(text, byte(s), &bounds);
+        }
+        if let Some(ids) = crate::glyphs::strokes_of(text, byte(s)..byte(e), &bounds) {
+            let mut it = ids.iter().map(|&k| bounds[k]);
+            if let Some(first) = it.next() {
+                let u = it.fold(first, |u, b| u.union(&b));
+                return Some(rect(u.x, u.y, u.w.max(6.0), u.h.max(8.0)));
+            }
+        }
+    }
     if s >= e {
         return None;
     }
