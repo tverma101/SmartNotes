@@ -1096,7 +1096,7 @@ pub struct App {
     pub(crate) progress_y: f32,
     pub(crate) progress_tall: f32,
     /// The note settings were opened from (by stable note ID, never vec index).
-    came: Option<Id>,
+    pub(crate) came: Option<Id>,
     /// The last switch flipped, on its way over.
     pub(crate) flip: Option<(Set, Ease)>,
     pub(crate) side_y: f32,
@@ -1238,7 +1238,7 @@ pub struct App {
     pub(crate) last_pen: f64,
     player: Option<Player>,
     store: Option<PathBuf>,
-    save_at: Option<f64>,
+    pub(crate) save_at: Option<f64>,
     shelf_unsaved: bool,
     pub(crate) dirty: bool,
     pub(crate) ink_stale: bool,
@@ -1733,12 +1733,12 @@ impl App {
         self.save();
     }
 
-    fn fade_in(&mut self) {
+    pub(crate) fn fade_in(&mut self) {
         self.enter = Ease::at(0.0);
         self.enter.go(1.0, self.now, 0.22);
     }
 
-    fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         self.cancel();
         self.cancel_aid();
         if let Screen::Note(i) = self.screen {
