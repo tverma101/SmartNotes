@@ -15321,11 +15321,15 @@ fn model_lists_keep_the_key_home_and_never_get_stuck() {
     d.app.tap(Hit::ExplainerLoadModels);
     d.app.pump_explainer(&sink);
     let again = sink.0.borrow_mut().take().expect("a new catalog request after the timeout");
+    d.app.finish_explainer(again.id, missing());
 
-    // Removing the key retires the list on its way; the next one still goes.
+    // A list asked for but not yet sent is retired with the key; the next
+    // one still goes.
+    d.app.tap(Hit::ExplainerLoadModels);
     d.app.tap(Hit::ExplainerRemoveKey);
     d.app.explainer_saved(true);
-    assert!(!d.app.finish_explainer(again.id, missing()), "the retired list's reply is dropped");
+    d.app.pump_explainer(&sink);
+    assert!(sink.0.borrow_mut().take().is_none(), "the retired list never reaches the shell");
     d.app.tap(Hit::ExplainerLoadModels);
     d.app.pump_explainer(&sink);
     assert!(sink.0.borrow_mut().take().is_some(), "a list can be asked for again");

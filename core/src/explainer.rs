@@ -645,8 +645,9 @@ impl ExplainerRequest {
 
     /// Build a `GET /models` catalog discovery request. Always marks
     /// `key_optional: true` so public catalogs (Kilo, OpenRouter) load before
-    /// a key is entered, while authenticated endpoints still receive the
-    /// saved bearer key when present.
+    /// a key is entered. The shell attaches the saved key only when
+    /// `with_key` is true, which core sets only for the saved provider's
+    /// own origin.
     pub fn catalog(id: u64, url: String, with_key: bool) -> Self {
         ExplainerRequest {
             id,

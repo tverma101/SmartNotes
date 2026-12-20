@@ -444,7 +444,9 @@ impl App {
         self.hit(save, Hit::ExplainerSaveSettings);
         // Remove key deletes the saved provider's key, so it shows only on
         // that provider's own pane.
-        if self.explainer.key_saved && self.explainer_key_follows() {
+        // A saved address that no longer parses belongs to no pane, so its
+        // key can still be removed from any.
+        if self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none()) {
             let label = "Remove key";
             let bw = self.scene.text.width(Face::SemiBold, 14.0, label) + 28.0;
             let b = rect(x + w - bw, y, bw, 40.0);

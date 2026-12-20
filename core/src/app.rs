@@ -4988,10 +4988,13 @@ impl App {
         self.explain_cache.clear();
         self.explainer_gen += 1;
         self.explain_flight = None;
-        self.explain_request = None;
-        // A model list on its way is retired too, so the list never waits
-        // on "Loading…" for a reply that will now be dropped.
-        if self.explain_models_flight.take().is_some() {
+        // A model list still queued here never reaches the shell, so it is
+        // retired with the request. One the shell already took stays: its
+        // reply is still wanted while the same address is shown, and the
+        // shell stays busy with it until it answers or its deadline passes.
+        let queued = self.explain_request.take().map(|r| r.id);
+        if queued.is_some() && self.explain_models_flight.as_ref().map(|f| f.0) == queued {
+            self.explain_models_flight = None;
             self.explain_models_loading = false;
         }
         if let Some(tip) = &mut self.live_tip {
@@ -5155,7 +5158,9 @@ impl App {
 
     /// Queue a `GET {base}/models` catalog request through the shell's
     /// existing explainer transport. Always uses `key_optional: true` so
-    /// public catalogs (Kilo, OpenRouter) load even before entering a key.
+    /// public catalogs (Kilo, OpenRouter) load even before entering a key,
+    /// and carries the saved key only to the saved provider's own origin,
+    /// and never while a save is still on its way.
     pub(crate) fn request_explainer_models(&mut self) {
         if self.explain_request.is_some()
             || self.explain_flight.is_some()
@@ -5176,8 +5181,10 @@ impl App {
         let url = endpoint.models_url();
         // The saved key goes only to the saved provider's own origin. A
         // provider being browsed, or an address only typed, gets no key.
+        // While a save is on its way the shell may still hold the old
+        // provider's key, so nothing carries a key until it is confirmed.
         let saved_origin = explainer::parse_endpoint(&self.explainer.base_url).ok().map(|e| e.origin());
-        let with_key = saved_origin.is_some_and(|o| o == endpoint.origin());
+        let with_key = self.explainer_pending.is_none() && saved_origin.is_some_and(|o| o == endpoint.origin());
         self.explain_serial += 1;
         let id = self.explain_serial;
         self.explain_models_loading = true;
@@ -5517,13 +5524,6 @@ impl App {
             self.say("Wait for the explainer settings to save");
             return refuse(self, None);
         }
-        // The shell makes one call at a time; an explanation queued behind a
-        // model list would spend its own time budget waiting. The card
-        // stays up, so Send works once the list is in.
-        if self.explain_models_flight.is_some() {
-            self.say("Wait for the model list to load");
-            return;
-        }
         if !self.explainer.can_send() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
@@ -5541,6 +5541,13 @@ impl App {
         if let Some(text) = self.explain_cache.get(cache_key) {
             let text = text.to_string();
             return refuse(self, Some(ExplainUi::Done(text)));
+        }
+        // The shell makes one call at a time; an explanation queued behind a
+        // model list would spend its own time budget waiting. The card
+        // stays up, so Send works once the list is in.
+        if self.explain_models_flight.is_some() {
+            self.say("Wait for the model list to load");
+            return;
         }
         let note = self.notes[i].id;
         self.explain_serial += 1;
@@ -5617,6 +5624,12 @@ impl App {
     pub fn pump_explainer(&mut self, sink: &dyn ExplainerSink) {
         let Some(request) = self.explain_request.take() else { return };
         let id = request.id;
+        // A model list's time starts when the shell takes it, not when it
+        // was queued behind another call.
+        let deadline = self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
+        if let Some(flight) = self.explain_models_flight.as_mut().filter(|f| f.0 == id) {
+            flight.3 = deadline;
+        }
         if !sink.send(request) {
             if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
                 self.finish_models(id, ExplainerReply::failed(explainer::Transport::Offline));
