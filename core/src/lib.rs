@@ -16,6 +16,7 @@ pub mod gpu;
 mod graph;
 pub mod hand;
 pub mod hint;
+pub mod insight;
 mod icons;
 mod library;
 pub mod line_input;
@@ -35,6 +36,8 @@ pub mod reader;
 #[cfg(feature = "onnx-reader")]
 pub mod reader_onnx;
 pub mod room;
+mod asked;
+mod rounding;
 pub mod scaffold;
 pub mod settings;
 pub mod shapes;

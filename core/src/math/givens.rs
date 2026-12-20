@@ -1247,6 +1247,28 @@ fn rewrite_param(text: &str, param: char) -> String {
     out
 }
 
+/// Expands calls with a caller-built table, for the bare-function lane
+/// in `functions.rs`, which shares this expansion exactness.
+pub(super) fn expand_calls(
+    text: &str,
+    definitions: &std::collections::HashMap<char, String>,
+    params: &std::collections::HashMap<char, char>,
+    conflicts: &std::collections::HashSet<char>,
+) -> Result<String, StepError> {
+    let mut stack = Vec::new();
+    expand(text, definitions, params, conflicts, &mut stack, 0)
+}
+
+/// Rewrites a standalone parameter word to `x`; see `functions.rs`.
+pub(super) fn rewrite_param_word(text: &str, param: char) -> String {
+    rewrite_param(text, param)
+}
+
+/// Replaces a standalone parameter word with a parenthesised argument.
+pub(super) fn replace_param_word(text: &str, param: char, argument: &str) -> String {
+    replace_param(text, param, argument)
+}
+
 fn matching_close(chars: &[char], open: usize) -> Option<usize> {
     let mut depth = 0i32;
     for (at, c) in chars.iter().enumerate().skip(open) {

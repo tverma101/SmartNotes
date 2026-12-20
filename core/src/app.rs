@@ -1328,7 +1328,7 @@ fn line_check(note: &Note, q: usize, l: usize, reader_seen: bool) -> Option<Chec
             | LineState::Stats
             | LineState::LongDivision => CheckState::Proven,
             LineState::Wrong { .. } | LineState::Carried { .. } => CheckState::Wrong,
-            LineState::TrigDomainOnly { .. } => CheckState::DomainOnly,
+            LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => CheckState::DomainOnly,
             LineState::Unsupported(_) => CheckState::Uncertain,
             LineState::Premise => CheckState::Context,
         });
@@ -1389,7 +1389,7 @@ pub(crate) fn check_state(note: &Note, q: usize, rows: Option<&crate::model::Row
         match state {
             LineState::Wrong { .. } | LineState::Carried { .. } => return CheckState::Wrong,
             LineState::Unsupported(_) => unsupported = true,
-            LineState::TrigDomainOnly { .. } => domain_only = true,
+            LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => domain_only = true,
             LineState::Premise => context += 1,
             _ => proven += 1,
         }
@@ -5673,6 +5673,19 @@ impl App {
         };
         // A yellow tip names the exact point and the undefined side only;
         // the defined side's value adds nothing to a true claim.
+        let implicit_domain_tip = |evidence: &crate::math::ImplicitEvidence| {
+            let at = evidence
+                .at
+                .iter()
+                .map(|(v, x)| format!("{v} = {}", number(*x)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if at.is_empty() {
+                "True wherever both sides are defined.".to_string()
+            } else {
+                format!("True wherever both sides are defined; the written domains differ at {at}.")
+            }
+        };
         let trig_domain_tip = |evidence: &TrigEvidence| match evidence {
             TrigEvidence::Domain { at, left, right } => {
                 let side = if left.is_none() && right.is_some() {
@@ -6338,6 +6351,7 @@ impl App {
                 ),
             },
             LineState::TrigDomainOnly { evidence } => (trig_domain_tip(evidence), None),
+            LineState::ImplicitDomainOnly { evidence } => (implicit_domain_tip(evidence), None),
             LineState::Unit => ("The unit conversion is exact.".into(), None),
             LineState::Discrete => ("The discrete claim is exact.".into(), None),
             LineState::LongDivision => ("This part of the long division is exact.".into(), None),
@@ -7159,7 +7173,7 @@ impl App {
                 | LineState::Probability
                 | LineState::Stats
                 | LineState::LongDivision => Some(LiveMark::Check),
-                LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+                LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Some(LiveMark::Diamond),
                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                 LineState::Carried { .. } => Some(LiveMark::Link),
                 LineState::Unsupported(_) | LineState::Premise => None,

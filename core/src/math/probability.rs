@@ -292,8 +292,9 @@ fn model_variable(line: &str) -> Option<char> {
 
 /// Whether a paragraph is an expectation, variance or event-probability
 /// claim. Malformed claims still count so they stay grey in this lane.
+/// `P(t) = 100e^(2t)` is a function: an event has a capital letter.
 pub fn is_claim(line: &str) -> bool {
-    locate_claim(line).is_ok()
+    locate_claim(line).is_ok_and(|found| !matches!(found.kind, ClaimKind::Event(inner) if matches!(*inner.trim().as_bytes(), [b'a'..=b'z'])))
 }
 
 fn locate_claim(line: &str) -> Result<Located, StepError> {

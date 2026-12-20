@@ -42,6 +42,24 @@ impl Surd {
         }
     }
 
+    /// The normal-form parts `(a, b, d)` of `a + b*sqrt(d)`.
+    pub(super) fn parts(self) -> (Rational, Rational, u128) {
+        (self.a, self.b, self.d)
+    }
+
+    /// Builds `a + b*sqrt(d)` in normal form; only the radicands the
+    /// four-term algebraic basis can hold are accepted.
+    pub(super) fn from_parts(a: Rational, b: Rational, d: u128) -> Option<Surd> {
+        if b.is_zero() || d == 1 {
+            let value = if d == 1 { a.plus(b)? } else { a };
+            return Some(Surd::of_rational(value));
+        }
+        if !matches!(d, 2 | 3 | 6) {
+            return None;
+        }
+        Some(Surd { a, b, d })
+    }
+
     pub(super) fn is_rational(self) -> bool {
         self.b.is_zero()
     }
@@ -1096,7 +1114,10 @@ pub(super) fn check(previous: &str, current: &str) -> Option<Step> {
         }
         // A written radical this slice cannot read must not fall through to
         // a lane that compares empty solution sets and calls it right.
-        if mentions_radical(current) {
+        // A pure constant claim is the exception: the constants lane
+        // judges it on its exact values below, radical products and
+        // all, so this slice yields there instead of greying it.
+        if mentions_radical(current) && !is_constant_claim(current) {
             return Some(Step::Unsupported(StepError::UnsupportedRadical));
         }
         return None;

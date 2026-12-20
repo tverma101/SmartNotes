@@ -352,7 +352,7 @@ fn set(l: &mut Layer, t: &mut Text, b: Rect, runs: &[words::Run], size: f32, loo
                 | LineState::Stats
                 | LineState::LongDivision => icon(l, CHECK, cx, cy, size * 0.04, mix(OK, paper, 0.1)),
                 LineState::Wrong { .. } | LineState::Carried { .. } => icon(l, CLOSE, cx, cy, size * 0.035, mix(BAD, paper, 0.1)),
-                LineState::TrigDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, mix(YELLOW, paper, 0.1)),
+                LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => icon(l, DIAMOND, cx, cy, size * 0.035, mix(YELLOW, paper, 0.1)),
                 LineState::Unsupported(_) => {
                     let w = size * 0.36;
                     l.fill(rect(cx - w / 2.0, cy - size * 0.03, w, (size * 0.06).max(1.2)), mix(IDLE, paper, 0.1));
@@ -543,13 +543,13 @@ impl App {
                     }
                     let mut rows: Vec<Option<Rect>> = vec![None; text.split('\n').count()];
                     for (n, r) in runs.iter().enumerate() {
-                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
+                        let flagged = matches!(r.para_state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. }));
                         if flagged && !muted.contains(&r.para) {
                             let y = b.y + n as f32 * size * LEAD;
                             let row = rect(b.x + r.x - size * 0.2, y, r.w.max(size * 0.8) + size * 0.4, size * LEAD);
                             rows[r.para] = Some(rows[r.para].map_or(row, |old| old.union(&row)));
                         }
-                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. }));
+                        let marked = matches!(r.state, Some(LineState::Wrong { .. } | LineState::Carried { .. } | LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. }));
                         if marked && !muted.contains(&r.para) {
                             let cx = b.x + r.x + r.w + size * 0.55;
                             let cy = b.y + n as f32 * size * LEAD + size * 0.55;
@@ -988,7 +988,7 @@ impl App {
                                 | LineState::Stats
                                 | LineState::Discrete
                                 | LineState::LongDivision => Some(LiveMark::Check),
-                                LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+                                LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Some(LiveMark::Diamond),
                                 LineState::Wrong { .. } => Some(LiveMark::Cross),
                                 LineState::Carried { .. } => Some(LiveMark::Link),
                                 LineState::Premise => None,
@@ -1220,7 +1220,7 @@ impl App {
                         | LineState::Stats
                         | LineState::Discrete
                         | LineState::LongDivision => Some(LiveMark::Check),
-                        LineState::TrigDomainOnly { .. } => Some(LiveMark::Diamond),
+                        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Some(LiveMark::Diamond),
                         LineState::Wrong { .. } => Some(LiveMark::Cross),
                         LineState::Carried { .. } => Some(LiveMark::Link),
                         LineState::Unsupported(_) | LineState::Premise => None,
