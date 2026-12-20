@@ -15334,3 +15334,61 @@ fn model_lists_keep_the_key_home_and_never_get_stuck() {
     d.app.pump_explainer(&sink);
     assert!(sink.0.borrow_mut().take().is_some(), "a list can be asked for again");
 }
+
+/// A key typed for one address is never saved for another, however the
+/// address was changed after it was typed.
+#[test]
+fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-key-origin");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let address = |d: &mut Desk, to: &str| {
+        d.app.tap(Hit::ExplainerEndpoint);
+        for _ in 0..60 {
+            d.app.key('\u{8}');
+        }
+        d.write(to);
+        d.app.key('\n');
+    };
+    address(&mut d, "https://a.example.com/v1");
+    d.app.tap(Hit::ExplainerKey);
+    d.write("key-for-a");
+    d.app.key('\n');
+    // The address moves on before Save: the key must not go with it.
+    address(&mut d, "https://b.example.com/v1");
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let saves: Vec<_> = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .filter_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(saves.iter().all(|s| s.key.is_none()), "the key typed for a.example.com is never saved for b.example.com");
+
+    // Typed again for this address, it saves.
+    d.app.tap(Hit::ExplainerKey);
+    d.write("key-for-b");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.base_url, "https://b.example.com/v1");
+    assert_eq!(save.key.as_deref(), Some("key-for-b"));
+    let _ = std::fs::remove_dir_all(&dirpath);
+}

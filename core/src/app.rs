@@ -1281,6 +1281,9 @@ pub struct App {
     pub(crate) explain_model: Option<String>,
     /// A newly typed key, held only until the shell confirms it saved.
     pub(crate) explain_key: String,
+    /// The origin shown when that key was typed. Save stores a typed key
+    /// only for that same origin, however the address changed since.
+    explain_key_for: Option<String>,
     /// The last settings mistake, shown on the AI page.
     pub(crate) explainer_error: String,
     pub(crate) explainer_pending: Option<ExplainerPending>,
@@ -1300,7 +1303,7 @@ pub struct App {
     pub(crate) explain_models_note: String,
     /// The model-list call under way: its id, the address it lists, the
     /// settings generation it was sent under, and when it is given up on.
-    pub(crate) explain_models_flight: Option<(u64, String, u64, f64)>,
+    pub(crate) explain_models_flight: Option<(u64, String, u64, f64, bool)>,
     pub(crate) explain_models_filter: String,
     /// The model slugs as last drawn, so a tap picks the row it was on even
     /// if a reply changed the list since.
@@ -1627,6 +1630,7 @@ impl App {
             explain_endpoint: None,
             explain_model: None,
             explain_key: String::new(),
+            explain_key_for: None,
             explainer_error: String::new(),
             explainer_pending: None,
             explainer_before: None,
@@ -4088,7 +4092,10 @@ impl App {
                 self.explain_models_limit = FIRST_MODELS;
                 self.dirty = true;
             }
-            Field::ExplainerKey if keep => self.explain_key = text,
+            Field::ExplainerKey if keep => {
+                self.explain_key = text;
+                self.explain_key_for = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
+            }
             Field::Search if !keep => self.search.clear(),
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
@@ -5231,17 +5238,17 @@ impl App {
         self.explain_models_loading = true;
         self.explain_models_note.clear();
         let deadline = self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
-        self.explain_models_flight = Some((id, base, self.explainer_gen, deadline));
+        self.explain_models_flight = Some((id, base, self.explainer_gen, deadline, with_key));
         self.explain_request = Some(ExplainerRequest::catalog(id, url, with_key));
         self.dirty = true;
     }
 
     fn finish_models(&mut self, id: u64, reply: ExplainerReply) -> bool {
-        let Some((fid, base, generation, deadline)) = self.explain_models_flight.take() else {
+        let Some((fid, base, generation, deadline, sent_key)) = self.explain_models_flight.take() else {
             return false;
         };
         if fid != id {
-            self.explain_models_flight = Some((fid, base, generation, deadline));
+            self.explain_models_flight = Some((fid, base, generation, deadline, sent_key));
             return false;
         }
         self.explain_models_loading = false;
@@ -5275,7 +5282,7 @@ impl App {
             }
             // A list for a provider that is not the saved one went out with
             // no key, so a refusal says nothing about the key typed here.
-            Err(explainer::ExplainerError::Unauthorized) if !self.explainer_key_follows() => {
+            Err(explainer::ExplainerError::Unauthorized) if !sent_key => {
                 self.explain_models_note = "This provider lists its models only with a key. Save its key, then load them.".into();
             }
             Err(err) => {
@@ -5370,6 +5377,14 @@ impl App {
         };
         let new_key = if self.explain_key.trim().is_empty() {
             None
+        } else if self.explain_key_for.as_deref() != Some(endpoint.origin().as_str()) {
+            // The key was typed for another address than the one saved now:
+            // it is never stored for (or sent to) this one.
+            self.explain_key.clear();
+            let message = "The key you typed was for another address. Type it again for this one.".to_string();
+            self.explainer_error = message.clone();
+            self.say(&message);
+            return;
         } else {
             match explainer::validate_key(&self.explain_key) {
                 Ok(key) => Some(key),
@@ -5651,7 +5666,7 @@ impl App {
     /// message, when the shell never answered. Runs from `frame`, which
     /// `wake` schedules at the deadline, so the app still goes idle after.
     fn expire_explain_flight(&mut self) {
-        if let Some((id, .., deadline)) = &self.explain_models_flight {
+        if let Some((id, _, _, deadline, _)) = &self.explain_models_flight {
             if self.now >= *deadline {
                 let id = *id;
                 if self.explain_request.as_ref().is_some_and(|r| r.id == id) {
