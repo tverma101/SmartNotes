@@ -360,6 +360,17 @@ pub fn check_freeform_with_cache_and_deps(
     check_inner_with_deps(lines, Some(cache), None, true)
 }
 
+/// The side and angle names of a box that gives a triangle. Those lines
+/// belong to the triangle lane, not to the quantity lane.
+pub(crate) fn triangle_names(lines: &[&str]) -> std::collections::HashSet<char> {
+    let triangles = TriangleScope::new(lines);
+    if (0..lines.len()).any(|at| triangles.is_given_line(at)) {
+        ['a', 'b', 'c', 'A', 'B', 'C'].into_iter().collect()
+    } else {
+        std::collections::HashSet::new()
+    }
+}
+
 /// The quantity and trig scope for a box, with names owned by the other
 /// scoped lanes kept out. The reader and the typed path both use this one
 /// scope before algebra.
@@ -370,6 +381,7 @@ fn quantity_scope(lines: &[&str]) -> QuantityScope {
     let mut reserved = givens.names();
     reserved.extend(discrete.names());
     reserved.extend(probs.names());
+    reserved.extend(triangle_names(lines));
     QuantityScope::with_reserved(lines, &reserved)
 }
 
@@ -526,6 +538,7 @@ fn check_exact_with_deps(
             let mut reserved = givens.names();
             reserved.extend(discrete_scope.names());
             reserved.extend(probs.names());
+            reserved.extend(triangle_names(lines));
             QuantityScope::with_reserved(lines, &reserved)
         }
     };

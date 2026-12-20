@@ -299,6 +299,7 @@ pub fn context(text: &str, para: usize) -> Option<(&str, &str)> {
     let mut reserved = givens.names();
     reserved.extend(discrete.names());
     reserved.extend(probs.names());
+    reserved.extend(crate::check::triangle_names(&paras));
     let quantities = QuantityScope::with_reserved(&paras, &reserved);
     if quantities.owns(para) {
         return None;
@@ -396,6 +397,7 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
     let mut reserved = givens.names();
     reserved.extend(discrete.names());
     reserved.extend(probs.names());
+    reserved.extend(crate::check::triangle_names(&paras));
     let quantities = QuantityScope::with_reserved(&paras, &reserved);
     let triangles = TriangleScope::new(&paras);
     let signs = SignChartScope::new(&paras);
