@@ -1301,10 +1301,6 @@ pub struct App {
     /// The model-list call under way: its id, the address it lists, the
     /// settings generation it was sent under, and when it is given up on.
     pub(crate) explain_models_flight: Option<(u64, String, u64, f64)>,
-    /// The call the shell took last and when it gives up on it at the
-    /// latest. A retired explanation can still be running there, so a
-    /// model list queued behind it starts its clock only after that.
-    explain_shell_busy: Option<(u64, f64)>,
     pub(crate) explain_models_filter: String,
     pub(crate) explain_models_scope: explainer::ModelScope,
     /// How many model rows the AI page lists before "Show more".
@@ -1641,7 +1637,6 @@ impl App {
             explain_models_loading: false,
             explain_models_note: String::new(),
             explain_models_flight: None,
-            explain_shell_busy: None,
             explain_models_filter: String::new(),
             explain_models_scope: explainer::ModelScope::Free,
             explain_models_limit: FIRST_MODELS,
@@ -4856,6 +4851,8 @@ impl App {
         let dy = p.y - td.start_y;
         const DRAG_UP_CLOSE: f32 = -22.0;
         const DRAG_DOWN_EXPAND: f32 = 26.0;
+        // How far a finger may wobble and still tap.
+        const SLOP: f32 = 12.0;
         if dy <= DRAG_UP_CLOSE && td.start_reveal.is_some() {
             td.moved = true;
             td.closed = true;
@@ -4886,14 +4883,21 @@ impl App {
         let open = td.start_reveal.is_some() && !td.advanced;
         // The slop matches a finger tap's usual wobble, so a slightly shaky
         // tap still shows the next level or closes the tip.
-        if open && dy.abs() > 12.0 && !td.moved {
+        if open && dy.abs() > SLOP && !td.moved {
             td.moved = true;
             self.pressed = None;
             self.tip_drag = Some(td);
         }
         // Nothing moves under the finger until it is a pull, so a release
         // inside the slop is a plain tap on an unchanged tip.
-        let pull = if open && td.moved { (dy / if dy < 0.0 { -DRAG_UP_CLOSE } else { DRAG_DOWN_EXPAND }).clamp(-1.0, 1.0) } else { 0.0 };
+        let pull = if open && td.moved {
+            // Measured from the slop's edge, so the tip starts to move from
+            // where it stood instead of jumping.
+            let past = dy - SLOP.copysign(dy);
+            (past / if dy < 0.0 { -(DRAG_UP_CLOSE + SLOP) } else { DRAG_DOWN_EXPAND - SLOP }).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
         if (pull - self.tip_pull).abs() > 0.02 {
             self.tip_pull = pull;
             self.dirty = true;
@@ -5654,16 +5658,13 @@ impl App {
     pub fn pump_explainer(&mut self, sink: &dyn ExplainerSink) {
         let Some(request) = self.explain_request.take() else { return };
         let id = request.id;
-        // A model list's time starts when the shell can start it: now, or
-        // once the call it may still be running has answered or given up.
-        let budget = explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
-        let start = self.explain_shell_busy.map_or(self.now, |(_, until)| until.max(self.now));
+        // A model list's time starts when the shell takes it, not when it
+        // was queued here.
+        let deadline = self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
         if let Some(flight) = self.explain_models_flight.as_mut().filter(|f| f.0 == id) {
-            flight.3 = start + budget;
+            flight.3 = deadline;
         }
-        self.explain_shell_busy = Some((id, self.now + budget));
         if !sink.send(request) {
-            self.explain_shell_busy = None;
             if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
                 self.finish_models(id, ExplainerReply::failed(explainer::Transport::Offline));
             } else {
@@ -5677,9 +5678,6 @@ impl App {
     /// what was sent; anything else drops it silently. Returns whether the
     /// reply was used. Verdicts never change here.
     pub fn finish_explainer(&mut self, id: u64, reply: ExplainerReply) -> bool {
-        if self.explain_shell_busy.is_some_and(|(busy, _)| busy == id) {
-            self.explain_shell_busy = None;
-        }
         if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
             return self.finish_models(id, reply);
         }
