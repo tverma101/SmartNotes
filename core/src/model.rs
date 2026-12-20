@@ -539,6 +539,8 @@ pub enum Undo {
         line_texts: Option<Vec<String>>,
         line_sigs: Option<crate::read::Sig>,
     },
+    /// The writer's statements about misread lines, as they were.
+    Corrections(Vec<crate::reading::Correction>),
     All(Box<Content>),
 }
 
@@ -593,6 +595,10 @@ pub struct Note {
     /// matches, so editing one question never drops an unchanged sibling.
     #[serde(skip)]
     pub line_sigs: HashMap<usize, crate::read::Sig>,
+    /// What the writer says misread lines say. Saved after the note's own
+    /// payload, never inside it (see `reading`).
+    #[serde(skip)]
+    pub corrections: Vec<crate::reading::Correction>,
     /// Goes up when reader verdicts change, so page copies redraw.
     #[serde(skip)]
     states: u32,
@@ -1888,6 +1894,9 @@ impl Note {
                     question.formatted ^= true;
                 }
             }
+            Undo::Corrections(old) => {
+                std::mem::swap(&mut self.corrections, old);
+            }
             Undo::Premise { question: q, premise, line_states, line_texts, line_sigs } => {
                 if let Some(question) = self.questions.get_mut(*q) {
                     fn swap_map<V>(map: &mut HashMap<usize, V>, key: usize, slot: &mut Option<V>) {
@@ -2030,6 +2039,7 @@ impl Note {
         let mut n = self.clone();
         n.items.edit(&mut n.rev).retain(|i| i.alive);
         n.forget_verdicts();
+        crate::reading::prune_orphans(&mut n);
         n
     }
 

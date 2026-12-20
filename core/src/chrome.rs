@@ -369,6 +369,7 @@ impl App {
             Field::ExplainerEndpoint => "Provider address",
             Field::ExplainerModel => "Model",
             Field::ExplainerKey => "API key",
+            Field::ReadingCorrection => "What this line says",
             Field::Search | Field::Words(..) => return,
         };
         let text = t.text.clone();

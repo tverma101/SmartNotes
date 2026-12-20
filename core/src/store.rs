@@ -214,7 +214,11 @@ fn set_aside(path: &Path) -> io::Result<()> {
 fn read_note(path: &Path) -> Option<Note> {
     let bytes = fs::read(path).ok()?;
     let mut note = match bytes.split_first()? {
-        (&VERSION, rest) => postcard::from_bytes(rest).ok(),
+        // What the writer said about misread lines rides after the note.
+        (&VERSION, rest) => postcard::take_from_bytes::<Note>(rest).ok().map(|(mut n, trailer)| {
+            n.corrections = crate::reading::parse_trailer(trailer);
+            n
+        }),
         // Version 6 notes had no invisible blank-page freeform regions.
         (6, rest) => postcard::from_bytes::<v6::Note>(rest).ok().map(Note::from),
         // Version 5 notes had no long-division scaffolds.
@@ -413,10 +417,21 @@ impl Serialize for Save<'_> {
     }
 }
 
+/// The statements whose ink is still on this note, for saving. The live
+/// note keeps the rest for undo.
+fn live_corrections(n: &Note) -> Vec<crate::reading::Correction> {
+    if n.corrections.is_empty() {
+        return Vec::new();
+    }
+    let keys = crate::reading::live_keys(n);
+    n.corrections.iter().filter(|c| keys.contains(&c.key)).cloned().collect()
+}
+
 /// Saves a note file atomically without fsyncing the parent directory.
 /// Callers saving a batch of notes should follow up with [`sync_dir`].
 pub fn save_note_nosync_dir(dir: &Path, n: &Note) -> io::Result<()> {
-    let bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
+    let mut bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
+    bytes.extend_from_slice(&crate::reading::trailer(&live_corrections(n)));
     write_no_dir_sync(&note_file(dir, n.id), &bytes)
 }
 

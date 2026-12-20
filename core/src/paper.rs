@@ -1584,6 +1584,23 @@ impl App {
             );
             yy += 18.0;
         }
+        // The way to say what the line really says, when the reader got it
+        // wrong or could not read it. An underlined text button, like the
+        // others on this card.
+        let mut fix_hit: Option<Rect> = None;
+        if !self.reading && self.tip_target(h.q, h.line).is_some() {
+            let label = match h.wrong_text.as_deref() {
+                Some(t) if !t.trim().is_empty() => "Fix reading",
+                _ => "Type this line",
+            };
+            let baseline = yy + 30.0;
+            let t = &mut self.scene.text;
+            let l = &mut self.scene.over;
+            let end = l.text(t, Face::Regular, 17.0, x, baseline, alpha(ink, k), label);
+            l.fill(rect(x, baseline + 4.0, end - x, 1.0), alpha(muted, k));
+            fix_hit = Some(self.camera.to_screen(rect(x - 6.0, baseline - 18.0, end - x + 12.0, 28.0)));
+            yy = baseline + 10.0;
+        }
         // Register card drag target only for wrong steps (proven/grey tips stay
         // transparent to two-finger pinch/zoom gestures).
         let (hq, hline) = (h.q, h.line);
@@ -1593,6 +1610,10 @@ impl App {
         }
         if let Some(gr) = ghost_hit {
             self.hit(gr, Hit::LiveTipGhost(hq, hline));
+        }
+        // Registered after the card so a tap on it is never a drag.
+        if let Some(r) = fix_hit {
+            self.hit(r, Hit::LiveFix(hq, hline));
         }
         let mut tip_bottom = yy.max(y + 2.0 + tip_h) + 8.0;
         if can_explain {

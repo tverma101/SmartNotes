@@ -541,6 +541,8 @@ pub enum Hit {
     LiveStep(usize, usize),
     /// The proved corrected equation row inside an open wrong-step tip.
     LiveTipGhost(usize, usize),
+    /// Say what a handwritten line really says: question and line.
+    LiveFix(usize, usize),
     /// The open wrong-step tip card backdrop (captures drag-down/drag-up).
     LiveTipCard(usize, usize),
     /// A printed row on the question's page: `.0` the question, `.1` the
@@ -898,6 +900,8 @@ pub(crate) enum Field {
     ExplainerModel,
     /// AI settings: a new explainer API key being typed (masked).
     ExplainerKey,
+    /// What a misread handwritten line really says.
+    ReadingCorrection,
 }
 
 pub(crate) struct Typing {
@@ -1084,6 +1088,8 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
+    /// The handwritten line whose reading is being typed over.
+    pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
     /// The note settings were opened from (by stable note ID, never vec index).
     came: Option<Id>,
     /// The last switch flipped, on its way over.
@@ -1484,6 +1490,7 @@ impl App {
             topic: Topic::Ai,
             topic_y: 0.0,
             topic_tall: 0.0,
+            reading_target: None,
             came: None,
             flip: None,
             side_y: 0.0,
@@ -1963,7 +1970,8 @@ impl App {
                 continue;
             };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let crate::reader::Outcome { states, texts } = outcome;
+            let outcome = self.corrected_outcome(id, q, outcome);
+            let crate::reader::Outcome { states, texts, .. } = outcome;
             if self.apply_read(&job, states) {
                 self.notes[i].line_texts.insert(q, texts);
                 self.maybe_auto_open_live_tip(q);
@@ -2498,7 +2506,8 @@ impl App {
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let crate::reader::Outcome { states, texts } = outcome;
+        let outcome = self.corrected_outcome(job.note, job.question, outcome);
+        let crate::reader::Outcome { states, texts, .. } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
                 self.notes[i].line_texts.insert(job.question, texts);
@@ -3329,6 +3338,11 @@ impl App {
                     self.open_live_tip(q, l);
                 }
             }
+            Hit::LiveFix(q, l) => {
+                if let Some(target) = self.tip_target(q, l) {
+                    self.open_reading(target);
+                }
+            }
             Hit::LiveTipGhost(q, l) => {
                 if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == q && t.line == l) {
                     if tip.reveal < TipReveal::Answer {
@@ -4026,6 +4040,7 @@ impl App {
             Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
             Field::ExplainerModel if keep => self.explain_model = Some(text),
             Field::ExplainerKey if keep => self.explain_key = text,
+            Field::ReadingCorrection => self.finish_reading(keep, &text),
             Field::Search if !keep => self.search.clear(),
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
