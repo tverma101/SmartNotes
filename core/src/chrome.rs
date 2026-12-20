@@ -202,6 +202,10 @@ impl App {
             b.right() - 144.0
         };
         let label_room = (action_left - (b.x + 40.0) - 8.0).max(0.0);
+        // The heading opens the question's answer-and-hint panel.
+        if label_room >= 24.0 {
+            self.hit(rect(b.x + 8.0, b.y + 4.0, action_left - b.x - 12.0, 52.0), Hit::QuestionPanel(q));
+        }
         let l = &mut self.scene.ui;
         l.raised(b, 16.0, CARD);
         l.round(rect(b.x + 20.0, b.y + 30.0, 11.0, 11.0), 3.0, 0.0, c, c);
