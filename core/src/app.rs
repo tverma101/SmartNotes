@@ -7378,7 +7378,7 @@ impl App {
         let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
-        } else if self.qpanel.is_some() && at.is_some_and(|p| self.qpanel_rect.has(p.0, p.1)) {
+        } else if self.qpanel.is_some() && self.qpanel_rect.has(x, y) {
             let most = self.qpanel_max;
             if let Some(p) = &mut self.qpanel {
                 p.y = (p.y - dy).clamp(0.0, most);
