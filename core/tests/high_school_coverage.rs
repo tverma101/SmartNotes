@@ -302,7 +302,7 @@ fn cases() -> Vec<Case> {
             "Polynomials and rational expressions",
             "(x^2-1)/(x-1)",
             "x+1",
-            Red,
+            Yellow,
         ),
         twice(
             "Polynomials and rational expressions",
@@ -472,7 +472,7 @@ fn cases() -> Vec<Case> {
             "given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = x + 1",
             "given f(x) = x^2 - 1\ngiven g(x) = x - 1\nf(x)/g(x) = x + 1",
             2,
-            Red,
+            Yellow,
         ),
         at(
             "Functions, composition and inverses",
