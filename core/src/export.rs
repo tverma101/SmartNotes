@@ -962,6 +962,9 @@ mod tests {
         let page_streams: Vec<String> = streams(&bytes)
             .into_iter()
             .filter_map(|b| String::from_utf8(b).ok())
+            // The embedded fonts' ToUnicode maps are streams too; only page
+            // content counts here.
+            .filter(|s| !s.contains("begincmap"))
             .collect();
         assert!(page_streams.len() >= 2, "expected multiple pages, got {}", page_streams.len());
         assert!(page_streams[0].contains(" Do "), "page 1 draws the cropped worksheet");
