@@ -130,6 +130,12 @@ fn read_limit_claim(input: &str) -> Result<LimitClaim, StepError> {
     if let Some(result) = point_difference_quotient_limit(body, written, variable, point, side) {
         return result;
     }
+    // Past the difference quotients, `x` names the page's own variable: a
+    // limit taken through another letter whose body still names `x` is
+    // left grey rather than read with `x` as a constant.
+    if variable != 'x' && parse(body).is_ok_and(|expr| expr.names_x()) {
+        return Err(StepError::UnsupportedLimit);
+    }
     if let Some(result) = parameter_limit(body, written, variable, point, side) {
         return result;
     }

@@ -388,9 +388,10 @@ fn check_inner_with_deps(
         .enumerate()
         .map(|(at, line)| {
             // A one-sided unit line is not an algebra equation. A quantity
-            // or trig line is judged by its own lane. Keep both written so
-            // the lane sees the student's name instead of a rewritten `x`.
-            if is_one_sided_unit_line(line) || quantities.owns(at) {
+            // or trig line is judged by its own lane, and so is a polar line
+            // in `theta`. Keep them written so the lane sees the student's
+            // name instead of a rewritten `x`.
+            if is_one_sided_unit_line(line) || quantities.owns(at) || crate::math::is_polar_relation_line(line) {
                 line.to_string()
             } else {
                 crate::math::rewrite(line, unknown)
@@ -1865,18 +1866,14 @@ fn check_exact_with_deps(
         // Inside an active derivation, trivial reflexive equalities (`6=6`, `0=0`,
         // `x=x`) drop constraints and must be checked against `last_proven` instead
         // of getting a free standalone green.
-        // `|0| = 0` says no more than `0 = 0`: bars around a plain
-        // non-negative number are read away first.
-        let bare = |side: &str| {
-            let side: String = side.chars().filter(|c| !c.is_whitespace()).collect();
-            match side.strip_prefix('|').and_then(|inner| inner.strip_suffix('|')) {
-                Some(inner) if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '.') => inner.to_string(),
-                _ => side,
-            }
-        };
         let is_reflexive = line
             .split_once('=')
-            .is_some_and(|(l, r)| !r.contains('=') && bare(l) == bare(r));
+            .is_some_and(|(l, r)| {
+                !r.contains('=')
+                    && l.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .eq(r.chars().filter(|c| !c.is_whitespace()))
+            });
         let active_contradiction = last_proven.and_then(|last| {
             let (s, d, v) = plain_polynomial_claim(lines[last])?;
             matches!(s, Step::Wrong { .. }).then_some((last, d, v))

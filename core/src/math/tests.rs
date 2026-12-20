@@ -9840,9 +9840,11 @@ fn audit_math_soundness_and_hardening_regressions() {
     ));
 
     // 4. All-reals absolute-value identity uses excluded = ONE, not ZERO.
-    assert!(!matches!(
-        check(&["(x - 5)/(x - 5) = 1", "|0| = 0"]).lines[1],
-        LineState::Proven
+    // A page judges `|0| = 0` on its own as a constant claim, so the step
+    // itself carries the check: it gains the hole at x = 5.
+    assert!(matches!(
+        check_step("(x - 5)/(x - 5) = 1", "|0| = 0"),
+        Step::Wrong { .. }
     ));
     assert_eq!(
         check_step("|0| = 0", "x = 1"),
