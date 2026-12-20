@@ -61,7 +61,10 @@ impl App {
             line("Box the questions", "When a PDF or photo comes in", End::Switch(Set::Find)),
             line("Room to work", "Blank working space under each question", End::Switch(Set::Room)),
         ]);
-        self.group(c, "Typing", vec![line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums))]);
+        self.group(c, "Sums", vec![
+            line("Work out sums", "Type 12 × 4 = in a text box", End::Switch(Set::Sums)),
+            line("Answer sums as I write", "Handwritten 12 × 4 = shows its answer", End::Switch(Set::LiveSums)),
+        ]);
         self.draw_questions(c);
         // Online explaining is opt-in and bring-your-own-key: core holds the
         // address and model here, the shell holds the key in its secure

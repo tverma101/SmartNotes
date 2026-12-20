@@ -83,6 +83,9 @@ pub struct Prefs {
     pub sums: bool,
     /// A new worksheet gets its questions boxed.
     pub find: bool,
+    /// A handwritten sum ending in a bare '=' shows its answer.
+    #[serde(default)]
+    pub live_sums: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
     pub pens: Vec<Saved>,
@@ -116,6 +119,7 @@ impl Default for Prefs {
             party: true,
             sums: true,
             find: true,
+            live_sums: false,
             room: true,
             pens: Vec::new(),
             inks: Vec::new(),
@@ -147,6 +151,7 @@ pub enum Set {
     Party,
     Sums,
     Find,
+    LiveSums,
     Room,
     Finger,
     /// Sort the other way round.
@@ -237,6 +242,7 @@ impl App {
             Set::Party => p.party,
             Set::Sums => p.sums,
             Set::Find => p.find,
+            Set::LiveSums => p.live_sums,
             Set::Room => p.room,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
@@ -269,6 +275,7 @@ impl App {
             Set::Party => p.party ^= true,
             Set::Sums => p.sums ^= true,
             Set::Find => p.find ^= true,
+            Set::LiveSums => p.live_sums ^= true,
             Set::Room => p.room ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,

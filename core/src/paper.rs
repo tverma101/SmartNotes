@@ -1227,7 +1227,16 @@ impl App {
                     },
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
-                let Some(mark) = mark else { continue };
+                let Some(mark) = mark else {
+                    if self.shelf.prefs.live_sums {
+                        if let Some(answer) = self.live_answer(id, q, i) {
+                            let right = wide.get(i).copied().unwrap_or(line.right);
+                            let dy = moved(i);
+                            self.live_answer_at(id, right, line.top + dy, line.bottom + dy, &answer);
+                        }
+                    }
+                    continue;
+                };
                 let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
                 let dy = moved(i);
@@ -2258,5 +2267,38 @@ mod tests {
         app.resize(1000.0, 700.0, 2.0);
         assert!(app.minis.is_empty(), "a resize clears the page copies");
         assert_eq!(app.minis_bytes, 0, "and their byte count");
+    }
+}
+
+impl App {
+    /// What line `l` of question `q` comes to, when it ends in a bare '='
+    /// and the note still holds the transcripts the answer came from.
+    fn live_answer(&self, id: usize, q: usize, l: usize) -> Option<String> {
+        let note = self.notes.get(id)?;
+        let (texts, answers) = self.live_answers.get(&(note.id, q))?;
+        if note.line_texts.get(&q) != Some(texts) {
+            return None;
+        }
+        answers.get(l).cloned().flatten()
+    }
+
+    /// A live answer after a bare '=': soft grey text just past the ink,
+    /// never green or red, never saved. Shown only with room beside the
+    /// line: if any ink stands where the words would go, it is not drawn.
+    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) {
+        if self.reading {
+            return;
+        }
+        let size = ((bottom - top) * 0.75).clamp(9.0, 30.0);
+        let x = right + 12.0;
+        let w = self.scene.text.width(Face::Regular, size, answer);
+        let zone = rect(x - 4.0, top, w + 8.0, (bottom - top).max(1.0));
+        let page = page_at(top + (bottom - top) / 2.0);
+        let blocked = self.notes[id].live_items().any(|it| page_at(it.bounds.y + it.bounds.h / 2.0) == page && it.bounds.overlaps(&zone));
+        if blocked {
+            return;
+        }
+        let c = if self.scene.night { dim(SOFT) } else { SOFT };
+        self.scene.live.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
     }
 }
