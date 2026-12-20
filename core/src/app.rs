@@ -5416,7 +5416,7 @@ impl App {
         // address that needs one, so the save waits, keeping everything as
         // it was, until the key is typed for the new address.
         if dropped_key && remove_key && !explainer::key_optional_for_url(&endpoint_raw) {
-            let message = "The key you typed was for another address. Type it again for this one.".to_string();
+            let message = "The key you typed was for another address. Type it again for this one, or clear the key to save without one.".to_string();
             self.explainer_error = message.clone();
             self.say(&message);
             self.dirty = true;
@@ -5455,7 +5455,12 @@ impl App {
             remove_key,
         }));
         if dropped_key {
-            let message = "The key you typed was for another address, so it wasn't saved. Type it again for this one.".to_string();
+            let message = if explainer::key_optional_for_url(&self.explainer.base_url) {
+                "The key you typed was for another address, so it wasn't saved."
+            } else {
+                "The key you typed was for another address, so it wasn't saved. Type it again for this one."
+            }
+            .to_string();
             self.explainer_error = message.clone();
             self.say(&message);
         }
