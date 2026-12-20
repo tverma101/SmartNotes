@@ -5,7 +5,7 @@
 
 This page records what the exact checker answers today for ordinary
 high-school steps. Every verdict below comes from a test, not from reading
-the code by hand: `core/tests/high_school_coverage.rs` runs the real
+the code by hand: `core/tests/calc/high_school.rs` runs the real
 typed-box entry point (`words::checks`) over each step and asserts the
 verdict class recorded here. The sync test there fails if this page and the
 table drift apart, so update both together.
@@ -26,8 +26,7 @@ How to read a row:
   the premise, because a lone equation in a typed box is context, not a
   step. Givens (`given f(x) = ...`), probability models and `data` lists
   ride in the same box, as they do for a student.
-- Wrong steps are planted wrong on purpose: a sign slip, a dropped
-  exclusion, an off-by-one, a flipped inequality. A correct step coming out
+- Wrong steps are planted wrong on purpose: a sign slip, an off-by-one, a flipped inequality. A correct step coming out
   red, or a wrong step coming out green, would be a bug. None was found
   among the wrong steps. A correct-but-partial solution set is grey
   (incomplete), not red; see [Notable findings](#notable-findings).
@@ -158,7 +157,7 @@ names or an unknown on both sides stay grey. **Next step:** none; a bare
 ## Polynomials and rational expressions
 
 **Summary:** covered. An identity rewrite that drops a written exclusion
-is red on purpose: `(x^2-1)/(x-1)` rewritten as `x+1` changes the domain
+is yellow, not green: `(x^2-1)/(x-1)` rewritten as `x+1` is true except
 at `x = 1`. **Next step:** none.
 
 | Step | Verdict today |
@@ -166,7 +165,7 @@ at `x = 1`. **Next step:** none.
 | (x+1)^2 → x^2 + 2x + 1 | green |
 | (x+1)^2 → x^2 + 1 | red |
 | x^2 - 9 → (x-3)(x+3) | green |
-| (x^2-1)/(x-1) → x+1 | red |
+| (x^2-1)/(x-1) → x+1 | yellow |
 | (x^2-1)/(x-1) = x+1 | green |
 | (x^2-1)/(x-1) = x+1 → (x^2-1)/(x-1) = x+2 | red |
 
@@ -238,7 +237,7 @@ claimed side) stay grey. **Next step:** none.
 | given f(x) = x^2 and g(x) = 2x, then f(x)*g(x) = 2x^3 | green |
 | given f(x) = x^2 and g(x) = 2x, then f(x)*g(x) = 2x^2 | red |
 | given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = (x^2-1)/(x-1) | green |
-| given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = x + 1 | red |
+| given f(x) = x^2 - 1 and g(x) = x - 1, then f(x)/g(x) = x + 1 | yellow |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x-1)/2 | green |
 | given f(x) = 2x + 1 with x >= 0, then f^-1(x) = (x+1)/2 | red |
 | given f(x) = x^2, then f^-1(x) = x | grey |
@@ -332,9 +331,8 @@ named in the tip; a false twin stays red.
 ## Coordinate geometry
 
 **Summary:** covered for two-dimensional distance, midpoint, slope and
-circle claims, with concrete or named coordinates. Three-dimensional
-points, conics that are not circles, and polar coordinates stay grey.
-**Next step:** none.
+circle claims, with concrete or named coordinates. Non-circle conics and
+polar coordinates have their own sections below. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -498,6 +496,73 @@ is `n` or `n - 1`; write `population variance` or `sample variance`.
 | data = [1, 2, 3], then population variance = 2/3 | green |
 | data = [1, 2, 3], then population variance = 1 | red |
 | data = [1, 2, 3], then variance = 2/3 | grey |
+
+## Conic sections
+
+**Summary:** ellipse, hyperbola and parabola equation-to-equation steps
+are judged exactly (standard, general, scaled and completed-square
+forms), with centre, vertex, foci, axis lengths, eccentricity,
+directrix and asymptote claims read from the conic above. An `xy` term
+stays grey. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| x^2/9 + y^2/4 = 1 → 4x^2 + 9y^2 = 36 | green |
+| x^2/9 + y^2/4 = 1 → 4x^2 + 9y^2 = 13 | red |
+| y = x^2 - 4x + 7 → y = (x-2)^2 + 3 | green |
+| x^2/9 + y^2/4 = 1 → centre: (0, 0) | green |
+| x^2/9 + y^2/4 = 1 → centre: (1, 0) | red |
+| x^2/9 + y^2/4 = 1 → x^2/9 + xy = 1 | grey |
+
+## Polar coordinates and parametric elimination
+
+**Summary:** polar/rectangular point conversion at special angles,
+polar/rectangular equation conversion for lines and circles, and
+bounded parametric elimination are judged exactly. An elimination that
+widens or narrows the curve stays grey unless the stated restriction
+matches the image. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| (r, theta) = (2, pi/3) → (x, y) = (1, sqrt(3)) | green |
+| (x, y) = (1, sqrt(3)) → (r, theta) = (-2, 4pi/3) | green |
+| (r, theta) = (2, pi/3) → (x, y) = (1, 3) | red |
+| r = 2cos(theta) → x^2 + y^2 = 2x | green |
+| r = 2cos(theta) → x^2 + y^2 = 2y | red |
+| x = t + 1 and y = t^2 → y = (x-1)^2 | green |
+| x = cos(t) and y = sin(t) → x^2 + y^2 = 1 | green |
+| x = t^2 and y = t^4 → y = x^2 | grey |
+
+## Triangles by the sine and cosine laws
+
+**Summary:** side, angle, ratio and area claims are judged from numbers
+stated with `given` in the same box, at special angles only. The
+ambiguous SSA case is green only when both triangles agree; one valid
+answer out of two stays grey. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| given a = 5, b = 8, C = 60 deg, then c^2 = 49 | green |
+| given a = 5, b = 8, C = 60 deg, then c = 7 | green |
+| given a = 5, b = 8, C = 60 deg, then c = 8 | red |
+| given a = 5, b = 8, C = 60 deg, then area = 10sqrt(3) | green |
+| given a = 5, b = 5sqrt(3), A = 30 deg, then C = 90 deg | grey |
+
+## Sign charts and rational functions
+
+**Summary:** a `signs:` chart is judged against the box's stated
+inequality (breakpoints, interval signs sampled exactly, endpoint
+inclusion; a pole is never included, a missing interval stays grey),
+and `domain:`, asymptote and `hole:` claims are judged against the
+box's given rational function. **Next step:** none.
+
+| Step | Verdict today |
+| --- | --- |
+| x^2 - x - 6 > 0, then signs: (-inf, -2) +, (-2, 3) -, (3, inf) + | green |
+| x^2 - x - 6 > 0, then signs: (-inf, -2) +, (-2, 3) +, (3, inf) + | red |
+| x^2 - x - 6 > 0, then signs: (-inf, -2) +, (3, inf) + | grey |
+| given f(x) = (x^2 - 1)/(x - 1), then hole: (1, 2) | green |
+| given f(x) = (x^2 - 1)/(x - 1), then vertical asymptote: x = 1 | red |
 
 ## Introductory calculus
 

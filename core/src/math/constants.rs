@@ -56,6 +56,8 @@ pub(super) fn claim(line: &str) -> Step {
     // Constant logarithms fold exactly through the derivative lane's
     // folding, so `ln(2) + ln(3) = ln(6)` meets. Only equality is decided;
     // an ordering of logarithms needs bounds this slice does not prove.
+    // A pair this folding cannot decide falls through to the exact
+    // value lane below rather than staying grey at once.
     if matches!(op, Op::Eq | Op::Ne) && (left.contains_log() || right.contains_log()) {
         if let Some(equal) = constant_log_equal(&left, &right) {
             if equal == matches!(op, Op::Eq) {
@@ -71,7 +73,6 @@ pub(super) fn claim(line: &str) -> Step {
                 };
             }
         }
-        return unsupported();
     }
 
     // A polynomial in `pi` with exact rational coefficients, as in
@@ -88,7 +89,36 @@ pub(super) fn claim(line: &str) -> Step {
                 }),
             };
         }
-        return unsupported();
+    }
+
+    // Both sides as exact constants: `2^(4/3) = 2*2^(1/3)`,
+    // `sqrt(2)sqrt(3) = sqrt(6)`, `e^(ln(3)) = 3`, `ln(8)/ln(2) = 3`.
+    // Equality is the one canonical form; a difference is proved only
+    // by disjoint rigorous bounds, never by a differing decimal.
+    if matches!(op, Op::Eq | Op::Ne) {
+        if let (Some(a), Some(b)) = (const_value(&left), const_value(&right)) {
+            let decided = match op {
+                Op::Eq if a == b => Some(true),
+                Op::Eq if a.proved_ne(&b) => Some(false),
+                Op::Ne if a.proved_ne(&b) => Some(true),
+                Op::Ne if a == b => Some(false),
+                _ => None,
+            };
+            if let Some(holds) = decided {
+                return if holds {
+                    Step::Right
+                } else {
+                    Step::Wrong {
+                        counterexample: Counterexample::quadratic(
+                            AlgebraicEvidence::ConstantValues {
+                                left: a.text(),
+                                right: b.text(),
+                            },
+                        ),
+                    }
+                };
+            }
+        }
     }
 
     unsupported()

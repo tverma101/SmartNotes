@@ -165,6 +165,12 @@ fn differentiate(e: &Expr) -> Expr {
                 )
             }
         }
+        // d|u|/dx = u' u / |u|, where u is not zero. Every candidate is
+        // proved by the checker before it is shown.
+        Abs(u) => Div(
+            Box::new(Mul(Box::new(differentiate(u)), u.clone())),
+            Box::new(Abs(u.clone())),
+        ),
         Sqrt(u) => Div(
             Box::new(differentiate(u)),
             Box::new(Mul(
@@ -285,6 +291,7 @@ fn simplify(e: Expr) -> Expr {
         }
         Expr::Exp(u, v) => Expr::Exp(Box::new(simplify(*u)), Box::new(simplify(*v))),
         Expr::Sqrt(u) => Expr::Sqrt(Box::new(simplify(*u))),
+        Expr::Abs(u) => Expr::Abs(Box::new(simplify(*u))),
         Expr::Log { base, arg } => {
             let base = simplify(*base);
             let arg = simplify(*arg);
@@ -442,6 +449,7 @@ fn render(e: &Expr, min: u8, implicit: bool) -> String {
             (format!("{}^{exponent}", render(u, 3, implicit)), 3)
         }
         Expr::Sqrt(u) => (format!("sqrt({})", render(u, 0, implicit)), 4),
+        Expr::Abs(u) => (format!("|{}|", render(u, 0, implicit)), 4),
         Expr::Log { base, arg } => {
             if **base == Expr::E {
                 (format!("ln({})", render(arg, 0, implicit)), 4)

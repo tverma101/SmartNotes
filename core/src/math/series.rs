@@ -158,6 +158,7 @@ pub(super) fn evaluate_term(expression: &Expr, at: i32) -> Option<Rational> {
             value.pow(exponent)?
         }
         Expr::Sqrt(_)
+        | Expr::Abs(_)
         | Expr::Log { .. }
         | Expr::Sin(_)
         | Expr::Cos(_)

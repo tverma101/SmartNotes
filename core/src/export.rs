@@ -387,7 +387,7 @@ fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     Some(match state {
         Proven | Recovered | Given | Unit | Application | Probability | Stats | Discrete | LongDivision | Integral { .. } | Definite | Improper { .. } | Area | Series { .. } | Limit { .. } | Derivative { .. } | Trig { .. } => CleanMark::Right,
         Wrong { .. } | Carried { .. } => CleanMark::Wrong,
-        TrigDomainOnly { .. } => CleanMark::DomainOnly,
+        TrigDomainOnly { .. } | ImplicitDomainOnly { .. } => CleanMark::DomainOnly,
         Unsupported(_) => CleanMark::Grey,
         Premise => return None,
     })

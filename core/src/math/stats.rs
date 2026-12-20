@@ -628,7 +628,7 @@ fn has_zero_pow_zero(expr: &Expr) -> bool {
                 || has_zero_pow_zero(base)
         }
         Expr::Number(_) | Expr::X | Expr::Pi | Expr::E => false,
-        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Angle(a, _) => has_zero_pow_zero(a),
+        Expr::Neg(a) | Expr::Sqrt(a) | Expr::Abs(a) | Expr::Angle(a, _) => has_zero_pow_zero(a),
         Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)

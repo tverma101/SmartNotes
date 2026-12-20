@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 45;
+pub(crate) const CHECKER_VERSION: u64 = 46;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -948,7 +948,7 @@ fn verdict_of(state: &LineState) -> Verdict {
         | LineState::LongDivision
         | LineState::Premise => Verdict::Right,
         LineState::Wrong { .. } | LineState::Carried { .. } => Verdict::Wrong,
-        LineState::TrigDomainOnly { .. } => Verdict::DomainOnly,
+        LineState::TrigDomainOnly { .. } | LineState::ImplicitDomainOnly { .. } => Verdict::DomainOnly,
         LineState::Unsupported(_) => Verdict::Grey,
     }
 }
@@ -2130,7 +2130,8 @@ mod tests {
             .collect();
         let reads = [Read::sure_with_alternatives(main, alternatives), Read::sure("2x=8")];
         let outcome = outcome_from_reads(&reads, TextFormat::Exact);
-        assert_eq!(outcome.states, [LineState::Proven, LineState::Unsupported(StepError::NoContext)]);
+        // An equation after a self-contained claim starts its own work.
+        assert_eq!(outcome.states, [LineState::Proven, LineState::Premise]);
     }
     #[test]
     fn alternatives_drop_duplicates_without_a_cap() {

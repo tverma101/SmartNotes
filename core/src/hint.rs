@@ -62,9 +62,22 @@ impl Hint {
     }
 }
 
+/// Every proven small repair of a wrong line, the best of them, and
+/// whether exactly one repair proves: only then is its place certainly
+/// the slip. `None` when the line is not proved wrong against
+/// `previous`, as in `hint`.
+pub struct Repairs {
+    pub best: Option<Repair>,
+    pub unique: bool,
+}
+
 /// Returns a hint only when `previous -> current` is proven wrong. Every
 /// candidate is bounded and deterministic; a specific repair must be proven.
 pub fn hint(previous: &str, current: &str) -> Option<Hint> {
+    Some(repairs(previous, current)?.best.map_or(Hint::Generic, Hint::Repair))
+}
+
+pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     // Discrete claims carry their own exact witness and take no repair
     // hint, exactly as the main card already suppresses them.
     if is_discrete_claim(previous) || is_discrete_claim(current) {
@@ -95,16 +108,28 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
     } else {
         0
     };
+    // A claim wrong with nothing before it states its own question, so only
+    // its answer may change. Changing the question would prove a line
+    // nobody was asked for.
+    let alone = matches!(check_step("", current), Step::Wrong { .. });
+    let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let previous_numbers = numbers(previous);
-    let mut best: Option<(u8, Repair)> = None;
+    let mut best: Option<(u8, u8, Repair)> = None;
+    // Plain repairs and clumsy ones are counted apart: a clumsy repair
+    // beside a plain one does not make the plain one's place uncertain.
+    let mut proven: [std::collections::HashSet<(usize, usize, String)>; 2] = Default::default();
     for edit in edits(&chars, &previous_numbers, min_start, !answer_only) {
-        if edit.start < min_start {
+        if edit.start < min_start || edit.start < open.start || edit.end > open.end {
             continue;
         }
         let line = apply(&chars, &edit);
         if line == current || check_step(previous, &line) != Step::Right {
             continue;
         }
+        // A true repair that writes the answer clumsily still counts, but
+        // any plainer one is shown first.
+        let awkward = u8::from(clumsy(&line) > clumsy(current));
+        proven[usize::from(awkward)].insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
             kind: edit.kind,
             start: edit.start,
@@ -112,18 +137,72 @@ pub fn hint(previous: &str, current: &str) -> Option<Hint> {
             from: chars[edit.start..edit.end].iter().collect(),
             to: edit.replacement.clone(),
         };
-        let key = (edit.rank, edit.start, edit.end, repair.to.clone());
+        let key = (awkward, edit.rank, edit.start, edit.end, repair.to.clone());
         let better = best
             .as_ref()
-            .is_none_or(|(rank, old)| key < (*rank, old.start, old.end, old.to.clone()));
+            .is_none_or(|(old_awkward, rank, old)| key < (*old_awkward, *rank, old.start, old.end, old.to.clone()));
         if better {
-            best = Some((edit.rank, repair));
+            best = Some((awkward, edit.rank, repair));
         }
     }
-    Some(best.map_or(Hint::Generic, |(_, repair)| match map {
+    let best = best.and_then(|(_, _, repair)| match map {
         Some(map) => written_repair(repair, original_current, map),
-        None => Hint::Repair(repair),
-    }))
+        None => Some(repair),
+    });
+    let counted = if proven[0].is_empty() { &proven[1] } else { &proven[0] };
+    Some(Repairs { best, unique: counted.len() == 1 })
+}
+
+/// The characters of a claim that state its answer: after its last equals
+/// sign and before any condition. Empty when there is no telling, as with
+/// an answer written first.
+fn answer_span(chars: &[char]) -> std::ops::Range<usize> {
+    let none = chars.len()..chars.len();
+    let lone = |i: usize| {
+        chars[i] == '=' && !(i > 0 && matches!(chars[i - 1], '<' | '>' | '!')) && chars.get(i + 1) != Some(&'=')
+    };
+    let Some(at) = (0..chars.len()).rev().find(|&i| lone(i)) else { return none };
+    let tail: String = chars[at + 1..].iter().collect();
+    if ["int", "lim", "sum", "d/d", "∫", "∑"].iter().any(|word| tail.contains(word)) {
+        return none;
+    }
+    // A comma ends the answer only outside brackets, so a point or a list
+    // such as (1, 3) stays whole.
+    let mut depth = 0i32;
+    let top_comma = tail
+        .char_indices()
+        .find(|&(_, c)| {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            c == ',' && depth <= 0
+        })
+        .map(|(byte, _)| byte);
+    let end = [" for ", " where ", " when ", " if "]
+        .iter()
+        .filter_map(|word| tail.find(word))
+        .chain(top_comma)
+        .min()
+        .map_or(chars.len(), |byte| at + 1 + tail[..byte].chars().count());
+    at + 1..end
+}
+
+/// How many roots and powers of nought or one a line holds. A repair that
+/// adds one may be true, but it is not how anybody writes the answer.
+fn clumsy(line: &str) -> usize {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let signs = ["+-", "-+", "--", "++"].iter().map(|run| compact.matches(run).count()).sum::<usize>();
+    signs
+        + ["sqrt(0)", "sqrt(1)", "^0", "^1", "^(0)", "^(1)"]
+            .iter()
+            .map(|form| {
+                line.match_indices(form)
+                    .filter(|(at, _)| form.ends_with(')') || !line[at + form.len()..].starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                    .count()
+            })
+            .sum::<usize>()
 }
 
 struct Edit {
@@ -334,16 +413,14 @@ fn normalized_pair(previous: &str, current: &str) -> Option<NormalizedPair> {
 }
 
 /// Maps a repair found on the normalized line back to the written line.
-fn written_repair(repair: Repair, current: &str, map: &[usize]) -> Hint {
+fn written_repair(repair: Repair, current: &str, map: &[usize]) -> Option<Repair> {
     let chars: Vec<char> = current.chars().collect();
-    let Some(&start) = map.get(repair.start) else {
-        return Hint::Generic;
-    };
+    let start = *map.get(repair.start)?;
     let end = map.get(repair.end).copied().unwrap_or(chars.len());
     if start >= end || end > chars.len() {
-        return Hint::Generic;
+        return None;
     }
-    Hint::Repair(Repair {
+    Some(Repair {
         start,
         end,
         from: chars[start..end].iter().collect(),
@@ -511,4 +588,16 @@ mod tests {
         let fixed = r.apply("x+1 = 2").expect("applies");
         assert_eq!(check_step("-(x+1) = 2", &fixed), Step::Right);
     }
+
+    #[test]
+    fn a_sign_flip_at_the_answer_start_deletes_the_minus() {
+        // Flipping the leading sign of an answer would leave a stray
+        // `+` after the equals sign; the repair drops the minus instead.
+        let r = repairs("x=3", "x=-3").and_then(|x| x.best).expect("a repair");
+        assert_eq!((r.from.as_str(), r.to.as_str()), ("-", ""));
+        assert_eq!(r.apply("x=-3").as_deref(), Some("x=3"));
+        let c = crate::insight::correction("x=3", "x=-3").expect("a correction");
+        assert!(!c.line[c.right.start..].starts_with('+'), "leading plus: {}", c.line);
+    }
+
 }
