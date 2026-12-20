@@ -17,7 +17,7 @@
 //! note still opens. Verdicts are never saved, as before.
 
 use crate::draw::Rect;
-use crate::model::{Body, Item, Note, Point, PAGE_W};
+use crate::model::{Body, Item, Note, Point};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -99,11 +99,6 @@ fn ink_points(item: &Item) -> &[Point] {
 pub fn key_of_items(note: &Note, ids: &[usize]) -> u64 {
     let strokes: Vec<&[Point]> = ids.iter().filter_map(|&k| note.items().get(k)).map(ink_points).filter(|p| !p.is_empty()).collect();
     line_key(&strokes)
-}
-
-/// The key of a line already grouped, from its strokes' points.
-pub fn key_of_points(strokes: &[&[Point]]) -> u64 {
-    line_key(strokes)
 }
 
 impl Note {

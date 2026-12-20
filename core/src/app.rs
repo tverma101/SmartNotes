@@ -2723,7 +2723,7 @@ impl App {
                 // keep its path, so once it moves like a stroke it can begin
                 // where the pointer came down. A tap that stays put still
                 // opens the line's feedback.
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..), ..)) if id == p.id);
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..) | Hit::LiveFix(..), ..)) if id == p.id);
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
                 let write = self.pointer_writes_ink(p.kind) && (on_line || on_print);
