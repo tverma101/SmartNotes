@@ -91,6 +91,17 @@ pub(crate) fn slope(line: &str, scope: &FunctionScope) -> Option<(String, String
     Some((format!("{body} = {}", right.trim()), format!("Differentiate {name}({letter}).")))
 }
 
+/// What was done to write out the equation that `line` asks.
+pub(crate) fn why(line: &str) -> Option<String> {
+    let (left, right) = line.split_once('=')?;
+    let (name, order, letter) = call(left)?;
+    Some(match (order, call(right)) {
+        (0, None) => format!("Put in {name}({letter})."),
+        (0, Some((other, ..))) => format!("Put in {name}({letter}) and {other}({letter})."),
+        _ => format!("Differentiate {name}, and put in {letter}."),
+    })
+}
+
 pub(crate) fn out_of_x(body: &str, letter: char) -> Option<String> {
     let out = put(body, 'x', letter);
     (letter == 'x' || !out.contains('x')).then_some(out)

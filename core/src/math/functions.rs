@@ -2419,6 +2419,12 @@ impl FunctionScope {
         Some(kept)
     }
 
+    /// Whether `c = ...` is inside the interval of the mean value line.
+    pub(crate) fn mean_value_keeps(&self, ratio: &str, answer: &str) -> bool {
+        let value = answer.split_once('=').and_then(|(_, value)| parse(value).ok());
+        self.mean_equation(ratio).zip(value).and_then(|((_, low, high), value)| self.inside(&value, low, high)).unwrap_or(false)
+    }
+
     /// Whether `line` gives just the answers inside the interval of the mean
     /// value line above it, out of all its equation has.
     pub(crate) fn mean_value_answer(&self, ratio: &str, line: &str) -> bool {
