@@ -6794,7 +6794,7 @@ fn a_low_wrong_step_tip_glides_clear_of_the_tools_when_expanded() {
     if let Screen::Note(i) = d.app.screen {
         d.app.notes[i].questions[0].frame.h = 620.0;
     }
-    draw_line(&mut d, 430.0);
+    draw_line(&mut d, 590.0);
     let n = d.app.note().unwrap().clone();
     let mut reader = Fixture::for_lines(
         &n,
@@ -6805,7 +6805,8 @@ fn a_low_wrong_step_tip_glides_clear_of_the_tools_when_expanded() {
     d.wait(0.8);
     assert!(d.app.shown_live_tip().is_some(), "wrong tip auto-opened");
     let before = d.app.scene.camera;
-    let card = d.find(Hit::LiveTipCard(0, 2));
+    // A quiet tip draws nothing; the pull starts on the wrong line itself.
+    let card = d.find(Hit::LiveStep(0, 2));
     d.send(1, Kind::Finger, Phase::Down, card[0], card[1]);
     d.send(1, Kind::Finger, Phase::Move, card[0], card[1] + 50.0);
     d.send(1, Kind::Finger, Phase::Up, card[0], card[1] + 50.0);
@@ -8675,6 +8676,18 @@ fn draw_line(d: &mut Desk, page_y: f32) {
     let jitter = c.zoom * 4.0;
     d.path(Kind::Pen, &[[x, y], [x + 100.0, y - jitter], [x + 200.0, y + jitter]]);
     d.wait(0.3);
+}
+
+/// Taps a wrong line until its tip closes: each tap shows one more level,
+/// and the tap after the last one closes it.
+fn close_live_tip(d: &mut Desk, q: usize, l: usize) {
+    for _ in 0..3 {
+        if d.app.shown_live_tip().is_none() {
+            return;
+        }
+        tap_live_line(d, q, l);
+    }
+    assert_eq!(d.app.shown_live_tip(), None, "the tip closes after its last level");
 }
 
 fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
@@ -11425,6 +11438,165 @@ fn a_free_preset_fills_the_explainer_draft_and_saves_only_on_save() {
     assert_eq!(save.base_url, FREE_PRESETS[1].base_url);
     assert!(save.remove_key, "the Kilo key never follows to another provider");
     assert_eq!(save.key, None);
+    d.app.explainer_saved(true);
+
+    // Every additional preset (including non-/v1 gateways and local FreeLLM)
+    // fills cleanly and drops any saved key from a previous provider.
+    assert!(FREE_PRESETS.len() >= 10, "expected broad free-provider coverage");
+    for (k, preset) in FREE_PRESETS.iter().enumerate() {
+        d.app.tap(Hit::ExplainerPreset(k as u8));
+        d.app.tap(Hit::ExplainerSaveSettings);
+        let save = std::mem::take(&mut d.app.asks)
+            .into_iter()
+            .find_map(|a| match a {
+                Ask::ExplainerSave(s) => Some(s),
+                _ => None,
+            })
+            .expect("Save goes to the shell");
+        assert_eq!(save.base_url, preset.base_url, "{}", preset.name);
+        assert_eq!(save.model, preset.model, "{}", preset.name);
+        d.app.explainer_saved(true);
+    }
+
+    // FreeLLM matches MathNotes' local gateway port and default model.
+    let freellm = FREE_PRESETS
+        .iter()
+        .find(|p| p.name == "FreeLLM")
+        .expect("FreeLLM preset");
+    assert_eq!(freellm.base_url, "http://127.0.0.1:31415/v1");
+    assert_eq!(freellm.model, "gpt-oss-120b");
+}
+
+#[test]
+fn keyless_kilo_sends_without_key_and_catalog_loading_picks_models() {
+    use smartnotes::explainer::{
+        ExplainerError, ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink,
+        HttpMethod, Transport, FREE_PRESETS, MAX_CATALOG_BYTES, MAX_COMPLETION_TOKENS,
+    };
+    use smartnotes::settings::Topic;
+
+    struct CaptureSink {
+        requests: std::sync::Mutex<Vec<ExplainerRequest>>,
+    }
+    impl ExplainerSink for CaptureSink {
+        fn send(&self, request: ExplainerRequest) -> bool {
+            self.requests.lock().unwrap().push(request);
+            true
+        }
+    }
+
+    // 1. Keyless Kilo sends completions with key_optional=true and max_tokens=1024.
+    let mut d = explainer_desk(1, false);
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.kilo.ai/api/gateway".into(),
+        model: "kilo-auto/free".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    assert!(d.app.explainer_settings().can_send());
+    let sink = CaptureSink { requests: std::sync::Mutex::new(Vec::new()) };
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some(), "keyless Kilo opens consent");
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    let req = sink.requests.lock().unwrap().pop().expect("queued completion");
+    assert_eq!(req.method, HttpMethod::Post);
+    assert!(req.key_optional, "Kilo completion must allow keyless");
+    assert_eq!(req.url, "https://api.kilo.ai/api/gateway/chat/completions");
+    assert!(
+        req.body.contains(&format!("\"max_tokens\":{MAX_COMPLETION_TOKENS}")),
+        "body should raise token budget for reasoning models: {}",
+        req.body
+    );
+    let used = d.app.finish_explainer(
+        req.id,
+        ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: br#"{"choices":[{"message":{"content":"Because 2x=8 implies x=4."}}]}"#.to_vec(),
+            transport: Transport::None,
+        },
+    );
+    assert!(used);
+    assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 implies x=4."));
+
+    // 2. OpenRouter without a key refuses completions, yet loads its public catalog keyless.
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let openrouter_idx = FREE_PRESETS
+        .iter()
+        .position(|p| p.name == "OpenRouter")
+        .expect("OpenRouter preset");
+    d.app.tap(Hit::ExplainerPreset(openrouter_idx as u8));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://openrouter.ai/api/v1".into(),
+        model: "openrouter/free".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    assert!(!d.app.explainer_settings().can_send());
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let cat_req = sink.requests.lock().unwrap().pop().expect("queued catalog GET");
+    assert_eq!(cat_req.method, HttpMethod::Get);
+    assert!(cat_req.key_optional, "catalog GET must be keyless-capable");
+    assert_eq!(cat_req.max_bytes, MAX_CATALOG_BYTES);
+    assert_eq!(cat_req.url, "https://openrouter.ai/api/v1/models");
+
+    let cat_body = br#"{"data":[{"id":"paid/model"},{"id":"acme/reasoner:free"},{"id":"openrouter/free"}]}"#;
+    assert!(d.app.finish_explainer(
+        cat_req.id,
+        ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: cat_body.to_vec(),
+            transport: Transport::None,
+        },
+    ));
+    // T3-style tabs and filter preserve exact wire slugs and stay idle.
+    d.app.tap(Hit::ExplainerModelTab(1)); // All tab
+    d.app.tap(Hit::ExplainerModelFilter);
+    d.write("reasoner");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerModelClearFilter);
+    d.app.tap(Hit::ExplainerModelTab(0)); // Auto & Free tab
+    // Free/router models come first; tapping chip 0 selects it into the draft.
+    d.app.tap(Hit::ExplainerPickModel(0));
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("save emitted");
+    assert_eq!(save.model, "openrouter/free");
+    d.app.explainer_saved(true);
+
+    // 3. A 404 catalog reply surfaces NoCatalog gracefully and stays idle.
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let missing_req = sink.requests.lock().unwrap().pop().expect("queued 404 GET");
+    assert!(d.app.finish_explainer(
+        missing_req.id,
+        ExplainerReply {
+            status: 404,
+            retry_after: None,
+            body: Vec::new(),
+            transport: Transport::None,
+        },
+    ));
+    assert_eq!(
+        smartnotes::explainer::parse_models_reply(&ExplainerReply {
+            status: 404,
+            retry_after: None,
+            body: Vec::new(),
+            transport: Transport::None,
+        }),
+        Err(ExplainerError::NoCatalog)
+    );
+    d.wait(6.0);
+    assert_eq!(d.app.wake(), None, "app goes idle after catalog failure");
 }
 
 #[test]
@@ -12594,7 +12766,8 @@ fn a_replaced_transcript_takes_its_explanation_with_it() {
     // the box afresh: the third line now reads x=4, the step the checker
     // proves. The old words belong to a step that is no longer on the
     // page, cached or not.
-    tap_live_line(&mut d, 0, 2);
+    // Taps on a wrong line show the fix, then the answer, then close.
+    close_live_tip(&mut d, 0, 2);
     assert_eq!(d.app.shown_explanation(), None, "closing the tip takes the words with it");
     d.app.tap(Hit::Undo);
     d.wait(0.3);
@@ -12701,7 +12874,7 @@ fn a_late_reply_does_not_wipe_a_newer_consent_card() {
     // A tap spends the layout it came from, so the line is tapped again
     // only after a frame has laid it out.
     d.wait(0.05);
-    tap_live_line(&mut d, 0, 2);
+    close_live_tip(&mut d, 0, 2);
     tap_live_line(&mut d, 0, 2);
     d.app.tap(Hit::ExplainOnline);
     assert!(d.app.explain_consent().is_some(), "a fresh consent card");
@@ -14782,6 +14955,64 @@ fn wrong_step_has_no_consent_card_and_drags_equation_then_answer_then_closes() {
 }
 
 #[test]
+fn wrong_step_tip_is_quiet_until_a_tap_or_pull_on_the_line() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.4);
+    let message = d.app.shown_live_tip().expect("the wrong step's tip is open").to_string();
+    // At rest nothing is written under the line: no sentence, no labels,
+    // no instructions, and no hit area over the empty paper.
+    d.app.scene.text.record_text(true);
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    let words = d.app.scene.text.drawn_text().to_vec();
+    assert!(!words.contains(&message), "no sentence at rest: {words:?}");
+    assert!(
+        !words.iter().any(|s| s == "Fix" || s == "Answer" || s.contains("Pull ") || s.contains("close")),
+        "no labels or how-to text: {words:?}"
+    );
+    assert!(!words.iter().any(|s| s == "8"), "the fix 2x=8 waits: {words:?}");
+    assert_eq!(d.app.place(Hit::LiveTipCard(0, 1)), None, "empty paper stays paper");
+
+    // A short pull on the line lets the fix show through without committing.
+    let line = d.find(Hit::LiveStep(0, 1));
+    d.app.scene.text.record_text(true);
+    d.send(1, Kind::Finger, Phase::Down, line[0], line[1]);
+    d.send(1, Kind::Finger, Phase::Move, line[0], line[1] + 14.0);
+    d.wait(0.1);
+    let words = d.app.scene.text.drawn_text().to_vec();
+    assert!(words.iter().any(|s| s == "8"), "the fix 2x=8 peeks while pulling: {words:?}");
+    d.send(1, Kind::Finger, Phase::Move, line[0], line[1]);
+    d.send(1, Kind::Finger, Phase::Up, line[0], line[1]);
+    d.wait(0.3);
+    assert_eq!(d.app.shown_live_equation(), None, "letting go early keeps the tip as it was");
+    assert!(d.app.shown_live_tip().is_some());
+
+    // Taps on the line show one more level each, then close.
+    d.app.tap(Hit::LiveStep(0, 1));
+    d.wait(0.2);
+    assert_eq!(d.app.shown_live_equation(), Some("2x=8"));
+    assert_eq!(d.app.shown_live_answer(), None);
+    d.app.scene.text.record_text(true);
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    let words = d.app.scene.text.drawn_text().to_vec();
+    assert!(!words.contains(&message), "the fix shows without the sentence: {words:?}");
+    d.app.tap(Hit::LiveTipCard(0, 1));
+    d.wait(0.2);
+    assert_eq!(d.app.shown_live_answer(), Some("x = 4"));
+    assert!(d.app.wake().is_none(), "a settled tip draws nothing more");
+    d.app.tap(Hit::LiveStep(0, 1));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_live_tip(), None, "one more tap closes it");
+    assert!(d.app.wake().is_none());
+}
+
+#[test]
 fn freeform_blocks_reflexive_tautologies_and_keeps_contradiction_chains() {
     let mut cache = smartnotes::check::CheckCache::new();
     for tautology in ["6=6", "0=0", "x=x"] {
@@ -14926,4 +15157,282 @@ fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
         after < before,
         "hardware Kind::Eraser over Hit::LiveStep under Tool::Lasso must erase ink ({before} -> {after})"
     );
+}
+
+#[test]
+fn the_provider_list_says_what_each_needs_and_keeps_picks() {
+    use smartnotes::app::Ask;
+    use smartnotes::explainer::{ExplainerReply, ExplainerRequest, ExplainerSink, Transport};
+    use smartnotes::settings::Topic;
+    struct Catch(std::cell::RefCell<Option<ExplainerRequest>>);
+    impl ExplainerSink for Catch {
+        fn send(&self, request: ExplainerRequest) -> bool {
+            *self.0.borrow_mut() = Some(request);
+            true
+        }
+    }
+    fn drawn(d: &mut Desk) -> Vec<String> {
+        d.app.scene.text.record_text(true);
+        // Same size, but it makes the page draw again.
+        d.app.resize(1200.0, 750.0, 2.0);
+        d.wait(0.1);
+        let words = d.app.scene.text.drawn_text().to_vec();
+        d.app.scene.text.record_text(false);
+        words
+    }
+    fn saved(d: &mut Desk) -> smartnotes::app::ExplainerSave {
+        d.app.tap(Hit::ExplainerSaveSettings);
+        let save = std::mem::take(&mut d.app.asks)
+            .into_iter()
+            .find_map(|a| match a {
+                Ask::ExplainerSave(s) => Some(s),
+                _ => None,
+            })
+            .expect("Save goes to the shell");
+        d.app.explainer_saved(true);
+        save
+    }
+    let kilo = "https://api.kilo.ai/api/gateway";
+    let app = App::load(1200.0, 750.0, 2.0, &folder("explainer-rail"));
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: kilo.into(),
+        model: "kilo-auto/free".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let words = drawn(&mut d);
+    for want in ["In use · No key needed", "Needs a free key", "On this device", "Custom", "Saved"] {
+        assert!(words.iter().any(|s| s == want), "{want:?} is on the page: {words:?}");
+    }
+
+    // Tapping the provider already shown keeps the model picked for it.
+    d.app.tap(Hit::ExplainerPickModel(1));
+    d.app.tap(Hit::ExplainerPreset(0));
+    assert!(drawn(&mut d).iter().any(|s| s == "Not saved yet"), "an unsaved pick says so");
+    let save = saved(&mut d);
+    assert_eq!((save.base_url.as_str(), save.model.as_str()), (kilo, "kilo-auto/efficient"));
+
+    // Another provider's draft never claims Kilo's key, and going back to
+    // Kilo shows what is saved for it, key and model included.
+    d.app.tap(Hit::ExplainerPreset(1));
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "Needed - tap to add"), "OpenRouter has no key yet: {words:?}");
+    d.app.tap(Hit::ExplainerPreset(0));
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "kilo-auto/efficient"), "the saved model is back: {words:?}");
+    assert!(words.iter().any(|s| s == "Saved"), "and so is the key: {words:?}");
+
+    // A long model list shows a few rows, then more on request.
+    d.app.tap(Hit::ExplainerLoadModels);
+    let sink = Catch(std::cell::RefCell::new(None));
+    d.app.pump_explainer(&sink);
+    let request = sink.0.borrow_mut().take().expect("a catalog request");
+    let ids: Vec<String> = (0..12).map(|k| format!(r#"{{"id":"vendor/model-{k}:free"}}"#)).collect();
+    assert!(d.app.finish_explainer(
+        request.id,
+        ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: format!(r#"{{"data":[{}]}}"#, ids.join(",")).into_bytes(),
+            transport: Transport::None,
+        },
+    ));
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "Show 4 more"), "{words:?}");
+    assert!(!words.iter().any(|s| s == "model-11"), "the last model waits: {words:?}");
+    d.app.tap(Hit::ExplainerModelMore);
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "model-11"), "now every model is listed: {words:?}");
+    assert!(!words.iter().any(|s| s.starts_with("Show ") && s.ends_with(" more")), "{words:?}");
+    d.app.tap(Hit::ExplainerPickModel(11));
+    assert_eq!(saved(&mut d).model, "vendor/model-11:free", "the exact wire slug is kept");
+
+    // Custom starts from an empty address, not the listed provider's.
+    d.app.tap(Hit::ExplainerCustom);
+    d.write("https://llm.example.com/v1");
+    d.app.key('\n');
+    let words = drawn(&mut d);
+    assert!(words.iter().any(|s| s == "Custom provider"), "{words:?}");
+    assert_eq!(saved(&mut d).base_url, "https://llm.example.com/v1");
+}
+
+/// A model list goes out with the saved key only to the saved provider's
+/// own address, and a model list that is retired or never answered never
+/// leaves the list waiting or blocks the next one.
+#[test]
+fn model_lists_keep_the_key_home_and_never_get_stuck() {
+    use smartnotes::explainer::{ExplainerReply, ExplainerRequest, ExplainerSink, Transport};
+    use smartnotes::settings::Topic;
+    struct Catch(std::cell::RefCell<Option<ExplainerRequest>>);
+    impl ExplainerSink for Catch {
+        fn send(&self, request: ExplainerRequest) -> bool {
+            *self.0.borrow_mut() = Some(request);
+            true
+        }
+    }
+    let missing = || ExplainerReply { status: 404, retry_after: None, body: Vec::new(), transport: Transport::None };
+    let kilo = "https://api.kilo.ai/api/gateway";
+    let app = App::load(1200.0, 750.0, 2.0, &folder("explainer-key-home"));
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: kilo.into(),
+        model: "kilo-auto/free".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let sink = Catch(std::cell::RefCell::new(None));
+
+    // Browsing another provider: its list is fetched with no key.
+    d.app.tap(Hit::ExplainerPreset(1));
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let other = sink.0.borrow_mut().take().expect("a catalog request");
+    assert!(!other.url.starts_with(kilo), "{}", other.url);
+    assert!(!other.with_key, "the saved key stays with the saved provider");
+    d.app.finish_explainer(other.id, missing());
+
+    // An address only typed gets no key either.
+    d.app.tap(Hit::ExplainerCustom);
+    d.write("https://llm.example.com/v1");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let typed = sink.0.borrow_mut().take().expect("a catalog request");
+    assert_eq!(typed.url, "https://llm.example.com/v1/models");
+    assert!(!typed.with_key, "a typed address never gets the saved key");
+    d.app.finish_explainer(typed.id, missing());
+
+    // The saved provider's own list may carry its key.
+    d.app.tap(Hit::ExplainerPreset(0));
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let home = sink.0.borrow_mut().take().expect("a catalog request");
+    assert!(home.url.starts_with(kilo) && home.with_key, "{}", home.url);
+
+    // That list never answers: it gives up at its deadline, the app can go
+    // idle, and the next list can be asked for.
+    d.wait(30.0);
+    assert_eq!(d.app.wake(), None, "nothing still waits on the lost list");
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let again = sink.0.borrow_mut().take().expect("a new catalog request after the timeout");
+    d.app.finish_explainer(again.id, missing());
+
+    // A list asked for but not yet sent is retired with the key; the next
+    // one still goes.
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    d.app.pump_explainer(&sink);
+    assert!(sink.0.borrow_mut().take().is_none(), "the retired list never reaches the shell");
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    assert!(sink.0.borrow_mut().take().is_some(), "a list can be asked for again");
+}
+
+/// A key typed for one address is never saved for another, however the
+/// address was changed after it was typed.
+#[test]
+fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
+    use smartnotes::settings::Topic;
+    let dirpath = folder("explainer-key-origin");
+    let app = App::load(1200.0, 750.0, 2.0, &dirpath);
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.example.com".into(),
+        model: "demo-model".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let address = |d: &mut Desk, to: &str| {
+        d.app.tap(Hit::ExplainerEndpoint);
+        for _ in 0..60 {
+            d.app.key('\u{8}');
+        }
+        d.write(to);
+        d.app.key('\n');
+    };
+    address(&mut d, "https://a.example.com/v1");
+    d.app.tap(Hit::ExplainerKey);
+    d.write("key-for-a");
+    d.app.key('\n');
+    // The address moves on before Save: the key must not go with it.
+    address(&mut d, "https://b.example.com/v1");
+    let _ = std::mem::take(&mut d.app.asks);
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let saves: Vec<_> = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .filter_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saves.len(), 1, "the address still saves");
+    assert_eq!(saves[0].base_url, "https://b.example.com/v1");
+    assert!(saves[0].key.is_none(), "the key typed for a.example.com is never saved for b.example.com");
+    d.app.explainer_saved(true);
+
+    // Typed again for this address, it saves.
+    d.app.tap(Hit::ExplainerKey);
+    d.write("key-for-b");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.base_url, "https://b.example.com/v1");
+    assert_eq!(save.key.as_deref(), Some("key-for-b"));
+
+    // With a key saved for b.example.com, a key typed for it never goes
+    // to c.example.com, and Save waits rather than leave no key at all,
+    // however often it is tapped.
+    d.app.explainer_saved(true);
+    d.app.tap(Hit::ExplainerKey);
+    d.write("another-key-for-b");
+    d.app.key('\n');
+    address(&mut d, "https://c.example.com/v1");
+    let _ = std::mem::take(&mut d.app.asks);
+    for _ in 0..2 {
+        d.app.tap(Hit::ExplainerSaveSettings);
+        assert!(
+            !d.app.asks.iter().any(|a| matches!(a, smartnotes::app::Ask::ExplainerSave(_))),
+            "nothing is saved and b.example.com keeps its key"
+        );
+    }
+    assert!(d.app.explainer_settings().key_saved);
+
+    // A key typed before any address is set belongs to the first one given.
+    let fresh = folder("explainer-key-first-address");
+    let mut e = Desk::of(App::load(1200.0, 750.0, 2.0, &fresh), |_| {});
+    e.app.tap(Hit::Settings(Topic::Ai));
+    e.wait(0.3);
+    e.app.tap(Hit::ExplainerKey);
+    e.write("early-key");
+    e.app.key('\n');
+    address(&mut e, "https://c.example.com/v1");
+    e.app.tap(Hit::ExplainerModel);
+    e.write("demo-model");
+    e.app.key('\n');
+    e.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut e.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("Save goes to the shell");
+    assert_eq!(save.key.as_deref(), Some("early-key"));
+    let _ = std::fs::remove_dir_all(&fresh);
+    let _ = std::fs::remove_dir_all(&dirpath);
 }
