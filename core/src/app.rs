@@ -561,6 +561,16 @@ pub enum Hit {
     /// Fill the explainer address and model from a free-tier preset
     /// (`explainer::FREE_PRESETS`); nothing is saved until Save.
     ExplainerPreset(u8),
+    /// Fetch the configured provider's live `GET /models` catalog.
+    ExplainerLoadModels,
+    /// Select one model from the displayed catalog or preset suggestions.
+    ExplainerPickModel(u16),
+    /// Switch the Models card scope/sub-provider tab (0 = Auto & Free, 1 = All, 2.. = vendor).
+    ExplainerModelTab(u16),
+    /// Edit the multi-token model filter query.
+    ExplainerModelFilter,
+    /// Clear the active model filter query.
+    ExplainerModelClearFilter,
     /// Edit the explainer provider address.
     ExplainerEndpoint,
     /// Edit the explainer model name.
@@ -896,6 +906,8 @@ pub(crate) enum Field {
     ExplainerEndpoint,
     /// AI settings: the explainer model name being edited.
     ExplainerModel,
+    /// AI settings: multi-token filter query for the loaded model catalog.
+    ExplainerModelFilter,
     /// AI settings: a new explainer API key being typed (masked).
     ExplainerKey,
 }
@@ -1269,6 +1281,14 @@ pub struct App {
     pub(crate) explain_request: Option<ExplainerRequest>,
     pub(crate) explain_serial: u64,
     pub(crate) explain_cache: explainer::Cache,
+    /// Live model IDs fetched from `GET {base}/models` for `explain_models_for`.
+    pub(crate) explain_models: Vec<String>,
+    pub(crate) explain_models_for: String,
+    pub(crate) explain_models_loading: bool,
+    pub(crate) explain_models_note: String,
+    pub(crate) explain_models_flight: Option<(u64, String, u64)>,
+    pub(crate) explain_models_filter: String,
+    pub(crate) explain_models_scope: explainer::ModelScope,
 }
 
 /// A clean copy made on a side thread, reported back to the next frame.
@@ -1595,6 +1615,13 @@ impl App {
             explain_request: None,
             explain_serial: 0,
             explain_cache: explainer::Cache::default(),
+            explain_models: Vec::new(),
+            explain_models_for: String::new(),
+            explain_models_loading: false,
+            explain_models_note: String::new(),
+            explain_models_flight: None,
+            explain_models_filter: String::new(),
+            explain_models_scope: explainer::ModelScope::Free,
         }
     }
 
@@ -4025,6 +4052,10 @@ impl App {
             }
             Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
             Field::ExplainerModel if keep => self.explain_model = Some(text),
+            Field::ExplainerModelFilter if keep => {
+                self.explain_models_filter = text;
+                self.dirty = true;
+            }
             Field::ExplainerKey if keep => self.explain_key = text,
             Field::Search if !keep => self.search.clear(),
             Field::Words(k, was) => {
@@ -4865,7 +4896,18 @@ impl App {
         self.explainer_error.clear();
         self.explainer_pending = None;
         self.explainer_before = None;
+        self.clear_explainer_models();
         self.dirty = true;
+    }
+
+    fn clear_explainer_models(&mut self) {
+        self.explain_models.clear();
+        self.explain_models_for.clear();
+        self.explain_models_loading = false;
+        self.explain_models_note.clear();
+        self.explain_models_flight = None;
+        self.explain_models_filter.clear();
+        self.explain_models_scope = explainer::ModelScope::Free;
     }
 
     /// Turning online explaining off in fact: forget every cached answer,
@@ -4926,18 +4968,176 @@ impl App {
     /// a saved key there.
     pub(crate) fn pick_explainer_preset(&mut self, k: u8) {
         let Some(p) = explainer::FREE_PRESETS.get(k as usize) else { return };
+        if self.explain_models_for != p.base_url {
+            self.clear_explainer_models();
+        }
         self.explain_endpoint = Some(p.base_url.to_string());
         self.explain_model = Some(p.model.to_string());
         self.explainer_error.clear();
-        self.say(&format!("{} filled in. Add your free key from {}, then save.", p.name, p.name));
+        self.say(p.note);
         self.dirty = true;
     }
 
-    /// The free preset the shown address and model match, if any.
+    /// The active base URL shown on the AI page (unsaved draft or saved).
+    pub(crate) fn explain_shown_base(&self) -> &str {
+        self.explain_endpoint
+            .as_deref()
+            .unwrap_or(&self.explainer.base_url)
+            .trim()
+            .trim_end_matches('/')
+    }
+
+    /// The free preset whose base URL matches the shown address, if any.
     pub(crate) fn explainer_preset_shown(&self) -> Option<usize> {
-        let base = self.explain_endpoint.as_deref().unwrap_or(&self.explainer.base_url).trim().trim_end_matches('/');
-        let model = self.explain_model.as_deref().unwrap_or(&self.explainer.model).trim();
-        explainer::FREE_PRESETS.iter().position(|p| p.base_url == base && p.model == model)
+        let base = self.explain_shown_base();
+        explainer::FREE_PRESETS.iter().position(|p| p.base_url == base)
+    }
+
+    /// The models offered as tappable chips: live catalog results when fetched
+    /// for the current endpoint, otherwise the active preset's curated list.
+    pub(crate) fn explainer_model_choices(&self) -> (Vec<String>, bool) {
+        let base = self.explain_shown_base();
+        if !self.explain_models.is_empty() && self.explain_models_for == base {
+            return (self.explain_models.clone(), true);
+        }
+        if let Some(p) = explainer::preset_for_url(base) {
+            return (p.suggested_models.iter().map(|s| (*s).to_string()).collect(), false);
+        }
+        (Vec::new(), false)
+    }
+
+    /// Parsed entries for the active model list, mirroring `explainer_model_choices`.
+    pub(crate) fn explainer_model_entries(&self) -> (Vec<explainer::ModelEntry>, bool) {
+        let (choices, is_live) = self.explainer_model_choices();
+        let entries = choices
+            .into_iter()
+            .map(|slug| explainer::parse_model_entry(&slug))
+            .collect();
+        (entries, is_live)
+    }
+
+    /// Deterministic tab list for the Models card (`0 = Free`, `1 = All`,
+    /// `2.. = top sub-providers`). Used by both `draw_explainer_models` and
+    /// `pick_explainer_model_tab` so indices always agree.
+    pub(crate) fn explainer_model_tabs(&self, entries: &[explainer::ModelEntry]) -> Vec<(explainer::ModelScope, String, usize)> {
+        let free_count = entries
+            .iter()
+            .filter(|e| e.tier != explainer::ModelTier::Standard && !e.is_variant_noise)
+            .count();
+        let mut tabs = Vec::new();
+        if free_count > 0 {
+            tabs.push((explainer::ModelScope::Free, format!("Auto & Free ({free_count})"), free_count));
+        }
+        tabs.push((explainer::ModelScope::All, format!("All ({})", entries.len()), entries.len()));
+        let include_std = free_count == 0 || matches!(self.explain_models_scope, explainer::ModelScope::All);
+        for (name, count) in explainer::model_sub_providers(entries, include_std).into_iter().take(8) {
+            if name == "Auto" && free_count > 0 && !matches!(self.explain_models_scope, explainer::ModelScope::SubProvider(ref s) if s == "Auto") {
+                continue;
+            }
+            tabs.push((explainer::ModelScope::SubProvider(name.clone()), format!("{name} ({count})"), count));
+        }
+        if let explainer::ModelScope::SubProvider(ref active) = self.explain_models_scope {
+            if !tabs.iter().any(|(s, _, _)| s == &self.explain_models_scope) {
+                let count = entries.iter().filter(|e| e.sub_provider == *active).count();
+                tabs.push((self.explain_models_scope.clone(), format!("{active} ({count})"), count));
+            }
+        }
+        tabs
+    }
+
+    pub(crate) fn pick_explainer_model_tab(&mut self, index: u16) {
+        let (entries, _) = self.explainer_model_entries();
+        let tabs = self.explainer_model_tabs(&entries);
+        let Some((scope, _, _)) = tabs.get(index as usize) else { return };
+        self.explain_models_scope = scope.clone();
+        self.dirty = true;
+    }
+
+    pub(crate) fn clear_explainer_model_filter(&mut self) {
+        self.explain_models_filter.clear();
+        self.dirty = true;
+    }
+
+    /// Select one model chip from the displayed list.
+    pub(crate) fn pick_explainer_model(&mut self, index: u16) {
+        let (choices, _) = self.explainer_model_choices();
+        let Some(model) = choices.get(index as usize) else { return };
+        self.explain_model = Some(model.clone());
+        self.explainer_error.clear();
+        self.say(&format!("Model set to {model}. Tap Save explainer settings."));
+        self.dirty = true;
+    }
+
+    /// Queue a `GET {base}/models` catalog request through the shell's
+    /// existing explainer transport. Always uses `key_optional: true` so
+    /// public catalogs (Kilo, OpenRouter) load even before entering a key.
+    pub(crate) fn request_explainer_models(&mut self) {
+        if self.explain_request.is_some()
+            || self.explain_flight.is_some()
+            || self.explain_models_flight.is_some()
+        {
+            self.say("Wait for the current request to finish.");
+            return;
+        }
+        let base = self.explain_shown_base().to_string();
+        let endpoint = match explainer::parse_endpoint(&base) {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                self.explainer_error = message.clone();
+                self.say(&message);
+                return;
+            }
+        };
+        let url = endpoint.models_url();
+        self.explain_serial += 1;
+        let id = self.explain_serial;
+        self.explain_models_loading = true;
+        self.explain_models_note.clear();
+        self.explain_models_flight = Some((id, base, self.explainer_gen));
+        self.explain_request = Some(ExplainerRequest::catalog(id, url));
+        self.dirty = true;
+    }
+
+    fn finish_models(&mut self, id: u64, reply: ExplainerReply) -> bool {
+        let Some((fid, base, generation)) = self.explain_models_flight.take() else {
+            return false;
+        };
+        if fid != id {
+            self.explain_models_flight = Some((fid, base, generation));
+            return false;
+        }
+        self.explain_models_loading = false;
+        if generation != self.explainer_gen && self.explain_shown_base() != base {
+            return false;
+        }
+        match explainer::parse_models_reply(&reply) {
+            Ok(models) => {
+                let count = models.len();
+                let free_count = models
+                    .iter()
+                    .map(|id| explainer::parse_model_entry(id))
+                    .filter(|e| e.tier != explainer::ModelTier::Standard && !e.is_variant_noise)
+                    .count();
+                self.explain_models_for = base;
+                self.explain_models = models;
+                self.explain_models_filter.clear();
+                self.explain_models_scope = if free_count > 0 {
+                    explainer::ModelScope::Free
+                } else {
+                    explainer::ModelScope::All
+                };
+                self.explain_models_note = if free_count > 0 {
+                    format!("{count} models · {free_count} free & auto · grouped by provider")
+                } else {
+                    format!("{count} models · grouped by provider")
+                };
+            }
+            Err(err) => {
+                self.explain_models_note = err.message();
+            }
+        }
+        self.dirty = true;
+        true
     }
 
     pub(crate) fn explain_endpoint_word(&self) -> String {
@@ -4967,8 +5167,10 @@ impl App {
             "from environment".into()
         } else if self.explainer.key_saved {
             "Saved".into()
+        } else if explainer::key_optional_for_url(self.explain_shown_base()) {
+            "Optional (no key needed)".into()
         } else {
-            "Not saved".into()
+            "Not saved (required)".into()
         }
     }
 
@@ -5035,6 +5237,9 @@ impl App {
         }
         self.explainer.base_url = endpoint_raw.trim().to_string();
         self.explainer.model = model;
+        if self.explain_models_for != self.explainer.base_url.trim_end_matches('/') {
+            self.clear_explainer_models();
+        }
         self.explainer_pending = Some(if new_key.is_some() {
             ExplainerPending::Stored
         } else if remove_key {
@@ -5154,7 +5359,7 @@ impl App {
         // is only ever for the same destination the writer consented to
         // send that exact text to; with no key there is no hit at all and
         // the consent card (which then refuses to send) shows instead.
-        if self.explainer.has_key() {
+        if self.explainer.can_send() {
             if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
                 let text = text.to_string();
                 if let Some(tip) = &mut self.live_tip {
@@ -5211,7 +5416,7 @@ impl App {
             self.say("Wait for the explainer settings to save");
             return refuse(self, None);
         }
-        if !self.explainer.has_key() {
+        if !self.explainer.can_send() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
         let Some(now) = self.explain_context_for(i, q, l) else {
@@ -5242,12 +5447,12 @@ impl App {
             generation: self.explainer_gen,
             deadline: self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS,
         });
-        self.explain_request = Some(ExplainerRequest {
+        self.explain_request = Some(ExplainerRequest::completion(
             id,
-            url: built.url,
-            body: built.body,
-            timeout_secs: explainer::TIMEOUT_SECS,
-        });
+            built.url,
+            built.body,
+            self.explainer.key_optional(),
+        ));
         refuse(self, Some(ExplainUi::Waiting { host, fingerprint }));
     }
 
@@ -5296,7 +5501,11 @@ impl App {
         let Some(request) = self.explain_request.take() else { return };
         let id = request.id;
         if !sink.send(request) {
-            self.finish_explainer(id, ExplainerReply::failed(explainer::Transport::Offline));
+            if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
+                self.finish_models(id, ExplainerReply::failed(explainer::Transport::Offline));
+            } else {
+                self.finish_explainer(id, ExplainerReply::failed(explainer::Transport::Offline));
+            }
         }
     }
 
@@ -5305,6 +5514,9 @@ impl App {
     /// what was sent; anything else drops it silently. Returns whether the
     /// reply was used. Verdicts never change here.
     pub fn finish_explainer(&mut self, id: u64, reply: ExplainerReply) -> bool {
+        if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
+            return self.finish_models(id, reply);
+        }
         let flight = match &self.explain_flight {
             Some(flight) if flight.id == id => self.explain_flight.take().expect("checked above"),
             _ => return false,

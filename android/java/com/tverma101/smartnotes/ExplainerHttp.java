@@ -52,12 +52,16 @@ final class ExplainerHttp {
                     Files.readAllBytes(requestFile.toPath()), StandardCharsets.UTF_8));
             String url = request.optString("url");
             String body = request.optString("body");
+            String method = request.optString("method", "POST");
+            if (!"GET".equals(method)) method = "POST";
+            boolean keyOptional = request.optBoolean("key_optional", false);
+            int maxBytes = Math.max(1024, Math.min(2 * 1024 * 1024, request.optInt("max_bytes", MAX_BYTES)));
             long timeoutMs = Math.max(250, request.optLong("timeout_ms", 8000));
             String key = ExplainerKeys.keyForUrl(c, url);
-            if (key.isEmpty() || url.isEmpty()) {
+            if (url.isEmpty() || (key.isEmpty() && !keyOptional)) {
                 result.put("kind", "nokey");
             } else {
-                call(url, body, key, timeoutMs, result);
+                call(url, method, body, key, maxBytes, timeoutMs, result);
             }
         } catch (Exception e) {
             Log.w(TAG, "the explainer call could not be made");
@@ -75,9 +79,10 @@ final class ExplainerHttp {
         Pad.explained(id);
     }
 
-    private static void call(String url, String body, String key, long timeoutMs, JSONObject result)
+    private static void call(String url, String method, String body, String key, int maxBytes, long timeoutMs, JSONObject result)
             throws Exception {
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        boolean isGet = "GET".equals(method);
         for (int attempt = 0; attempt < 2; attempt++) {
             long remaining = deadline - SystemClock.elapsedRealtime();
             if (remaining <= 0) {
@@ -87,25 +92,31 @@ final class ExplainerHttp {
             int timeout = (int) Math.min(Integer.MAX_VALUE, Math.max(1, remaining));
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setInstanceFollowRedirects(false);
-            conn.setRequestMethod("POST");
+            conn.setRequestMethod(method);
             conn.setConnectTimeout(timeout);
             conn.setReadTimeout(timeout);
-            conn.setRequestProperty("Authorization", "Bearer " + key);
-            conn.setRequestProperty("Content-Type", "application/json");
+            if (!key.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + key);
+            }
             conn.setRequestProperty("Accept", "application/json");
-            conn.setDoOutput(true);
+            if (!isGet) {
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+            }
             AtomicBoolean timedOut = new AtomicBoolean(false);
             ScheduledFuture<?> cut = WATCHDOG.schedule(() -> {
                 timedOut.set(true);
                 conn.disconnect();
             }, remaining, TimeUnit.MILLISECONDS);
             try {
-                try (OutputStream out = conn.getOutputStream()) {
-                    out.write(body.getBytes(StandardCharsets.UTF_8));
+                if (!isGet) {
+                    try (OutputStream out = conn.getOutputStream()) {
+                        out.write(body.getBytes(StandardCharsets.UTF_8));
+                    }
                 }
                 int status = conn.getResponseCode();
                 InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                byte[] data = readCapped(in, deadline, timedOut);
+                byte[] data = readCapped(in, deadline, timedOut, maxBytes);
                 long retryAfter = retryAfter(conn.getHeaderField("Retry-After"));
                 result.put("status", status);
                 result.put("body", new String(data, StandardCharsets.UTF_8));
@@ -140,13 +151,13 @@ final class ExplainerHttp {
      * The watchdog disconnects `conn` at `deadline` so even a stalled read()
      * on an already-connected socket cannot outlive the budget.
      */
-    private static byte[] readCapped(InputStream in, long deadline, AtomicBoolean timedOut)
+    private static byte[] readCapped(InputStream in, long deadline, AtomicBoolean timedOut, int maxBytes)
             throws Exception {
         if (in == null) return new byte[0];
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         try (InputStream stream = in) {
-            while (out.size() <= MAX_BYTES) {
+            while (out.size() <= maxBytes) {
                 if (timedOut.get() || SystemClock.elapsedRealtime() >= deadline) {
                     throw new SocketTimeoutException("deadline");
                 }
@@ -159,7 +170,7 @@ final class ExplainerHttp {
             }
         }
         byte[] data = out.toByteArray();
-        return data.length > MAX_BYTES + 1 ? java.util.Arrays.copyOf(data, MAX_BYTES + 1) : data;
+        return data.length > maxBytes + 1 ? java.util.Arrays.copyOf(data, maxBytes + 1) : data;
     }
 
     /** Retry-After in seconds, bounded; -1 when absent or not a number. */

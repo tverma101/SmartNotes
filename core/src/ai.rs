@@ -67,14 +67,7 @@ impl App {
         // address and model here, the shell holds the key in its secure
         // store. Nothing is sent until the writer taps Explain on a step the
         // checker has already proved wrong, and checks the consent card.
-        let shown = self.explainer_preset_shown();
-        let presets = crate::explainer::FREE_PRESETS
-            .iter()
-            .enumerate()
-            .map(|(k, p)| (p.name, Hit::ExplainerPreset(k as u8), shown == Some(k)))
-            .collect();
         let mut rows = vec![
-            line("Free provider", "Fills the address and model; add your own free key", End::Pick(presets)),
             line("Provider address", &self.explain_endpoint_word(), End::Go(Hit::ExplainerEndpoint)),
             line("Model", &self.explain_model_word(), End::Go(Hit::ExplainerModel)),
             line("API key", &self.explain_key_word(), End::Go(Hit::ExplainerKey)),
@@ -90,14 +83,16 @@ impl App {
             };
             rows.push(line("Remove saved key", sub, End::Go(Hit::ExplainerRemoveKey)));
         }
-        self.group(c, "Online explanations", rows);
+        self.draw_explainer_presets(c);
+        self.draw_explainer_models(c);
+        self.group(c, "", rows);
         if !self.explainer_error.is_empty() {
             let error = self.explainer_error.clone();
             self.note_under(c, &error);
         }
         self.note_under(
             c,
-            "On a proven-wrong step, tap Send on the consent card to request an explanation. Reading and checking stay offline, and the reply never changes a mark.",
+            "On a proven-wrong step, tap Send on the consent card to request an explanation. Reading and checking stay offline, and the reply never changes a mark. Any other OpenAI-compatible address (Cloudflare Workers AI, Hugging Face, vLLM) can be typed above.",
         );
         if self.explainer.key_from_environment {
             self.note_under(
@@ -111,6 +106,293 @@ impl App {
             vec![line("Search handwriting", "Find a word you wrote by hand", End::Soon)],
         );
         self.note_under(c, "A line the checker can't decide stays grey.");
+    }
+
+    /// Wrapping chip grid of free-tier OpenAI-compatible explainer presets.
+    /// Picking one only fills the address and model draft; saving still goes
+    /// through the shell's secure store, and a new origin drops any old key.
+    fn draw_explainer_presets(&mut self, c: &mut Column) {
+        const PAD: f32 = 20.0;
+        const GAP: f32 = 8.0;
+        const CHIP_H: f32 = 38.0;
+        const TITLE_H: f32 = 66.0;
+        let shown = self.explainer_preset_shown();
+        let inner = (c.w - 2.0 * PAD).max(120.0);
+        let mut laid: Vec<(f32, f32, f32, usize, &'static str)> = Vec::new();
+        let (mut cx, mut cy) = (0.0f32, 0.0f32);
+        for (k, p) in crate::explainer::FREE_PRESETS.iter().enumerate() {
+            let w = (self.scene.text.width(Face::SemiBold, 14.0, p.name) + 26.0).min(inner);
+            if cx > 0.0 && cx + w > inner {
+                cx = 0.0;
+                cy += CHIP_H + GAP;
+            }
+            laid.push((cx, cy, w, k, p.name));
+            cx += w + GAP;
+        }
+        let grid_h = cy + CHIP_H;
+        let h = TITLE_H + grid_h + PAD;
+        self.scene.ui.text(&mut self.scene.text, Face::SemiBold, 15.0, c.x + 4.0, c.y + 18.0, SOFT, "Online explanations");
+        c.y += 32.0;
+        let r = rect(c.x, c.y, c.w, h);
+        let subtitle = shown
+            .map(|k| crate::explainer::FREE_PRESETS[k].note)
+            .unwrap_or("Pick a provider, or type any OpenAI-compatible address below.");
+        let l = &mut self.scene.ui;
+        l.card(r, 16.0);
+        l.text(&mut self.scene.text, Face::SemiBold, 17.0, r.x + PAD, r.y + 29.0, TEXT, "Free provider");
+        l.text(
+            &mut self.scene.text,
+            Face::Regular,
+            14.5,
+            r.x + PAD,
+            r.y + 51.0,
+            SOFT,
+            subtitle,
+        );
+        let ox = r.x + PAD;
+        let oy = r.y + TITLE_H;
+        for (dx, dy, w, k, name) in laid {
+            let b = rect(ox + dx, oy + dy, w, CHIP_H);
+            let on = shown == Some(k);
+            let l = &mut self.scene.ui;
+            if on {
+                l.chosen(b, 12.0);
+            } else {
+                l.round(b, 12.0, EDGE, BASE, TEXT);
+            }
+            let (face, ink) = if on { (Face::SemiBold, CARD) } else { (Face::Regular, TEXT) };
+            l.text_mid(&mut self.scene.text, face, 14.0, b.x + w / 2.0, b.y + CHIP_H / 2.0 + 5.0, ink, name);
+            self.hit(b, Hit::ExplainerPreset(k as u8));
+        }
+        c.y = r.bottom() + 12.0;
+    }
+
+    /// Model picker card modeled on T3 Code upstream: fetches live
+    /// `GET {base}/models` catalogs, filters with multi-token ranked search,
+    /// splits into scope/sub-provider tabs, and groups clean short names under
+    /// vendor headings while preserving exact wire slugs on tap.
+    fn draw_explainer_models(&mut self, c: &mut Column) {
+        const PAD: f32 = 20.0;
+        const GAP: f32 = 8.0;
+        const CHIP_H: f32 = 34.0;
+        const TAB_H: f32 = 30.0;
+        const SECTION_H: f32 = 22.0;
+        const TITLE_H: f32 = 66.0;
+        let (entries, is_live) = self.explainer_model_entries();
+        let total = entries.len();
+        let shown_model = self.explain_model_word();
+        let loading = self.explain_models_loading;
+        let filter = self.explain_models_filter.trim().to_string();
+        let scope = self.explain_models_scope.clone();
+        let show_controls = total > 4 || !filter.is_empty();
+        let tabs = if show_controls {
+            self.explainer_model_tabs(&entries)
+        } else {
+            Vec::new()
+        };
+        let grouped = crate::explainer::group_models_for_picker(&entries, &shown_model, &filter, &scope);
+        let max_chips: usize = if !filter.is_empty() || matches!(scope, crate::explainer::ModelScope::SubProvider(_)) {
+            36
+        } else {
+            24
+        };
+        let matched_total: usize = grouped.iter().map(|(_, items)| items.len()).sum();
+        let note = if !self.explain_models_note.is_empty() {
+            self.explain_models_note.clone()
+        } else if is_live {
+            format!("{total} models · grouped by provider")
+        } else if total > 0 {
+            "Suggested models — tap Load models for the live list.".into()
+        } else {
+            "Tap Load models to fetch the list, or type a model ID below.".into()
+        };
+        let btn_label = if loading { "Loading..." } else { "Load models" };
+        let btn_w = (self.scene.text.width(Face::SemiBold, 14.0, btn_label) + 28.0).max(112.0);
+        let inner = (c.w - 2.0 * PAD).max(120.0);
+
+        // Pre-layout filter row + sub-provider tabs.
+        let controls_h = if show_controls { 36.0 + 10.0 } else { 0.0 };
+        let mut laid_tabs: Vec<(f32, f32, f32, usize, String, bool)> = Vec::new();
+        let (mut tx, mut ty) = (0.0f32, 0.0f32);
+        for (k, (tab_scope, label, _)) in tabs.iter().enumerate() {
+            let w = (self.scene.text.width(Face::SemiBold, 12.5, label) + 20.0).min(inner);
+            if tx > 0.0 && tx + w > inner {
+                tx = 0.0;
+                ty += TAB_H + 6.0;
+            }
+            laid_tabs.push((tx, ty, w, k, label.clone(), *tab_scope == scope));
+            tx += w + 6.0;
+        }
+        let tabs_h = if laid_tabs.is_empty() { 0.0 } else { ty + TAB_H + 14.0 };
+
+        // Pre-layout grouped model sections and short-name chips.
+        enum RowLayout {
+            Heading(f32, String),
+            Chip(f32, f32, f32, usize, String, bool),
+        }
+        let mut rows: Vec<RowLayout> = Vec::new();
+        let mut cy = 0.0f32;
+        let mut shown_chips = 0usize;
+        let single_group = grouped.len() == 1 && !show_controls;
+        for (group_name, items) in &grouped {
+            if shown_chips >= max_chips {
+                break;
+            }
+            if !single_group {
+                if cy > 0.0 {
+                    cy += 8.0;
+                }
+                rows.push(RowLayout::Heading(cy + 14.0, group_name.to_ascii_uppercase()));
+                cy += SECTION_H;
+            }
+            let mut cx = 0.0f32;
+            for (orig_idx, entry) in items {
+                if shown_chips >= max_chips {
+                    break;
+                }
+                let chip_text = if matches!(scope, crate::explainer::ModelScope::All | crate::explainer::ModelScope::SubProvider(_))
+                    && entry.tier == crate::explainer::ModelTier::Free
+                {
+                    format!("{} · free", entry.short_name)
+                } else {
+                    entry.short_name.clone()
+                };
+                let w = (self.scene.text.width(Face::SemiBold, 13.0, &chip_text) + 24.0).min(inner);
+                if cx > 0.0 && cx + w > inner {
+                    cx = 0.0;
+                    cy += CHIP_H + GAP;
+                }
+                let selected = shown_model == entry.slug;
+                rows.push(RowLayout::Chip(cx, cy, w, *orig_idx, chip_text, selected));
+                cx += w + GAP;
+                shown_chips += 1;
+            }
+            cy += CHIP_H;
+        }
+        let overflow = matched_total.saturating_sub(shown_chips);
+        let empty_msg = if total > 0 && matched_total == 0 {
+            Some(if !filter.is_empty() {
+                "No models match that filter. Tap Clear to show all."
+            } else {
+                "No models in this group. Tap All to browse the full list."
+            })
+        } else {
+            None
+        };
+        let groups_h = if !rows.is_empty() {
+            cy
+        } else if empty_msg.is_some() {
+            28.0
+        } else {
+            0.0
+        };
+        let extra_h = if overflow > 0 { 24.0 } else { 0.0 };
+        let body_h = controls_h + tabs_h + groups_h + extra_h;
+        let h = TITLE_H + body_h + if body_h > 0.0 { PAD } else { 6.0 };
+        let r = rect(c.x, c.y, c.w, h);
+        let btn = rect(r.right() - PAD - btn_w, r.y + 16.0, btn_w, 34.0);
+        let l = &mut self.scene.ui;
+        l.card(r, 16.0);
+        l.text(&mut self.scene.text, Face::SemiBold, 17.0, r.x + PAD, r.y + 29.0, TEXT, "Models");
+        let note_max = (btn.x - (r.x + PAD) - 12.0).max(80.0);
+        let note_shown = self.scene.text.fit(Face::Regular, 13.5, &note, note_max);
+        l.text(&mut self.scene.text, Face::Regular, 13.5, r.x + PAD, r.y + 51.0, SOFT, &note_shown);
+        l.round(btn, 10.0, EDGE, BASE, if loading { SOFT } else { TEXT });
+        l.text_mid(
+            &mut self.scene.text,
+            Face::SemiBold,
+            13.5,
+            btn.x + btn.w / 2.0,
+            btn.y + btn.h / 2.0 + 4.5,
+            if loading { SOFT } else { TEXT },
+            btn_label,
+        );
+        self.hit(btn, Hit::ExplainerLoadModels);
+
+        let ox = r.x + PAD;
+        let mut oy = r.y + TITLE_H;
+        if show_controls {
+            let clear_w = if !filter.is_empty() { 68.0 } else { 0.0 };
+            let filter_w = (inner - if clear_w > 0.0 { clear_w + 8.0 } else { 0.0 }).max(100.0);
+            let fb = rect(ox, oy, filter_w, 36.0);
+            let filter_label = if filter.is_empty() {
+                "Filter models (e.g. deepseek free)".to_string()
+            } else {
+                format!("Filter: {filter}")
+            };
+            let fitted = self.scene.text.fit(Face::Regular, 13.5, &filter_label, (filter_w - 24.0).max(40.0));
+            let l = &mut self.scene.ui;
+            l.round(fb, 10.0, EDGE, BASE, TEXT);
+            l.text(
+                &mut self.scene.text,
+                if filter.is_empty() { Face::Regular } else { Face::SemiBold },
+                13.5,
+                fb.x + 12.0,
+                fb.y + 23.0,
+                if filter.is_empty() { SOFT } else { TEXT },
+                &fitted,
+            );
+            self.hit(fb, Hit::ExplainerModelFilter);
+            if clear_w > 0.0 {
+                let cb = rect(fb.right() + 8.0, oy, clear_w, 36.0);
+                let l = &mut self.scene.ui;
+                l.round(cb, 10.0, EDGE, BASE, TEXT);
+                l.text_mid(&mut self.scene.text, Face::SemiBold, 13.0, cb.x + cb.w / 2.0, cb.y + 22.5, TEXT, "Clear");
+                self.hit(cb, Hit::ExplainerModelClearFilter);
+            }
+            oy += controls_h;
+        }
+        if !laid_tabs.is_empty() {
+            for (dx, dy, w, k, label, on) in &laid_tabs {
+                let b = rect(ox + *dx, oy + *dy, *w, TAB_H);
+                let l = &mut self.scene.ui;
+                if *on {
+                    l.chosen(b, 9.0);
+                } else {
+                    l.round(b, 9.0, EDGE, CARD, SOFT);
+                }
+                l.text_mid(
+                    &mut self.scene.text,
+                    if *on { Face::SemiBold } else { Face::Regular },
+                    12.5,
+                    b.x + *w / 2.0,
+                    b.y + TAB_H / 2.0 + 4.0,
+                    if *on { CARD } else { TEXT },
+                    label,
+                );
+                self.hit(b, Hit::ExplainerModelTab(*k as u16));
+            }
+            oy += tabs_h;
+        }
+        if let Some(msg) = empty_msg {
+            self.scene.ui.text(&mut self.scene.text, Face::Regular, 13.5, ox, oy + 18.0, SOFT, msg);
+        } else {
+            for row in &rows {
+                match row {
+                    RowLayout::Heading(dy, label) => {
+                        self.scene.ui.text(&mut self.scene.text, Face::SemiBold, 11.5, ox + 2.0, oy + *dy, SOFT, label);
+                    }
+                    RowLayout::Chip(dx, dy, w, orig_idx, label, on) => {
+                        let b = rect(ox + *dx, oy + *dy, *w, CHIP_H);
+                        let fitted = self.scene.text.fit(Face::SemiBold, 13.0, label, (*w - 18.0).max(20.0));
+                        let l = &mut self.scene.ui;
+                        if *on {
+                            l.chosen(b, 10.0);
+                        } else {
+                            l.round(b, 10.0, EDGE, BASE, TEXT);
+                        }
+                        let (face, ink) = if *on { (Face::SemiBold, CARD) } else { (Face::Regular, TEXT) };
+                        l.text_mid(&mut self.scene.text, face, 13.0, b.x + *w / 2.0, b.y + CHIP_H / 2.0 + 4.5, ink, &fitted);
+                        self.hit(b, Hit::ExplainerPickModel(*orig_idx as u16));
+                    }
+                }
+            }
+        }
+        if overflow > 0 {
+            let msg = format!("Showing {shown_chips} of {matched_total} — pick a provider tab or Filter above.");
+            self.scene.ui.text(&mut self.scene.text, Face::Regular, 13.0, ox, oy + groups_h + 18.0, SOFT, &msg);
+        }
+        c.y = r.bottom() + 12.0;
     }
 
     /// Whether handwriting gets read here, and the switch for it. A shell

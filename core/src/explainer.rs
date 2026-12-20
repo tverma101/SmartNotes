@@ -16,8 +16,16 @@ pub const TIMEOUT_SECS: u64 = 8;
 /// answered, in seconds. The shell's own deadline is the budget; this only
 /// covers a shell thread that died without replying.
 pub const EXPIRY_SLACK_SECS: f64 = 2.0;
-/// Largest reply body the shell may hand back, in bytes.
+/// Largest reply body the shell may hand back for a completion, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+/// Largest reply body the shell may hand back for a `GET /models` catalog.
+/// Real gateways (Kilo ~636 KB, OpenRouter ~963 KB) exceed the completion cap.
+pub const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of validated model IDs kept from one `GET /models` catalog.
+pub const MAX_CATALOG_MODELS: usize = 500;
+/// Completion token budget. Free reasoning models consume thinking tokens
+/// before emitting `message.content`; 320 truncates them to `content: null`.
+pub const MAX_COMPLETION_TOKENS: u32 = 1024;
 /// Longest explanation text shown, in characters.
 pub const MAX_COMPLETION_CHARS: usize = 2000;
 /// Per-field cap for one transcript or witness line, in characters.
@@ -32,29 +40,159 @@ The checker has proved the step wrong with the exact witness given; never disput
 Reply with one short sentence, in plain words, saying why the step does not follow. \
 Do not solve the whole question and do not invent numbers.";
 
-/// A provider with a free tier, offered on the AI page so the writer does
-/// not have to look up an address and model. Picking one only fills the
-/// address and model fields; the writer still brings their own free key
-/// from the provider and saves, and the consent card still names the host.
+/// Whether a provider requires an API key for chat completions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyMode {
+    /// Works anonymously without an API key (`Authorization` omitted when
+    /// none is saved); sends `Bearer <key>` when one is configured.
+    Optional,
+    /// Requires a user-supplied API key or local proxy token.
+    Required,
+}
+
+/// A provider with a free tier or local gateway, offered on the AI page so
+/// the writer does not have to look up an address and model. Picking one only
+/// fills the address and model fields; the writer saves explicitly, and the
+/// consent card still names the destination host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preset {
     pub name: &'static str,
     pub base_url: &'static str,
     pub model: &'static str,
+    pub key_mode: KeyMode,
+    pub suggested_models: &'static [&'static str],
+    pub note: &'static str,
 }
 
-/// Free-tier presets, Kilo first. Router models (`.../free`) are used
-/// where the provider has one, because individual free models come and go.
-pub const FREE_PRESETS: [Preset; 4] = [
-    Preset { name: "Kilo", base_url: "https://api.kilo.ai/api/gateway", model: "kilo-auto/free" },
-    Preset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "openrouter/free" },
+/// OpenAI-compatible free-tier and local-gateway presets, Kilo first.
+/// Router models (`.../free`) are used where available because individual
+/// free models come and go; `Load models` fetches the provider's live catalog.
+pub const FREE_PRESETS: [Preset; 13] = [
+    Preset {
+        name: "Kilo",
+        base_url: "https://api.kilo.ai/api/gateway",
+        model: "kilo-auto/free",
+        key_mode: KeyMode::Optional,
+        suggested_models: &["kilo-auto/free", "kilo-auto/efficient", "openrouter/free"],
+        note: "Works without a key, or add a free Kilo key for higher limits.",
+    },
+    Preset {
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        model: "openrouter/free",
+        key_mode: KeyMode::Required,
+        suggested_models: &[
+            "openrouter/free",
+            "deepseek/deepseek-chat-v3-0324:free",
+            "meta-llama/llama-3.3-70b-instruct:free",
+        ],
+        note: "Free model list loads keyless; add your OpenRouter key to send.",
+    },
     Preset {
         name: "Gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         model: "gemini-flash-latest",
+        key_mode: KeyMode::Required,
+        suggested_models: &["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        note: "Google AI Studio free tier. Add your Gemini API key below.",
     },
-    Preset { name: "Groq", base_url: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-20b" },
+    Preset {
+        name: "Groq",
+        base_url: "https://api.groq.com/openai/v1",
+        model: "openai/gpt-oss-20b",
+        key_mode: KeyMode::Required,
+        suggested_models: &["openai/gpt-oss-20b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"],
+        note: "Groq free tier. Add your Groq API key below.",
+    },
+    Preset {
+        name: "Cerebras",
+        base_url: "https://api.cerebras.ai/v1",
+        model: "gpt-oss-120b",
+        key_mode: KeyMode::Required,
+        suggested_models: &["gpt-oss-120b", "qwen-3.8-27b"],
+        note: "Cerebras free tier. Add your Cerebras API key below.",
+    },
+    Preset {
+        name: "Mistral",
+        base_url: "https://api.mistral.ai/v1",
+        model: "mistral-small-latest",
+        key_mode: KeyMode::Required,
+        suggested_models: &["mistral-small-latest", "ministral-8b-latest"],
+        note: "Mistral experiment tier. Add your Mistral API key below.",
+    },
+    Preset {
+        name: "SambaNova",
+        base_url: "https://api.sambanova.ai/v1",
+        model: "Meta-Llama-3.3-70B-Instruct",
+        key_mode: KeyMode::Required,
+        suggested_models: &["Meta-Llama-3.3-70B-Instruct", "gpt-oss-120b", "DeepSeek-V3.1"],
+        note: "SambaNova free tier. Add your SambaNova API key below.",
+    },
+    Preset {
+        name: "NVIDIA",
+        base_url: "https://integrate.api.nvidia.com/v1",
+        model: "meta/llama-3.3-70b-instruct",
+        key_mode: KeyMode::Required,
+        suggested_models: &["meta/llama-3.3-70b-instruct", "nvidia/nemotron-3-8b-instruct"],
+        note: "NVIDIA NIM free endpoints. Add your NVIDIA API key below.",
+    },
+    Preset {
+        name: "Cohere",
+        base_url: "https://api.cohere.ai/compatibility/v1",
+        model: "command-a-03-2025",
+        key_mode: KeyMode::Required,
+        suggested_models: &["command-a-03-2025", "command-a-plus-05-2026"],
+        note: "Cohere trial tier. Add your Cohere API key below.",
+    },
+    Preset {
+        name: "GitHub",
+        base_url: "https://models.github.ai/inference",
+        model: "openai/gpt-4.1-mini",
+        key_mode: KeyMode::Required,
+        suggested_models: &[
+            "openai/gpt-4.1-mini",
+            "openai/gpt-4o-mini",
+            "meta/llama-3.3-70b-instruct",
+        ],
+        note: "GitHub Models free tier. Add a GitHub token (models:read).",
+    },
+    Preset {
+        name: "SiliconFlow",
+        base_url: "https://api.siliconflow.com/v1",
+        model: "Qwen/Qwen2.5-7B-Instruct",
+        key_mode: KeyMode::Required,
+        suggested_models: &["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen3-8B"],
+        note: "SiliconFlow free open-weights tier. Add your API key below.",
+    },
+    Preset {
+        name: "FreeLLM",
+        base_url: "http://127.0.0.1:31415/v1",
+        model: "gpt-oss-120b",
+        key_mode: KeyMode::Required,
+        suggested_models: &["gpt-oss-120b", "beam-1.0", "auto"],
+        note: "Local FreeLLMAPI gateway (127.0.0.1:31415). Add your unified key.",
+    },
+    Preset {
+        name: "Ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        model: "llama3.2",
+        key_mode: KeyMode::Optional,
+        suggested_models: &["llama3.2", "qwen2.5:7b", "gemma3:4b"],
+        note: "Local Ollama server (127.0.0.1:11434). No API key needed.",
+    },
 ];
+
+/// Returns the preset matching `raw`'s normalized base URL, if any.
+pub fn preset_for_url(raw: &str) -> Option<&'static Preset> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    FREE_PRESETS.iter().find(|p| p.base_url == trimmed)
+}
+
+/// True when `raw` matches a provider that allows keyless completions
+/// (anonymous remote gateway like Kilo, or local keyless server like Ollama).
+pub fn key_optional_for_url(raw: &str) -> bool {
+    preset_for_url(raw).is_some_and(|p| p.key_mode == KeyMode::Optional)
+}
 
 /// Provider settings as core may know them: where to send, which model, and
 /// whether the shell holds a key. The key itself is never stored here.
@@ -78,6 +216,17 @@ impl ExplainerSettings {
     /// the shell takes from the environment.
     pub fn has_key(&self) -> bool {
         self.key_saved || self.key_from_environment
+    }
+
+    /// True when the configured endpoint accepts keyless requests (`Optional`).
+    pub fn key_optional(&self) -> bool {
+        key_optional_for_url(&self.base_url)
+    }
+
+    /// True when a completion request has a valid auth story: either a key is
+    /// available or the configured provider supports keyless anonymous access.
+    pub fn can_send(&self) -> bool {
+        self.has_key() || self.key_optional()
     }
 
     /// The endpoint origin, when the saved address still validates.
@@ -136,6 +285,21 @@ impl Endpoint {
             format!("{}/v1/chat/completions", self.origin())
         } else {
             format!("{}{}/chat/completions", self.origin(), self.prefix)
+        }
+    }
+
+    /// The OpenAI-compatible model catalog URL (`GET {base}/models`).
+    pub fn models_url(&self) -> String {
+        if let Some(base) = self.prefix.strip_suffix("/chat/completions") {
+            if base.is_empty() {
+                format!("{}/v1/models", self.origin())
+            } else {
+                format!("{}{}/models", self.origin(), base)
+            }
+        } else if self.prefix.is_empty() {
+            format!("{}/v1/models", self.origin())
+        } else {
+            format!("{}{}/models", self.origin(), self.prefix)
         }
     }
 }
@@ -371,7 +535,7 @@ pub fn build(settings: &ExplainerSettings, ctx: &ExplainContext) -> Result<Built
             { "role": "user", "content": preview },
         ],
         "temperature": 0,
-        "max_tokens": 320,
+        "max_tokens": MAX_COMPLETION_TOKENS,
         "stream": false,
     })
     .to_string();
@@ -437,14 +601,56 @@ pub fn cache_key(settings: &ExplainerSettings, ctx: &ExplainContext) -> u64 {
     hash
 }
 
+/// HTTP method for one shell explainer call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
 /// One bounded call for the shell to perform. It carries no key: the shell
-/// adds its stored key itself and never forwards it across a redirect.
+/// adds its stored key itself (omitting `Authorization` when `key_optional`
+/// and no key is stored) and never forwards it across a redirect.
 #[derive(Clone, Debug)]
 pub struct ExplainerRequest {
     pub id: u64,
     pub url: String,
     pub body: String,
     pub timeout_secs: u64,
+    pub method: HttpMethod,
+    pub key_optional: bool,
+    pub max_bytes: usize,
+}
+
+impl ExplainerRequest {
+    /// Build a `POST /chat/completions` request.
+    pub fn completion(id: u64, url: String, body: String, key_optional: bool) -> Self {
+        ExplainerRequest {
+            id,
+            url,
+            body,
+            timeout_secs: TIMEOUT_SECS,
+            method: HttpMethod::Post,
+            key_optional,
+            max_bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+
+    /// Build a `GET /models` catalog discovery request. Always marks
+    /// `key_optional: true` so public catalogs (Kilo, OpenRouter) load before
+    /// a key is entered, while authenticated endpoints still receive the
+    /// saved bearer key when present.
+    pub fn catalog(id: u64, url: String) -> Self {
+        ExplainerRequest {
+            id,
+            url,
+            body: String::new(),
+            timeout_secs: TIMEOUT_SECS,
+            method: HttpMethod::Get,
+            key_optional: true,
+            max_bytes: MAX_CATALOG_BYTES,
+        }
+    }
 }
 
 /// The shell side of the transport, like the reader's batch sink. `send`
@@ -498,6 +704,7 @@ pub enum ExplainerError {
     Http(u16),
     Malformed,
     Oversize,
+    NoCatalog,
 }
 
 impl ExplainerError {
@@ -519,8 +726,340 @@ impl ExplainerError {
             ExplainerError::Http(status) => format!("The explainer returned HTTP {status}."),
             ExplainerError::Malformed => "The explainer sent a reply that could not be read.".into(),
             ExplainerError::Oversize => "The explainer reply was too large to show.".into(),
+            ExplainerError::NoCatalog => {
+                "This provider has no model list. Type a model ID below.".into()
+            }
         }
     }
+}
+
+/// Parse an OpenAI-compatible `GET /models` response (`{"data":[{"id":"..."}]}`).
+/// Validates and deduplicates model IDs, caps at [`MAX_CATALOG_MODELS`], and
+/// promotes free/router models (`auto`, `free`, `:free`) to the front so the
+/// user immediately sees usable free choices.
+pub fn parse_models_reply(reply: &ExplainerReply) -> Result<Vec<String>, ExplainerError> {
+    match reply.transport {
+        Transport::NoKey => return Err(ExplainerError::NoKey),
+        Transport::Timeout => return Err(ExplainerError::Timeout),
+        Transport::Offline => return Err(ExplainerError::Offline),
+        Transport::None => {}
+    }
+    if reply.body.len() > MAX_CATALOG_BYTES {
+        return Err(ExplainerError::Oversize);
+    }
+    match reply.status {
+        200..=299 => {}
+        401 | 403 => return Err(ExplainerError::Unauthorized),
+        404 | 405 | 501 => return Err(ExplainerError::NoCatalog),
+        408 => return Err(ExplainerError::Server),
+        429 => return Err(ExplainerError::RateLimited),
+        500..=599 => return Err(ExplainerError::Server),
+        other => return Err(ExplainerError::Http(other)),
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&reply.body) else {
+        return Err(ExplainerError::Malformed);
+    };
+    let items = value
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| value.as_array())
+        .ok_or(ExplainerError::Malformed)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut routers = Vec::new();
+    let mut free = Vec::new();
+    let mut free_variants = Vec::new();
+    let mut rest = Vec::new();
+    for item in items {
+        let Some(raw) = item.get("id").and_then(|v| v.as_str()) else { continue };
+        let Ok(id) = validate_model(raw) else { continue };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let entry = parse_model_entry(&id);
+        match entry.tier {
+            ModelTier::Auto => routers.push(id),
+            ModelTier::Free if entry.is_variant_noise => free_variants.push(id),
+            ModelTier::Free => free.push(id),
+            ModelTier::Standard if rest.len() < MAX_CATALOG_MODELS => rest.push(id),
+            ModelTier::Standard => {}
+        }
+    }
+    routers.extend(free);
+    routers.extend(free_variants);
+    routers.extend(rest);
+    routers.truncate(MAX_CATALOG_MODELS);
+    if routers.is_empty() {
+        return Err(ExplainerError::NoCatalog);
+    }
+    Ok(routers)
+}
+
+/// Model cost/routing tier used to group catalogs the way T3 Code separates
+/// default/current, free/auto, and standard/secondary models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelTier {
+    /// Router slugs (`auto`, `*/free`, `*/efficient`).
+    Auto,
+    /// Explicitly free or flash-lite/latest free-tier models.
+    Free,
+    /// Standard / paid / untagged models.
+    Standard,
+}
+
+/// Parsed display metadata for one raw OpenAI-compatible model ID.
+/// The exact `slug` is always preserved for the wire request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelEntry {
+    pub slug: String,
+    pub short_name: String,
+    pub sub_provider: String,
+    pub tier: ModelTier,
+    /// True for duplicate/proxy helper variants (`:tee`, `toolcall`) kept out
+    /// of the default top list unless searched or opened via their vendor tab.
+    pub is_variant_noise: bool,
+}
+
+fn title_case_provider(raw: &str) -> String {
+    match raw {
+        "kilo-auto" => "Auto".into(),
+        "deepseek" => "DeepSeek".into(),
+        "nvidia" => "NVIDIA".into(),
+        "google" => "Google".into(),
+        "meta" | "meta-llama" => "Meta".into(),
+        "openai" => "OpenAI".into(),
+        "anthropic" => "Anthropic".into(),
+        "qwen" => "Qwen".into(),
+        "mistral" | "mistralai" => "Mistral".into(),
+        "z-ai" | "zai" => "Z.AI".into(),
+        "x-ai" | "xai" => "xAI".into(),
+        "cohere" => "Cohere".into(),
+        "liquid" => "Liquid".into(),
+        "recursive" => "Recursive".into(),
+        "scaledown" => "Scaledown".into(),
+        "moonshotai" | "moonshot" => "Moonshot".into(),
+        "minimax" => "MiniMax".into(),
+        "microsoft" => "Microsoft".into(),
+        "allenai" => "AllenAI".into(),
+        "nousresearch" | "nous" => "Nous".into(),
+        "perplexity" => "Perplexity".into(),
+        "amazon" => "Amazon".into(),
+        "arcee-ai" => "Arcee".into(),
+        "stepfun" => "StepFun".into(),
+        "tngtech" => "TNG".into(),
+        "baidu" => "Baidu".into(),
+        "tencent" => "Tencent".into(),
+        "ibm-granite" => "IBM".into(),
+        "inflection" => "Inflection".into(),
+        other => {
+            let first = other.split('-').next().unwrap_or(other);
+            let mut chars = first.chars();
+            match chars.next() {
+                Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                None => "General".into(),
+            }
+        }
+    }
+}
+
+/// Derive T3-style `sub_provider`, `short_name`, and `tier` from a model slug.
+pub fn parse_model_entry(slug: &str) -> ModelEntry {
+    let clean = slug.trim().trim_start_matches('~');
+    let lower = clean.to_ascii_lowercase();
+    let is_auto = lower == "auto"
+        || lower.ends_with("/free")
+        || lower.ends_with("/efficient")
+        || lower.contains("kilo-auto/free");
+    let is_free = !is_auto
+        && (lower.contains(":free")
+            || lower.contains("flash-lite")
+            || lower.contains("flash-latest"));
+    let tier = if is_auto {
+        ModelTier::Auto
+    } else if is_free {
+        ModelTier::Free
+    } else {
+        ModelTier::Standard
+    };
+    let is_variant_noise = lower.ends_with(":tee") || lower.contains("toolcall");
+    let (sub_provider, short_name) = if is_auto {
+        ("Auto".into(), clean.to_string())
+    } else if let Some((vendor, model)) = clean.split_once('/') {
+        let short = model
+            .strip_suffix(":free")
+            .unwrap_or(model)
+            .to_string();
+        let short = if short.is_empty() { model.to_string() } else { short };
+        (title_case_provider(&vendor.to_ascii_lowercase()), short)
+    } else {
+        let short = clean.strip_suffix(":free").unwrap_or(clean).to_string();
+        let lower_bare = short.to_ascii_lowercase();
+        let provider = if lower_bare.starts_with("gemini") {
+            "Google"
+        } else if lower_bare.starts_with("gpt-") || lower_bare.starts_with("o1") || lower_bare.starts_with("o3") {
+            "OpenAI"
+        } else if lower_bare.starts_with("claude") {
+            "Anthropic"
+        } else if lower_bare.starts_with("llama") {
+            "Meta"
+        } else if lower_bare.starts_with("qwen") {
+            "Qwen"
+        } else if lower_bare.starts_with("mistral") || lower_bare.starts_with("ministral") {
+            "Mistral"
+        } else if lower_bare.starts_with("gemma") {
+            "Google"
+        } else if lower_bare.starts_with("command-") {
+            "Cohere"
+        } else {
+            "General"
+        };
+        (provider.into(), short)
+    };
+    ModelEntry {
+        slug: slug.trim().to_string(),
+        short_name,
+        sub_provider,
+        tier,
+        is_variant_noise,
+    }
+}
+
+/// Active view scope for the Models card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelScope {
+    /// Auto routers + clean free models (default when available).
+    Free,
+    /// Every model in the catalog, grouped by sub-provider.
+    All,
+    /// Focused on one normalized sub-provider (includes its variants).
+    SubProvider(String),
+}
+
+fn score_token_in_field(field: &str, token: &str, field_base: i32) -> Option<i32> {
+    if field == token {
+        return Some(field_base);
+    }
+    if field.starts_with(token) {
+        return Some(field_base + 2);
+    }
+    if let Some(pos) = field.find(token) {
+        let boundary = pos == 0
+            || !field.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        return Some(if boundary { field_base + 4 } else { field_base + 6 });
+    }
+    None
+}
+
+/// Multi-token ranked search modeled on T3 Code's `scoreModelPickerSearch`.
+pub fn score_model_search(entry: &ModelEntry, query: &str, is_selected: bool) -> Option<i32> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Some(if is_selected { -24 } else { 0 });
+    }
+    let short_l = entry.short_name.to_ascii_lowercase();
+    let sub_l = entry.sub_provider.to_ascii_lowercase();
+    let slug_l = entry.slug.to_ascii_lowercase();
+    let joined_q = tokens.join(" ");
+    if joined_q == short_l || joined_q == slug_l {
+        return Some(-1000);
+    }
+    let mut score = 0i32;
+    for token in &tokens {
+        let best = [
+            score_token_in_field(&short_l, token, 0),
+            score_token_in_field(&sub_l, token, 10),
+            score_token_in_field(&slug_l, token, 20),
+        ]
+        .into_iter()
+        .flatten()
+        .min()?;
+        score += best;
+    }
+    if is_selected {
+        score -= 24;
+    }
+    Some(score)
+}
+
+/// Available sub-provider tabs for a catalog, `Auto` first then count desc.
+pub fn model_sub_providers(entries: &[ModelEntry], include_standard: bool) -> Vec<(String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for entry in entries {
+        if !include_standard && entry.tier == ModelTier::Standard {
+            continue;
+        }
+        *counts.entry(entry.sub_provider.clone()).or_insert(0) += 1;
+    }
+    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+    list.sort_by(|a, b| {
+        let a_auto = a.0 == "Auto";
+        let b_auto = b.0 == "Auto";
+        b_auto
+            .cmp(&a_auto)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    list
+}
+
+/// Group and rank catalog entries by `sub_provider`, mirroring T3 Code's
+/// `groupModelsBySubProvider` + `rankModelPickerSearch`. Keeps each item's
+/// original index into `entries` so chip taps always set the exact wire slug.
+pub fn group_models_for_picker(
+    entries: &[ModelEntry],
+    selected_slug: &str,
+    query: &str,
+    scope: &ModelScope,
+) -> Vec<(String, Vec<(usize, ModelEntry)>)> {
+    let has_query = !query.trim().is_empty();
+    let mut ranked: Vec<(i32, usize, ModelEntry)> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let selected = entry.slug == selected_slug;
+        let allowed = match scope {
+            ModelScope::Free => {
+                if has_query {
+                    true
+                } else {
+                    selected || (entry.tier != ModelTier::Standard && !entry.is_variant_noise)
+                }
+            }
+            ModelScope::All => true,
+            ModelScope::SubProvider(name) => entry.sub_provider == *name,
+        };
+        if !allowed {
+            continue;
+        }
+        let Some(score) = score_model_search(entry, query, selected) else {
+            continue;
+        };
+        ranked.push((score, idx, entry.clone()));
+    }
+    if has_query {
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    let mut groups: Vec<(String, Vec<(usize, ModelEntry)>)> = Vec::new();
+    for (_, idx, entry) in ranked {
+        let group_name = if entry.tier == ModelTier::Auto && !matches!(scope, ModelScope::SubProvider(_)) {
+            "Auto".to_string()
+        } else {
+            entry.sub_provider.clone()
+        };
+        if let Some((_, items)) = groups.iter_mut().find(|(name, _)| *name == group_name) {
+            items.push((idx, entry));
+        } else {
+            groups.push((group_name, vec![(idx, entry)]));
+        }
+    }
+    if !has_query {
+        groups.sort_by(|a, b| {
+            let rank = |name: &str| if name == "Auto" { 0 } else if name == "General" { 2 } else { 1 };
+            rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    groups
 }
 
 /// Parse a shell reply into display text, or the short failure to show.
@@ -711,15 +1250,118 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         );
         assert_eq!(url("https://api.groq.com/openai/v1"), "https://api.groq.com/openai/v1/chat/completions");
+        assert_eq!(url("https://api.cohere.ai/compatibility/v1"), "https://api.cohere.ai/compatibility/v1/chat/completions");
+        assert_eq!(url("https://models.github.ai/inference"), "https://models.github.ai/inference/chat/completions");
+        assert_eq!(url("http://127.0.0.1:31415/v1"), "http://127.0.0.1:31415/v1/chat/completions");
+        assert_eq!(parse_endpoint("https://api.kilo.ai/api/gateway").unwrap().models_url(), "https://api.kilo.ai/api/gateway/models");
+        assert_eq!(parse_endpoint("https://openrouter.ai/api/v1").unwrap().models_url(), "https://openrouter.ai/api/v1/models");
+        assert_eq!(parse_endpoint("http://127.0.0.1:31415").unwrap().models_url(), "http://127.0.0.1:31415/v1/models");
+        assert_eq!(parse_endpoint("https://example.com/custom/v1/chat/completions").unwrap().models_url(), "https://example.com/custom/v1/models");
+    }
+
+    #[test]
+    fn keyless_and_model_catalog_parsing_behave_properly() {
+        assert!(key_optional_for_url("https://api.kilo.ai/api/gateway"));
+        assert!(key_optional_for_url("http://127.0.0.1:11434/v1/"));
+        assert!(!key_optional_for_url("https://openrouter.ai/api/v1"));
+        let kilo = ExplainerSettings {
+            base_url: "https://api.kilo.ai/api/gateway".into(),
+            model: "kilo-auto/free".into(),
+            key_saved: false,
+            key_from_environment: false,
+        };
+        assert!(kilo.can_send());
+        let or = ExplainerSettings {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "openrouter/free".into(),
+            key_saved: false,
+            key_from_environment: false,
+        };
+        assert!(!or.can_send());
+        let ok = ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: br#"{"data":[{"id":"paid/model-a"},{"id":"openrouter/free"},{"id":"paid/model-a"},{"id":"bad model id"},{"id":"deepseek/x:free"}]}"#.to_vec(),
+            transport: Transport::None,
+        };
+        assert_eq!(
+            parse_models_reply(&ok).unwrap(),
+            vec!["openrouter/free", "deepseek/x:free", "paid/model-a"]
+        );
+        let no_cat = ExplainerReply { status: 404, retry_after: None, body: Vec::new(), transport: Transport::None };
+        assert_eq!(parse_models_reply(&no_cat), Err(ExplainerError::NoCatalog));
+    }
+
+    #[test]
+    fn t3_style_model_grouping_and_search_organize_catalogs() {
+        let ids = [
+            "kilo-auto/free",
+            "openrouter/free",
+            "~deepseek/deepseek-flash-latest",
+            "~deepseek/deepseek-flash-latest:tee",
+            "scaledown/toolcall-fast:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "google/gemini-3.5-flash-lite",
+            "openai/gpt-4.1",
+        ];
+        let entries: Vec<ModelEntry> = ids.iter().map(|s| parse_model_entry(s)).collect();
+        assert_eq!(entries[0].sub_provider, "Auto");
+        assert_eq!(entries[2].sub_provider, "DeepSeek");
+        assert_eq!(entries[2].short_name, "deepseek-flash-latest");
+        assert!(entries[3].is_variant_noise);
+        assert!(entries[4].is_variant_noise);
+        assert_eq!(entries[5].sub_provider, "NVIDIA");
+        assert_eq!(entries[5].short_name, "nemotron-3.5-super-vl");
+        assert_eq!(entries[7].tier, ModelTier::Standard);
+
+        // Default Free scope puts Auto first, groups by vendor, and hides noise/paid.
+        let free_groups = group_models_for_picker(&entries, "kilo-auto/free", "", &ModelScope::Free);
+        assert_eq!(free_groups[0].0, "Auto");
+        assert_eq!(free_groups[0].1.len(), 2);
+        let group_names: Vec<&str> = free_groups.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(group_names.contains(&"DeepSeek"));
+        assert!(group_names.contains(&"Google"));
+        assert!(group_names.contains(&"NVIDIA"));
+        assert!(!group_names.contains(&"OpenAI"), "paid hidden in Free scope");
+        assert!(!group_names.contains(&"Scaledown"), "toolcall noise hidden in Free scope");
+        let deepseek = &free_groups.iter().find(|(n, _)| n == "DeepSeek").unwrap().1;
+        assert_eq!(deepseek.len(), 1, ":tee variant hidden in default Free scope");
+        assert_eq!(deepseek[0].0, 2, "original index preserved");
+
+        // Multi-token search ranks exact vendor + keyword across the full catalog.
+        let searched = group_models_for_picker(&entries, "", "deepseek tee", &ModelScope::Free);
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].1[0].1.slug, "~deepseek/deepseek-flash-latest:tee");
+
+        // Focused sub-provider tab shows all variants for that vendor.
+        let ds_tab = group_models_for_picker(
+            &entries,
+            "",
+            "",
+            &ModelScope::SubProvider("DeepSeek".into()),
+        );
+        assert_eq!(ds_tab[0].1.len(), 2);
     }
 
     #[test]
     fn every_free_preset_validates_and_reaches_https() {
+        let mut seen = std::collections::HashSet::new();
         for p in FREE_PRESETS {
+            assert!(seen.insert(p.name), "duplicate preset {}", p.name);
+            assert!(!p.suggested_models.is_empty(), "no suggested models for {}", p.name);
+            assert!(p.suggested_models.contains(&p.model), "default {} not in suggested for {}", p.model, p.name);
             let endpoint = parse_endpoint(p.base_url).unwrap_or_else(|e| panic!("{}: {e}", p.name));
-            assert!(endpoint.completions_url().starts_with("https://"), "{}", p.name);
-            assert!(endpoint.completions_url().ends_with("/chat/completions"), "{}", p.name);
+            let resolved = endpoint.completions_url();
+            assert!(
+                resolved.starts_with("https://") || endpoint.host == "127.0.0.1",
+                "{} must use https or loopback: {resolved}",
+                p.name
+            );
+            assert!(resolved.ends_with("/chat/completions"), "{}: {resolved}", p.name);
             assert_eq!(validate_model(p.model).as_deref(), Ok(p.model), "{}", p.name);
+            for m in p.suggested_models {
+                assert_eq!(validate_model(m).as_deref(), Ok(*m), "{} model {m}", p.name);
+            }
         }
     }
 

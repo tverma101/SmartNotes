@@ -11425,6 +11425,165 @@ fn a_free_preset_fills_the_explainer_draft_and_saves_only_on_save() {
     assert_eq!(save.base_url, FREE_PRESETS[1].base_url);
     assert!(save.remove_key, "the Kilo key never follows to another provider");
     assert_eq!(save.key, None);
+    d.app.explainer_saved(true);
+
+    // Every additional preset (including non-/v1 gateways and local FreeLLM)
+    // fills cleanly and drops any saved key from a previous provider.
+    assert!(FREE_PRESETS.len() >= 10, "expected broad free-provider coverage");
+    for (k, preset) in FREE_PRESETS.iter().enumerate() {
+        d.app.tap(Hit::ExplainerPreset(k as u8));
+        d.app.tap(Hit::ExplainerSaveSettings);
+        let save = std::mem::take(&mut d.app.asks)
+            .into_iter()
+            .find_map(|a| match a {
+                Ask::ExplainerSave(s) => Some(s),
+                _ => None,
+            })
+            .expect("Save goes to the shell");
+        assert_eq!(save.base_url, preset.base_url, "{}", preset.name);
+        assert_eq!(save.model, preset.model, "{}", preset.name);
+        d.app.explainer_saved(true);
+    }
+
+    // FreeLLM matches MathNotes' local gateway port and default model.
+    let freellm = FREE_PRESETS
+        .iter()
+        .find(|p| p.name == "FreeLLM")
+        .expect("FreeLLM preset");
+    assert_eq!(freellm.base_url, "http://127.0.0.1:31415/v1");
+    assert_eq!(freellm.model, "gpt-oss-120b");
+}
+
+#[test]
+fn keyless_kilo_sends_without_key_and_catalog_loading_picks_models() {
+    use smartnotes::explainer::{
+        ExplainerError, ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink,
+        HttpMethod, Transport, FREE_PRESETS, MAX_CATALOG_BYTES, MAX_COMPLETION_TOKENS,
+    };
+    use smartnotes::settings::Topic;
+
+    struct CaptureSink {
+        requests: std::sync::Mutex<Vec<ExplainerRequest>>,
+    }
+    impl ExplainerSink for CaptureSink {
+        fn send(&self, request: ExplainerRequest) -> bool {
+            self.requests.lock().unwrap().push(request);
+            true
+        }
+    }
+
+    // 1. Keyless Kilo sends completions with key_optional=true and max_tokens=1024.
+    let mut d = explainer_desk(1, false);
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.kilo.ai/api/gateway".into(),
+        model: "kilo-auto/free".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    assert!(d.app.explainer_settings().can_send());
+    let sink = CaptureSink { requests: std::sync::Mutex::new(Vec::new()) };
+    d.app.tap(Hit::ExplainOnline);
+    assert!(d.app.explain_consent().is_some(), "keyless Kilo opens consent");
+    d.app.tap(Hit::ExplainSend);
+    d.app.pump_explainer(&sink);
+    let req = sink.requests.lock().unwrap().pop().expect("queued completion");
+    assert_eq!(req.method, HttpMethod::Post);
+    assert!(req.key_optional, "Kilo completion must allow keyless");
+    assert_eq!(req.url, "https://api.kilo.ai/api/gateway/chat/completions");
+    assert!(
+        req.body.contains(&format!("\"max_tokens\":{MAX_COMPLETION_TOKENS}")),
+        "body should raise token budget for reasoning models: {}",
+        req.body
+    );
+    let used = d.app.finish_explainer(
+        req.id,
+        ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: br#"{"choices":[{"message":{"content":"Because 2x=8 implies x=4."}}]}"#.to_vec(),
+            transport: Transport::None,
+        },
+    );
+    assert!(used);
+    assert_eq!(d.app.shown_explanation(), Some("Because 2x=8 implies x=4."));
+
+    // 2. OpenRouter without a key refuses completions, yet loads its public catalog keyless.
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let openrouter_idx = FREE_PRESETS
+        .iter()
+        .position(|p| p.name == "OpenRouter")
+        .expect("OpenRouter preset");
+    d.app.tap(Hit::ExplainerPreset(openrouter_idx as u8));
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://openrouter.ai/api/v1".into(),
+        model: "openrouter/free".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    assert!(!d.app.explainer_settings().can_send());
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let cat_req = sink.requests.lock().unwrap().pop().expect("queued catalog GET");
+    assert_eq!(cat_req.method, HttpMethod::Get);
+    assert!(cat_req.key_optional, "catalog GET must be keyless-capable");
+    assert_eq!(cat_req.max_bytes, MAX_CATALOG_BYTES);
+    assert_eq!(cat_req.url, "https://openrouter.ai/api/v1/models");
+
+    let cat_body = br#"{"data":[{"id":"paid/model"},{"id":"acme/reasoner:free"},{"id":"openrouter/free"}]}"#;
+    assert!(d.app.finish_explainer(
+        cat_req.id,
+        ExplainerReply {
+            status: 200,
+            retry_after: None,
+            body: cat_body.to_vec(),
+            transport: Transport::None,
+        },
+    ));
+    // T3-style tabs and filter preserve exact wire slugs and stay idle.
+    d.app.tap(Hit::ExplainerModelTab(1)); // All tab
+    d.app.tap(Hit::ExplainerModelFilter);
+    d.write("reasoner");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerModelClearFilter);
+    d.app.tap(Hit::ExplainerModelTab(0)); // Auto & Free tab
+    // Free/router models come first; tapping chip 0 selects it into the draft.
+    d.app.tap(Hit::ExplainerPickModel(0));
+    d.app.tap(Hit::ExplainerSaveSettings);
+    let save = std::mem::take(&mut d.app.asks)
+        .into_iter()
+        .find_map(|a| match a {
+            smartnotes::app::Ask::ExplainerSave(s) => Some(s),
+            _ => None,
+        })
+        .expect("save emitted");
+    assert_eq!(save.model, "openrouter/free");
+    d.app.explainer_saved(true);
+
+    // 3. A 404 catalog reply surfaces NoCatalog gracefully and stays idle.
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let missing_req = sink.requests.lock().unwrap().pop().expect("queued 404 GET");
+    assert!(d.app.finish_explainer(
+        missing_req.id,
+        ExplainerReply {
+            status: 404,
+            retry_after: None,
+            body: Vec::new(),
+            transport: Transport::None,
+        },
+    ));
+    assert_eq!(
+        smartnotes::explainer::parse_models_reply(&ExplainerReply {
+            status: 404,
+            retry_after: None,
+            body: Vec::new(),
+            transport: Transport::None,
+        }),
+        Err(ExplainerError::NoCatalog)
+    );
+    d.wait(6.0);
+    assert_eq!(d.app.wake(), None, "app goes idle after catalog failure");
 }
 
 #[test]

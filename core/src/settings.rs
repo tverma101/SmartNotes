@@ -304,6 +304,14 @@ impl App {
                 self.say("Settings reset");
             }
             Hit::ExplainerPreset(k) => self.pick_explainer_preset(k),
+            Hit::ExplainerLoadModels => self.request_explainer_models(),
+            Hit::ExplainerPickModel(k) => self.pick_explainer_model(k),
+            Hit::ExplainerModelTab(k) => self.pick_explainer_model_tab(k),
+            Hit::ExplainerModelFilter => {
+                let current = self.explain_models_filter.clone();
+                self.type_into(Field::ExplainerModelFilter, current);
+            }
+            Hit::ExplainerModelClearFilter => self.clear_explainer_model_filter(),
             Hit::ExplainerEndpoint => {
                 let current = self
                     .explain_endpoint
