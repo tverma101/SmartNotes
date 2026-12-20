@@ -1140,6 +1140,21 @@ pub(crate) fn const_value(expr: &Expr) -> Option<ExactConst> {
     if let Some(value) = ExactConst::from_expr(expr) {
         return Some(value);
     }
+    // A long sum is folded in a loop, one frame for all its terms.
+    if matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        let mut terms = Vec::new();
+        let mut at = expr;
+        while let Expr::Add(a, b) | Expr::Sub(a, b) = at {
+            terms.push((matches!(at, Expr::Sub(..)), &**b));
+            at = a;
+        }
+        let mut total = const_value(at)?;
+        for (minus, term) in terms.into_iter().rev() {
+            let value = const_value(term)?;
+            total = if minus { total.sub(&value)? } else { total.add(&value)? };
+        }
+        return Some(total);
+    }
     match expr {
         Expr::Neg(inner) => const_value(inner)?.neg(),
         Expr::Add(a, b) => const_value(a)?.add(&const_value(b)?),

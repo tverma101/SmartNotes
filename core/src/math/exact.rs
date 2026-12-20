@@ -1726,6 +1726,23 @@ impl ExactConst {
         if let Some(value) = expr.constant() {
             return Some(Self::rational(value));
         }
+        // A long sum is folded in a loop down its left side, as in
+        // `Expr::constant`: each frame here is large, so a sum of many
+        // terms must not cost one frame per term.
+        if matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+            let mut terms = Vec::new();
+            let mut at = expr;
+            while let Expr::Add(a, b) | Expr::Sub(a, b) = at {
+                terms.push((matches!(at, Expr::Sub(..)), &**b));
+                at = a;
+            }
+            let mut total = Self::from_expr(at)?;
+            for (minus, term) in terms.into_iter().rev() {
+                let value = Self::from_expr(term)?;
+                total = if minus { total.sub(&value)? } else { total.add(&value)? };
+            }
+            return Some(total);
+        }
         match expr {
             Expr::Number(value) => Some(Self::rational(*value)),
             Expr::Pi => Some(Self::pi()),

@@ -1865,14 +1865,18 @@ fn check_exact_with_deps(
         // Inside an active derivation, trivial reflexive equalities (`6=6`, `0=0`,
         // `x=x`) drop constraints and must be checked against `last_proven` instead
         // of getting a free standalone green.
+        // `|0| = 0` says no more than `0 = 0`: bars around a plain
+        // non-negative number are read away first.
+        let bare = |side: &str| {
+            let side: String = side.chars().filter(|c| !c.is_whitespace()).collect();
+            match side.strip_prefix('|').and_then(|inner| inner.strip_suffix('|')) {
+                Some(inner) if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '.') => inner.to_string(),
+                _ => side,
+            }
+        };
         let is_reflexive = line
             .split_once('=')
-            .is_some_and(|(l, r)| {
-                !r.contains('=')
-                    && l.chars()
-                        .filter(|c| !c.is_whitespace())
-                        .eq(r.chars().filter(|c| !c.is_whitespace()))
-            });
+            .is_some_and(|(l, r)| !r.contains('=') && bare(l) == bare(r));
         let active_contradiction = last_proven.and_then(|last| {
             let (s, d, v) = plain_polynomial_claim(lines[last])?;
             matches!(s, Step::Wrong { .. }).then_some((last, d, v))
@@ -2022,7 +2026,9 @@ fn check_exact_with_deps(
         }
         // A curve that cannot be compared with the work above starts its own:
         // the next graph in a list, or the second equation of a system.
-        let fresh = |line: &str| is_conic_equation(line) || crate::math::is_polar_relation_line(line);
+        let fresh = |line: &str| {
+            is_conic_equation(line) || is_circle_equation(line) || crate::math::is_polar_relation_line(line)
+        };
         if (broken || last_proven.is_none()) && fresh(line) && matches!(cached_step(&mut cache, line, line), Step::Right) {
             states.push(LineState::Premise);
             last_proven = Some(i);
