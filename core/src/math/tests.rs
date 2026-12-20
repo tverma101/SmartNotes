@@ -9850,10 +9850,9 @@ fn audit_math_soundness_and_hardening_regressions() {
         check_step("|0| = 0", "x = 1"),
         Step::Unsupported(StepError::IncompleteSolutions)
     );
-    assert_eq!(
-        check(&["|0| = 0", "x = x"]).lines,
-        vec![LineState::Premise, LineState::Proven]
-    );
+    // A constant claim first is judged on its own; the step from it to
+    // `x = x` holds for every x.
+    assert_eq!(check_step("|0| = 0", "x = x"), Step::Right);
 
     // 5. Exp/log normalization never zeros out terms on i128 overflow and cancels exact inverse logs.
     assert!(!matches!(

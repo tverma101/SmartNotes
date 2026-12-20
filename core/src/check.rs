@@ -383,6 +383,11 @@ fn check_inner_with_deps(
         return check_named_with_deps(lines, cache, quantities, freeform);
     };
     let quantities = quantities.unwrap_or_else(|| quantity_scope(lines));
+    // `theta = pi/6` under a trig equation is that equation's answer and is
+    // rewritten with it; on a page with no trig equation it is a polar line.
+    let trig_page = lines
+        .iter()
+        .any(|line| ["sin", "cos", "tan", "sec", "csc", "cot"].iter().any(|name| line.contains(name)));
     let written: Vec<String> = lines
         .iter()
         .enumerate()
@@ -391,7 +396,7 @@ fn check_inner_with_deps(
             // or trig line is judged by its own lane, and so is a polar line
             // in `theta`. Keep them written so the lane sees the student's
             // name instead of a rewritten `x`.
-            if is_one_sided_unit_line(line) || quantities.owns(at) || crate::math::is_polar_relation_line(line) {
+            if is_one_sided_unit_line(line) || quantities.owns(at) || (!trig_page && crate::math::is_polar_relation_line(line)) {
                 line.to_string()
             } else {
                 crate::math::rewrite(line, unknown)
