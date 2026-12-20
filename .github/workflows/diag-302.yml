@@ -1,0 +1,22 @@
+# Temporary diagnostics for PR #302: prints each failing test's message.
+# Removed before the PR leaves draft.
+name: Diag 302
+on:
+  pull_request:
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          save-if: false
+      - name: Small-stack test alone
+        run: cargo test -p smartnotes --lib --locked deepest_accepted_line_survives_every_lane_on_a_small_stack -- --nocapture || true
+      - name: Lib tests without it
+        run: cargo test -p smartnotes --lib --locked -- --skip deepest_accepted_line_survives_every_lane_on_a_small_stack || true
+      - name: App and calc tests
+        run: cargo test -p smartnotes --test app --test calc --locked --no-fail-fast || true
