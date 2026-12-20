@@ -57,7 +57,10 @@ final class ExplainerHttp {
             boolean keyOptional = request.optBoolean("key_optional", false);
             int maxBytes = Math.max(1024, Math.min(2 * 1024 * 1024, request.optInt("max_bytes", MAX_BYTES)));
             long timeoutMs = Math.max(250, request.optLong("timeout_ms", 8000));
-            String key = ExplainerKeys.keyForUrl(c, url);
+            // Core says whether this call may carry the key at all: a model
+            // list for an address that is not the saved one never does.
+            boolean withKey = request.optBoolean("with_key", true);
+            String key = withKey ? ExplainerKeys.keyForUrl(c, url) : "";
             if (url.isEmpty() || (key.isEmpty() && !keyOptional)) {
                 result.put("kind", "nokey");
             } else {

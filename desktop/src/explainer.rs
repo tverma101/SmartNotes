@@ -56,7 +56,9 @@ pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
                     agent
                 }
             };
-            let reply = perform_on(&agent, &request, resolve_key(&*store).as_deref());
+            // Core says whether this call may carry the key at all.
+            let key = if request.with_key { resolve_key(&*store) } else { None };
+            let reply = perform_on(&agent, &request, key.as_deref());
             let _ = proxy.send_event(Event::ExplainDone(request.id, reply));
         }
     });
@@ -627,7 +629,7 @@ mod tests {
     fn catalog_get_sends_no_body_and_honors_catalog_cap() {
         let body = br#"{"data":[{"id":"openrouter/free"},{"id":"demo/model"}]}"#.to_vec();
         let (base, seen) = serve(vec![Answer { status: 200, retry_after: None, body: body.clone(), delay_ms: 0 }]);
-        let req = ExplainerRequest::catalog(9, format!("{base}/v1/models"));
+        let req = ExplainerRequest::catalog(9, format!("{base}/v1/models"), true);
         let reply = perform(&req, None);
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body, body);

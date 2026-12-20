@@ -260,7 +260,15 @@ impl App {
         let shown_model = self.explain_model.clone().unwrap_or_else(|| self.explainer.model.clone());
         let loading = self.explain_models_loading;
         let filter = self.explain_models_filter.trim().to_string();
-        let scope = self.explain_models_scope.clone();
+        let free_count = entries.iter().filter(|e| e.tier != ModelTier::Standard && !e.is_variant_noise).count();
+        // A list with nothing free or auto (most presets' suggestions) has no
+        // Free view: showing it would hide every model but the chosen one.
+        let scope = match self.explain_models_scope.clone() {
+            ModelScope::Free if free_count == 0 => ModelScope::All,
+            scope => scope,
+        };
+        // The Free view hides models; the switch must be there to show them.
+        let hides = matches!(scope, ModelScope::Free) && free_count < total;
 
         // Header: "Model" and the load button.
         let btn_label = if loading {
@@ -292,7 +300,7 @@ impl App {
         y += 18.0;
 
         // Search, and the Free / All switch.
-        if total > 4 || !filter.is_empty() {
+        if total > 4 || !filter.is_empty() || hides {
             let field = rect(x, y, w, 40.0);
             let text = if filter.is_empty() { format!("Search {total} models") } else { filter.clone() };
             let clear = !filter.is_empty();
@@ -434,7 +442,9 @@ impl App {
         l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, save.x + 52.0, save.y + 26.0, CARD, "Save");
         l.text(&mut self.scene.text, Face::Regular, 14.0, save.right() + 14.0, save.y + 25.5, SOFT, state);
         self.hit(save, Hit::ExplainerSaveSettings);
-        if self.explainer.key_saved || !self.explain_key.is_empty() {
+        // Remove key deletes the saved provider's key, so it shows only on
+        // that provider's own pane.
+        if self.explainer.key_saved && self.explainer_key_follows() {
             let label = "Remove key";
             let bw = self.scene.text.width(Face::SemiBold, 14.0, label) + 28.0;
             let b = rect(x + w - bw, y, bw, 40.0);

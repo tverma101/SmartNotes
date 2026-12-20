@@ -749,6 +749,7 @@ impl ExplainerSink for ExplainSink {
                 "body": request.body,
                 "method": method,
                 "key_optional": request.key_optional,
+                "with_key": request.with_key,
                 "max_bytes": request.max_bytes,
                 "timeout_ms": request.timeout_secs * 1000,
             })

@@ -1298,7 +1298,9 @@ pub struct App {
     pub(crate) explain_models_for: String,
     pub(crate) explain_models_loading: bool,
     pub(crate) explain_models_note: String,
-    pub(crate) explain_models_flight: Option<(u64, String, u64)>,
+    /// The model-list call under way: its id, the address it lists, the
+    /// settings generation it was sent under, and when it is given up on.
+    pub(crate) explain_models_flight: Option<(u64, String, u64, f64)>,
     pub(crate) explain_models_filter: String,
     pub(crate) explain_models_scope: explainer::ModelScope,
     /// How many model rows the AI page lists before "Show more".
@@ -2614,6 +2616,7 @@ impl App {
             // A flight the shell never answers ends at its deadline, so the
             // app wakes for it even though nothing moves meanwhile.
             self.explain_flight.as_ref().map(|f| f.deadline),
+            self.explain_models_flight.as_ref().map(|f| f.3),
         ]
         .into_iter()
         .flatten()
@@ -4788,7 +4791,13 @@ impl App {
     /// Whether a tip's answer says more than its corrected step does.
     pub(crate) fn tip_has_distinct_answer(tip: &LiveTip) -> bool {
         let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-        let answer = tip.final_answer.as_deref().or(tip.answer.as_deref()).filter(|a| !a.trim().is_empty());
+        // Under a corrected step only a worked final answer is drawn, so only
+        // that counts there; with no step the short answer shows as words.
+        let answer = match tip.ghost_text {
+            Some(_) => tip.final_answer.as_deref(),
+            None => tip.final_answer.as_deref().or(tip.answer.as_deref()),
+        }
+        .filter(|a| !a.trim().is_empty());
         match (tip.ghost_text.as_deref(), answer) {
             (Some(eq), Some(ans)) => norm(eq) != norm(ans),
             (None, Some(_)) => true,
@@ -4876,7 +4885,9 @@ impl App {
         // Past a small slop it is a pull, not a tap, so letting go short of
         // a level leaves the tip as it was.
         let open = td.start_reveal.is_some() && !td.advanced;
-        if open && dy.abs() > 6.0 && !td.moved {
+        // The slop matches a finger tap's usual wobble, so a slightly shaky
+        // tap still shows the next level or closes the tip.
+        if open && dy.abs() > 12.0 && !td.moved {
             td.moved = true;
             self.pressed = None;
             self.tip_drag = Some(td);
@@ -4978,6 +4989,11 @@ impl App {
         self.explainer_gen += 1;
         self.explain_flight = None;
         self.explain_request = None;
+        // A model list on its way is retired too, so the list never waits
+        // on "Loading…" for a reply that will now be dropped.
+        if self.explain_models_flight.take().is_some() {
+            self.explain_models_loading = false;
+        }
         if let Some(tip) = &mut self.live_tip {
             tip.explain = None;
         }
@@ -5158,21 +5174,26 @@ impl App {
             }
         };
         let url = endpoint.models_url();
+        // The saved key goes only to the saved provider's own origin. A
+        // provider being browsed, or an address only typed, gets no key.
+        let saved_origin = explainer::parse_endpoint(&self.explainer.base_url).ok().map(|e| e.origin());
+        let with_key = saved_origin.is_some_and(|o| o == endpoint.origin());
         self.explain_serial += 1;
         let id = self.explain_serial;
         self.explain_models_loading = true;
         self.explain_models_note.clear();
-        self.explain_models_flight = Some((id, base, self.explainer_gen));
-        self.explain_request = Some(ExplainerRequest::catalog(id, url));
+        let deadline = self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
+        self.explain_models_flight = Some((id, base, self.explainer_gen, deadline));
+        self.explain_request = Some(ExplainerRequest::catalog(id, url, with_key));
         self.dirty = true;
     }
 
     fn finish_models(&mut self, id: u64, reply: ExplainerReply) -> bool {
-        let Some((fid, base, generation)) = self.explain_models_flight.take() else {
+        let Some((fid, base, generation, deadline)) = self.explain_models_flight.take() else {
             return false;
         };
         if fid != id {
-            self.explain_models_flight = Some((fid, base, generation));
+            self.explain_models_flight = Some((fid, base, generation, deadline));
             return false;
         }
         self.explain_models_loading = false;
@@ -5496,6 +5517,13 @@ impl App {
             self.say("Wait for the explainer settings to save");
             return refuse(self, None);
         }
+        // The shell makes one call at a time; an explanation queued behind a
+        // model list would spend its own time budget waiting. The card
+        // stays up, so Send works once the list is in.
+        if self.explain_models_flight.is_some() {
+            self.say("Wait for the model list to load");
+            return;
+        }
         if !self.explainer.can_send() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
@@ -5553,6 +5581,15 @@ impl App {
     /// message, when the shell never answered. Runs from `frame`, which
     /// `wake` schedules at the deadline, so the app still goes idle after.
     fn expire_explain_flight(&mut self) {
+        if let Some((id, .., deadline)) = &self.explain_models_flight {
+            if self.now >= *deadline {
+                let id = *id;
+                if self.explain_request.as_ref().is_some_and(|r| r.id == id) {
+                    self.explain_request = None;
+                }
+                self.finish_models(id, ExplainerReply::failed(explainer::Transport::Timeout));
+            }
+        }
         let expired = matches!(&self.explain_flight, Some(f) if self.now >= f.deadline);
         if !expired {
             return;

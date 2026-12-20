@@ -15258,3 +15258,75 @@ fn the_provider_list_says_what_each_needs_and_keeps_picks() {
     assert!(words.iter().any(|s| s == "Custom provider"), "{words:?}");
     assert_eq!(saved(&mut d).base_url, "https://llm.example.com/v1");
 }
+
+/// A model list goes out with the saved key only to the saved provider's
+/// own address, and a model list that is retired or never answered never
+/// leaves the list waiting or blocks the next one.
+#[test]
+fn model_lists_keep_the_key_home_and_never_get_stuck() {
+    use smartnotes::explainer::{ExplainerReply, ExplainerRequest, ExplainerSink, Transport};
+    use smartnotes::settings::Topic;
+    struct Catch(std::cell::RefCell<Option<ExplainerRequest>>);
+    impl ExplainerSink for Catch {
+        fn send(&self, request: ExplainerRequest) -> bool {
+            *self.0.borrow_mut() = Some(request);
+            true
+        }
+    }
+    let missing = || ExplainerReply { status: 404, retry_after: None, body: Vec::new(), transport: Transport::None };
+    let kilo = "https://api.kilo.ai/api/gateway";
+    let app = App::load(1200.0, 750.0, 2.0, &folder("explainer-key-home"));
+    let mut d = Desk::of(app, |_| {});
+    d.app.apply_explainer_settings(ExplainerSettings {
+        base_url: kilo.into(),
+        model: "kilo-auto/free".into(),
+        key_saved: true,
+        key_from_environment: false,
+    });
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    let sink = Catch(std::cell::RefCell::new(None));
+
+    // Browsing another provider: its list is fetched with no key.
+    d.app.tap(Hit::ExplainerPreset(1));
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let other = sink.0.borrow_mut().take().expect("a catalog request");
+    assert!(!other.url.starts_with(kilo), "{}", other.url);
+    assert!(!other.with_key, "the saved key stays with the saved provider");
+    d.app.finish_explainer(other.id, missing());
+
+    // An address only typed gets no key either.
+    d.app.tap(Hit::ExplainerCustom);
+    d.write("https://llm.example.com/v1");
+    d.app.key('\n');
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let typed = sink.0.borrow_mut().take().expect("a catalog request");
+    assert_eq!(typed.url, "https://llm.example.com/v1/models");
+    assert!(!typed.with_key, "a typed address never gets the saved key");
+    d.app.finish_explainer(typed.id, missing());
+
+    // The saved provider's own list may carry its key.
+    d.app.tap(Hit::ExplainerPreset(0));
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let home = sink.0.borrow_mut().take().expect("a catalog request");
+    assert!(home.url.starts_with(kilo) && home.with_key, "{}", home.url);
+
+    // That list never answers: it gives up at its deadline, the app can go
+    // idle, and the next list can be asked for.
+    d.wait(30.0);
+    assert_eq!(d.app.wake(), None, "nothing still waits on the lost list");
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    let again = sink.0.borrow_mut().take().expect("a new catalog request after the timeout");
+
+    // Removing the key retires the list on its way; the next one still goes.
+    d.app.tap(Hit::ExplainerRemoveKey);
+    d.app.explainer_saved(true);
+    assert!(!d.app.finish_explainer(again.id, missing()), "the retired list's reply is dropped");
+    d.app.tap(Hit::ExplainerLoadModels);
+    d.app.pump_explainer(&sink);
+    assert!(sink.0.borrow_mut().take().is_some(), "a list can be asked for again");
+}

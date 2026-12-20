@@ -292,7 +292,9 @@ impl Endpoint {
     pub fn models_url(&self) -> String {
         if let Some(base) = self.prefix.strip_suffix("/chat/completions") {
             if base.is_empty() {
-                format!("{}/v1/models", self.origin())
+                // Completions go to {origin}/chat/completions here, so the
+                // list sits beside it, not under a /v1 it never used.
+                format!("{}/models", self.origin())
             } else {
                 format!("{}{}/models", self.origin(), base)
             }
@@ -619,6 +621,10 @@ pub struct ExplainerRequest {
     pub timeout_secs: u64,
     pub method: HttpMethod,
     pub key_optional: bool,
+    /// Whether the shell may attach the saved key at all. A model list for
+    /// an address that is not the saved one goes out with no key, so a key
+    /// never reaches a provider the writer has not saved it for.
+    pub with_key: bool,
     pub max_bytes: usize,
 }
 
@@ -632,6 +638,7 @@ impl ExplainerRequest {
             timeout_secs: TIMEOUT_SECS,
             method: HttpMethod::Post,
             key_optional,
+            with_key: true,
             max_bytes: MAX_RESPONSE_BYTES,
         }
     }
@@ -640,7 +647,7 @@ impl ExplainerRequest {
     /// `key_optional: true` so public catalogs (Kilo, OpenRouter) load before
     /// a key is entered, while authenticated endpoints still receive the
     /// saved bearer key when present.
-    pub fn catalog(id: u64, url: String) -> Self {
+    pub fn catalog(id: u64, url: String, with_key: bool) -> Self {
         ExplainerRequest {
             id,
             url,
@@ -648,6 +655,7 @@ impl ExplainerRequest {
             timeout_secs: TIMEOUT_SECS,
             method: HttpMethod::Get,
             key_optional: true,
+            with_key,
             max_bytes: MAX_CATALOG_BYTES,
         }
     }
@@ -1257,6 +1265,7 @@ mod tests {
         assert_eq!(parse_endpoint("https://openrouter.ai/api/v1").unwrap().models_url(), "https://openrouter.ai/api/v1/models");
         assert_eq!(parse_endpoint("http://127.0.0.1:31415").unwrap().models_url(), "http://127.0.0.1:31415/v1/models");
         assert_eq!(parse_endpoint("https://example.com/custom/v1/chat/completions").unwrap().models_url(), "https://example.com/custom/v1/models");
+        assert_eq!(parse_endpoint("https://host.example/chat/completions").unwrap().models_url(), "https://host.example/models");
     }
 
     #[test]
