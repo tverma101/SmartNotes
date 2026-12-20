@@ -368,6 +368,7 @@ impl App {
             Field::Tags(_) => "Tags",
             Field::ExplainerEndpoint => "Provider address",
             Field::ExplainerModel => "Model",
+            Field::ExplainerModelFilter => "Filter models",
             Field::ExplainerKey => "API key",
             Field::ReadingCorrection => "What this line says",
             Field::Search | Field::Words(..) => return,
