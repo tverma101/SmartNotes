@@ -6,7 +6,7 @@ on:
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
@@ -14,9 +14,14 @@ jobs:
         with:
           key: test
           save-if: false
-      - name: Small-stack test alone
-        run: cargo test -p smartnotes --lib --locked deepest_accepted_line_survives_every_lane_on_a_small_stack -- --nocapture || true
-      - name: Lib tests without it
-        run: cargo test -p smartnotes --lib --locked -- --skip deepest_accepted_line_survives_every_lane_on_a_small_stack || true
+      - name: Earlier failing lib tests
+        run: cargo test -p smartnotes --lib --locked -- multi_step_partial_fractions_track_and_catch_wrong_steps precalculus_work_is_never_marked_on_a_guess a_claim_repair_keeps_its_question inequality_flip_and_missing_minus_repairs_are_proved listed_steps_get_tight_sure_spans audit_math_soundness_and_hardening_regressions one_sided_unit_lines_do_not_reach_algebra one_unknown_colon_proportions_are_solved_exactly || true
+      - name: Small-stack tests one at a time
+        run: |
+          for t in mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack overlong_and_deeply_nested_lines_refuse_instead_of_aborting discrete_polynomial_sides_and_moduli_near_the_cap_on_a_small_stack discrete_counting_chains_near_the_cap_on_a_small_stack deepest_accepted_line_survives_every_lane_on_a_small_stack deep_sign_runs_and_power_towers_are_refused deeply_nested_arrays_fail_closed_without_stack_overflow; do
+            echo "=== $t"; cargo test -p smartnotes --lib --locked "$t" 2>&1 | tail -5
+          done
+      - name: Lib tests one thread
+        run: cargo test -p smartnotes --lib --locked -- --test-threads=1 2>&1 | grep -E '^test .* \.\.\. |overflow|test result' | tail -60 || true
       - name: App and calc tests
         run: cargo test -p smartnotes --test app --test calc --locked --no-fail-fast || true

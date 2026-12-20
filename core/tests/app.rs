@@ -757,7 +757,7 @@ fn typed_isolation_fraction_and_relation_lines_are_checked() {
     );
     assert!(matches!(
         smartnotes::words::checks("2^x+1=8\nx=2")[1],
-        Some(LineState::Unsupported(_))
+        Some(LineState::Wrong { .. })
     ));
     for wrong in [
         "log_2(x+3)+log_2(x-1)=5\nx=4",
@@ -931,10 +931,14 @@ fn typed_radical_and_lhopital_limit_claims_are_checked_exactly() {
             smartnotes::math::LimitValue::Finite(Rational::ONE),
         ))
     );
-    assert!(
-        matches!(states[4], Some(LineState::Unsupported(_))),
-        "a quadratic radicand stays grey"
-    );
+    // A quadratic radicand at a point where it is continuous and
+    // positive is decided by exact substitution: the value is
+    // `sqrt(2)`, so the claim `= 1` is red, not grey.
+    let Some(LineState::Wrong { counterexample }) = &states[4] else {
+        panic!("a continuous quadratic radicand must be decided exactly: {states:?}");
+    };
+    let (actual, claimed) = counterexample.limit_pair().expect("limit evidence");
+    assert_ne!(actual, claimed, "the exact value sqrt(2) is not 1");
 }
 
 #[test]
@@ -1749,12 +1753,12 @@ fn typed_integrals_are_checked_exactly() {
         )),
         "the tempting proper value is rejected by the divergent verdict: {states:?}"
     );
+    let Some(LineState::Wrong { counterexample }) = &states[4] else {
+        panic!("a pole at the end of the interval leaves no value: {states:?}");
+    };
     assert_eq!(
-        states[4],
-        Some(LineState::Unsupported(
-            smartnotes::math::StepError::ImproperIntegral
-        )),
-        "a non-monomial pole stays grey rather than being evaluated: {states:?}"
+        counterexample.integral_evidence(),
+        Some(&smartnotes::math::IntegralEvidence::Unbounded { at: "1".into() }),
     );
     assert_eq!(
         states[5],
@@ -9398,7 +9402,7 @@ fn live_trig_derivative_claims_show_exact_angle_evidence() {
     assert!(d.app.read_due(&mut reader));
     assert_eq!(d.app.live_mark(0, 0), Some(LiveMark::Check));
     assert_eq!(d.app.live_mark(0, 1), Some(LiveMark::Cross));
-    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Cross));
+    assert_eq!(d.app.live_mark(0, 2), Some(LiveMark::Diamond));
 
     tap_live_line(&mut d, 0, 1);
     let tip = d.app.shown_live_tip().unwrap();
@@ -14722,7 +14726,8 @@ fn wrong_step_auto_opens_local_explanation_and_respects_dismissal() {
     assert!(d.app.read_due(&mut reader));
     d.wait(0.4);
     // Local explanation auto-opens with no tap and no network call.
-    assert!(d.app.shown_live_tip().unwrap().contains("Doesn't match for x = 5"));
+    // #261's wording names the witness: "x = 5 fits one line but not the other".
+    assert!(d.app.shown_live_tip().unwrap().contains("x = 5"));
     assert!(d.app.explain_consent().is_none());
     // Dismissing via pinch keeps it closed across a re-read of the same mistake.
     dismiss_step_tip(&mut d, 2);

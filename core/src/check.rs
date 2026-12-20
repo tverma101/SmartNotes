@@ -523,6 +523,14 @@ fn check_exact_with_deps(
             QuantityScope::with_reserved(lines, &reserved)
         }
     };
+    // A calculus page (a derivative, limit, integral or implicit rate in the
+    // box) names its own quantities, such as `A = x(24 - 2x)` and later
+    // `A = 72`. Those are judged by the calculus lanes, so the scalar
+    // quantity scope stays out of the box.
+    let calculus_page = lines.iter().enumerate().any(|(j, line)| {
+        is_derivative(line) || is_limit(line) || is_integral_claim(line) || implicit_scope.owns(j)
+    });
+    let quantities = if calculus_page { QuantityScope::default() } else { quantities };
     // One value carried by equals signs: the question line's value, the
     // last proven value, this run's own wrong root, and the last line
     // belonging to the run. Substitution definitions scope the run.
