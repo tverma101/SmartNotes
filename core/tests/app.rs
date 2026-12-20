@@ -1152,15 +1152,12 @@ fn wrong_trig_derivatives_report_exact_angle_evidence() {
         ),
         "the exact chain-factor angle is named: {counterexample:?}"
     );
-    let Some(LineState::Wrong { counterexample }) = &states[2] else {
-        panic!("a missing domain must be red: {states:?}");
+    let Some(LineState::TrigDomainOnly { evidence }) = &states[2] else {
+        panic!("a true derivative with a hole must be yellow: {states:?}");
     };
     assert!(
-        matches!(
-            counterexample.derivative_evidence(),
-            Some(DerivativeEvidence::TrigDomain { at }) if at.turns() == Rational::ZERO
-        ),
-        "the exact missing-domain angle is named: {counterexample:?}"
+        matches!(&**evidence, smartnotes::math::TrigEvidence::Undefined { at } if at == "0"),
+        "the exact missing-domain angle is named: {evidence:?}"
     );
 }
 
