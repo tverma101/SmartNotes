@@ -5412,6 +5412,16 @@ impl App {
         // configured address.
         let origin_changed = self.explainer.origin() != Some(endpoint.origin());
         let remove_key = origin_changed && self.explainer.key_saved;
+        // Moving to a new address takes the saved key out of the store. With
+        // the typed key dropped, that would leave no key anywhere, so the
+        // save waits until the key is typed for the new address.
+        if dropped_key && remove_key {
+            let message = "The key you typed was for another address. Type it again for this one.".to_string();
+            self.explainer_error = message.clone();
+            self.say(&message);
+            self.dirty = true;
+            return;
+        }
         // Keep the old settings until the shell confirms the new ones
         // persisted, and forget cached answers when the destination (the
         // full address or the model) actually changes.
