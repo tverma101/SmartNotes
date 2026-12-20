@@ -200,6 +200,21 @@ pub(crate) fn sole_letter(lines: &[&str]) -> Option<char> {
     found
 }
 
+/// Whether a line writes a whole number, a space and a fraction, as in
+/// `2 1/2`.
+fn has_mixed_number(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().collect();
+    (1..chars.len()).any(|at| {
+        if chars[at] != ' ' || !chars[at - 1].is_ascii_digit() {
+            return false;
+        }
+        let rest: String = chars[at..].iter().collect();
+        let rest = rest.trim_start();
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with('/') && rest[digits + 1..].starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
 /// `x = ±4`, `x = 4, -4` and `x = 4, x = -4` written with `or`.
 fn answers_listed(line: &str) -> Option<String> {
     let (name, answers) = line.split_once('=')?;
@@ -304,7 +319,10 @@ fn solve_step(previous: &str, current: &str) -> Step {
     let ratio = previous.contains(':') || current.contains(':');
     let letter = sole_letter(&[previous, current])
         .filter(|c| !matches!(c, 'C' | 'P') && !(ratio && matches!(c, 'y' | 'Y')));
-    let (before, after) = (answers_listed(previous), answers_listed(current));
+    // A mixed number such as `2 1/2` makes `2, 1/2` read two ways, so no
+    // list is read beside one.
+    let mixed = has_mixed_number(previous) || has_mixed_number(current);
+    let (before, after) = if mixed { (None, None) } else { (answers_listed(previous), answers_listed(current)) };
     if letter.is_none() && before.is_none() && after.is_none() {
         return step;
     }

@@ -2130,7 +2130,8 @@ mod tests {
             .collect();
         let reads = [Read::sure_with_alternatives(main, alternatives), Read::sure("2x=8")];
         let outcome = outcome_from_reads(&reads, TextFormat::Exact);
-        assert_eq!(outcome.states, [LineState::Proven, LineState::Unsupported(StepError::NoContext)]);
+        // An equation after a self-contained claim starts its own work.
+        assert_eq!(outcome.states, [LineState::Proven, LineState::Premise]);
     }
     #[test]
     fn alternatives_drop_duplicates_without_a_cap() {
