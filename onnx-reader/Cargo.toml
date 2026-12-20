@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "ONNX Runtime step session for the v2.1 line reader bundle"
+description = "ONNX Runtime step session for the pinned line reader bundle"
 
 [lib]
 doctest = false

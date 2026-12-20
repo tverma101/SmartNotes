@@ -21,6 +21,14 @@ supplied bundle stays with whoever supplies it, outside this repository.
 
 Candidate, by version and digest only (never by path in this repo):
 
+The app now pins a newer bundle with digest
+`67e3920a0fa4fa4c4d7c87f397eb743e75a2cf0086a28d3759dfc9077d27e5c2`
+(same files, architecture and tokenizer; new encoder and decoder). The
+table and results in this document were measured on the previous bundle
+below and have not been re-run on the new one. No calibration file has
+been fitted for the new bundle, so it ships without one and the compiled
+bound applies.
+
 | Item | Value |
 | --- | --- |
 | Bundle version | `smart-reader-v21-onnx-20261130` |

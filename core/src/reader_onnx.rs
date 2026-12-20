@@ -81,11 +81,18 @@ pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub const CONFIG_FILE: &str = "config.json";
 pub const MANIFEST_FILE: &str = "MANIFEST.json";
 pub const CALIBRATION_FILE: &str = "tablet-reading-calibration.json";
-/// Compiled pin for the one supported calibration file. A bundle that
-/// carries a calibration file must match this digest and list it in its
-/// manifest; a modified file refuses to load. Bundles without the file
+/// Compiled pin for the one supported calibration file, if any. A bundle
+/// that carries a calibration file must match this digest and list it in
+/// its manifest; a modified file refuses to load. Bundles without the file
 /// fall back to [`READABLE_BOUND`].
-pub const CALIBRATION_SHA256: &str = "cc33ddf19fa4d1aec38b0123fc0e3e5e90c09298d3420160f386ea400f14c005";
+///
+/// No calibration has been fitted for the pinned bundle yet. The previous
+/// bundle's file (sha256 `cc33ddf1…`) is stamped for digest `3200bce7…`,
+/// so it could only ever refuse every line here; with no pin, a bundle
+/// that still carries it fails to load with a calibration mismatch
+/// instead of loading and leaving every line grey. Refit a calibration
+/// for this digest, then pin its file here.
+pub const CALIBRATION_SHA256: Option<&str> = None;
 /// Hard floor for any file-supplied confidence gate. The pinned
 /// calibration file's own threshold equals [`READABLE_BOUND`], so this
 /// floor never weakens the genuine calibration; it only stops a crafted
@@ -744,8 +751,8 @@ fn install_bundle_with(
 fn calibration_coverage(file_sha: Option<&str>, manifest_sha: Option<&str>) -> Result<(), BundleError> {
     match (file_sha, manifest_sha) {
         (None, None) => Ok(()),
-        (Some(sha), Some(listed)) if sha == CALIBRATION_SHA256 && listed == CALIBRATION_SHA256 => Ok(()),
-        (Some(sha), _) if sha != CALIBRATION_SHA256 => Err(BundleError::Mismatch(CALIBRATION_FILE)),
+        (Some(sha), Some(listed)) if Some(sha) == CALIBRATION_SHA256 && Some(listed) == CALIBRATION_SHA256 => Ok(()),
+        (Some(sha), _) if Some(sha) != CALIBRATION_SHA256 => Err(BundleError::Mismatch(CALIBRATION_FILE)),
         _ => Err(BundleError::BadManifest),
     }
 }
@@ -2275,6 +2282,9 @@ mod tests {
         assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::UnverifiedCalibration));
         let parsed = Calibration::parse("{\"doubtfulThreshold\":0.9,\"recognizer\":\"checkpoint=sha256-67e3920a0fa4fa4c\"}").unwrap();
         assert!(parsed.verified_for(&bundle()));
+        // The Platt constants were fitted for the previous bundle and are not
+        // refitted; this checks the mapping's formula, not this bundle's
+        // calibrated correctness.
         assert!((calibrated(0.9).unwrap() - 0.752).abs() < 0.01);
         assert!(calibrated(2.0).is_none());
     }
@@ -2335,12 +2345,27 @@ mod tests {
     #[test]
     fn calibration_coverage_requires_pin_and_manifest_entry() {
         let zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+        // The previous bundle's calibration file, stamped for another digest.
+        let previous = "cc33ddf19fa4d1aec38b0123fc0e3e5e90c09298d3420160f386ea400f14c005";
         assert_eq!(calibration_coverage(None, None), Ok(()));
-        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), Some(CALIBRATION_SHA256)), Ok(()));
-        assert_eq!(calibration_coverage(Some(zeros), Some(CALIBRATION_SHA256)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
-        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), None), Err(BundleError::BadManifest));
-        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), Some(zeros)), Err(BundleError::BadManifest));
-        assert_eq!(calibration_coverage(None, Some(CALIBRATION_SHA256)), Err(BundleError::BadManifest));
+        assert_eq!(calibration_coverage(Some(zeros), Some(zeros)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+        assert_eq!(calibration_coverage(None, Some(zeros)), Err(BundleError::BadManifest));
+        match CALIBRATION_SHA256 {
+            Some(pin) => {
+                assert_eq!(calibration_coverage(Some(pin), Some(pin)), Ok(()));
+                assert_eq!(calibration_coverage(Some(zeros), Some(pin)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+                assert_eq!(calibration_coverage(Some(pin), None), Err(BundleError::BadManifest));
+                assert_eq!(calibration_coverage(Some(pin), Some(zeros)), Err(BundleError::BadManifest));
+                assert_eq!(calibration_coverage(None, Some(pin)), Err(BundleError::BadManifest));
+            }
+            None => {
+                // No calibration is fitted for this bundle, so the previous
+                // bundle's file must refuse to load rather than load and
+                // refuse every line.
+                assert_eq!(calibration_coverage(Some(previous), Some(previous)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+                assert_eq!(calibration_coverage(Some(previous), None), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+            }
+        }
     }
 
     #[test]

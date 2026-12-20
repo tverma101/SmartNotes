@@ -49,7 +49,8 @@ conclusion is drawn here.
   mean/p50/p95/max. The runner also runs the exact checker on each
   accepted canonical text and records agreement with the manual oracle;
   agreement counts only where the canonical text was exact.
-- Reader: the pinned v2.1 bundle (digest prefix `3200bce7230ae56e`,
+- Reader: the then-pinned v2.1 bundle (digest prefix `3200bce7230ae56e`;
+  the app now pins `67e3920a0fa4fa4c`, not measured here;
   legacy shape without a calibration file, so the compiled confidence
   bound applies) on ONNX Runtime 1.23.1, CPU, release build, default
   intra-op threads (2), one untimed warm-up line. Bundle and runtime
