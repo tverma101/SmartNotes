@@ -56,9 +56,11 @@ pub(crate) fn start(proxy: EventLoopProxy<Event>, dir: PathBuf) -> Explainer {
                     agent
                 }
             };
-            // Core says whether this call may carry the key at all, and the
-            // key only ever goes to the address saved beside it now: a save
-            // can land while a request waits for this worker.
+            // Core says whether this call may carry the key at all. The
+            // store holds one key with no address of its own, so, like
+            // Android's keyForUrl, the worker also checks it goes only to
+            // the address saved beside it now: a save can land while a
+            // request waits for this worker, after core decided.
             let key = if request.with_key && key_belongs(&dir, &request.url) { resolve_key(&*store) } else { None };
             let reply = perform_on(&agent, &request, key.as_deref());
             let _ = proxy.send_event(Event::ExplainDone(request.id, reply));

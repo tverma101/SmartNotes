@@ -4894,7 +4894,7 @@ impl App {
         // Consume vertical drag motion inside an open tip card/equation row so
         // dragging up to close or down to expand never scrolls the canvas
         // underneath even after `self.pressed` clears at 18px.
-        td.moved || (td.start_reveal.is_some() && td.from_card)
+        td.moved || (open && dy.abs() > 6.0) || (td.start_reveal.is_some() && td.from_card)
     }
 
     /// Adaptively opens the local wrong-step explanation for the newest
@@ -4964,16 +4964,17 @@ impl App {
     fn clear_explainer_models(&mut self) {
         self.explain_models.clear();
         self.explain_models_for.clear();
-        self.explain_models_loading = false;
         self.explain_models_note.clear();
         // A list still queued never reaches the shell. One the shell already
-        // took stays as the busy guard until it answers or its deadline
-        // passes; its reply is dropped if the address has changed.
+        // took stays, and the button keeps saying Loading, until it answers
+        // or its deadline passes; its reply is dropped if the address has
+        // changed.
         let queued = self.explain_request.as_ref().map(|r| r.id);
         if self.explain_models_flight.as_ref().is_some_and(|f| Some(f.0) == queued) {
             self.explain_request = None;
             self.explain_models_flight = None;
         }
+        self.explain_models_loading = self.explain_models_flight.is_some();
         self.explain_models_filter.clear();
         self.explain_models_scope = explainer::ModelScope::Free;
         self.explain_models_limit = FIRST_MODELS;
@@ -5170,6 +5171,12 @@ impl App {
             self.say("Wait for the current request to finish.");
             return;
         }
+        // Until a save is confirmed the shell may hold either key, so a list
+        // would have to go without one and could fail for that alone.
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return;
+        }
         let base = self.explain_shown_base().to_string();
         let endpoint = match explainer::parse_endpoint(&base) {
             Ok(endpoint) => endpoint,
@@ -5182,10 +5189,8 @@ impl App {
         let url = endpoint.models_url();
         // The saved key goes only to the saved provider's own origin. A
         // provider being browsed, or an address only typed, gets no key.
-        // While a save is on its way the shell may still hold the old
-        // provider's key, so nothing carries a key until it is confirmed.
         let saved_origin = explainer::parse_endpoint(&self.explainer.base_url).ok().map(|e| e.origin());
-        let with_key = self.explainer_pending.is_none() && saved_origin.is_some_and(|o| o == endpoint.origin());
+        let with_key = saved_origin.is_some_and(|o| o == endpoint.origin());
         self.explain_serial += 1;
         let id = self.explain_serial;
         self.explain_models_loading = true;
@@ -5205,7 +5210,10 @@ impl App {
             return false;
         }
         self.explain_models_loading = false;
-        if generation != self.explainer_gen && self.explain_shown_base() != base {
+        // A list for an address no longer shown is dropped: switching
+        // providers or typing an address keeps the generation, so the
+        // address alone decides.
+        if self.explain_shown_base() != base {
             return false;
         }
         match explainer::parse_models_reply(&reply) {
@@ -5265,6 +5273,13 @@ impl App {
 
     /// Whether the saved key belongs to the address shown. Saving a new
     /// origin drops the key, so another provider's draft never claims it.
+    /// Whether Remove key on the pane shown removes the saved key: it is
+    /// that provider's own pane, or the saved address no longer parses and
+    /// so belongs to no pane.
+    pub(crate) fn explainer_key_owned(&self) -> bool {
+        self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none())
+    }
+
     pub(crate) fn explainer_key_follows(&self) -> bool {
         let shown = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
         shown.is_some() && shown == self.explainer.origin()
@@ -5373,7 +5388,7 @@ impl App {
     pub(crate) fn remove_explainer_key(&mut self) {
         // On a pane the saved key does not belong to, the button only
         // throws away a key typed there.
-        if !(self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none())) {
+        if !self.explainer_key_owned() {
             self.explain_key.clear();
             self.dirty = true;
             return;

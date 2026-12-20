@@ -445,8 +445,7 @@ impl App {
         // Remove key deletes the saved provider's key only on that provider's
         // own pane (or any pane, when the saved address no longer parses);
         // elsewhere it only throws away a key typed there.
-        let owns = self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none());
-        if owns || !self.explain_key.is_empty() {
+        if self.explainer_key_owned() || !self.explain_key.is_empty() {
             let label = "Remove key";
             let bw = self.scene.text.width(Face::SemiBold, 14.0, label) + 28.0;
             let b = rect(x + w - bw, y, bw, 40.0);
