@@ -16,6 +16,12 @@ jobs:
           save-if: false
       - name: Earlier failing lib tests
         run: cargo test -p smartnotes --lib --locked -- multi_step_partial_fractions_track_and_catch_wrong_steps precalculus_work_is_never_marked_on_a_guess a_claim_repair_keeps_its_question inequality_flip_and_missing_minus_repairs_are_proved listed_steps_get_tight_sure_spans audit_math_soundness_and_hardening_regressions one_sided_unit_lines_do_not_reach_algebra one_unknown_colon_proportions_are_solved_exactly || true
+      - name: Backtrace of the stack overflow
+        run: |
+          sudo apt-get install -y gdb >/dev/null 2>&1 || true
+          BIN=$(cargo test -p smartnotes --lib --locked --no-run --message-format=json 2>/dev/null | jq -r 'select(.profile.test == true and .executable != null) | .executable' | head -1)
+          echo "binary: $BIN"
+          gdb -batch -ex run -ex 'bt 40' -ex 'bt -40' --args "$BIN" mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack --test-threads=1 2>&1 | grep -E '^#' | sed 's/ (.*//' | cut -c1-200 || true
       - name: Small-stack tests one at a time
         run: |
           for t in mixed_trig_at_the_depth_cap_runs_on_a_1_mib_stack overlong_and_deeply_nested_lines_refuse_instead_of_aborting discrete_polynomial_sides_and_moduli_near_the_cap_on_a_small_stack discrete_counting_chains_near_the_cap_on_a_small_stack deepest_accepted_line_survives_every_lane_on_a_small_stack deep_sign_runs_and_power_towers_are_refused deeply_nested_arrays_fail_closed_without_stack_overflow; do

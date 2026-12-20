@@ -547,7 +547,9 @@ fn check_exact_with_deps(
     });
     // A partial-fraction page is main's own derivation: the implicit, chain
     // and named-function lanes leave its lines alone.
-    let partial_page = lines.iter().any(|line| crate::math::parse_partial_context(line, None).is_some());
+    let partial_page = lines.iter().any(|line| {
+        line.contains('/') && crate::math::parse_partial_context(line, None).is_some_and(|ctx| ctx.params().len() >= 2)
+    });
     let quantities = if calculus_page { QuantityScope::default() } else { quantities };
     // One value carried by equals signs: the question line's value, the
     // last proven value, this run's own wrong root, and the last line

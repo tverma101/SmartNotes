@@ -299,9 +299,9 @@ fn solve_step(previous: &str, current: &str) -> Step {
     }
     // The same algebra in another letter, or with its answers listed the
     // short way.
-    // Another letter only where the box would rename it anyway: a reserved
-    // name such as `y` keeps the box as written.
-    let letter = sole_letter(&[previous, current]).filter(|_| one_unknown(&[previous, current]).is_some());
+    // Another letter, except the names main's one-unknown rule reserves:
+    // `y`, `C` and `P` keep the box as written.
+    let letter = sole_letter(&[previous, current]).filter(|c| !matches!(c, 'y' | 'Y' | 'C' | 'P'));
     let (before, after) = (answers_listed(previous), answers_listed(current));
     if letter.is_none() && before.is_none() && after.is_none() {
         return step;
