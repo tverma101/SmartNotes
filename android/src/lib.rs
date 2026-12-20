@@ -6,7 +6,7 @@
 
 use app::app::{App, Ask, Can, ExplainerSave, Keys, Kind, Phase, Pointer};
 use app::explainer::{
-    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport,
+    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, HttpMethod, Transport,
 };
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
@@ -745,11 +745,19 @@ struct ExplainSink;
 
 impl ExplainerSink for ExplainSink {
     fn send(&self, request: ExplainerRequest) -> bool {
+        let method = match request.method {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+        };
         let _ = std::fs::write(
             dir().join(format!("explain-{}.json", request.id)),
             serde_json::json!({
                 "url": request.url,
                 "body": request.body,
+                "method": method,
+                "key_optional": request.key_optional,
+                "with_key": request.with_key,
+                "max_bytes": request.max_bytes,
                 "timeout_ms": request.timeout_secs * 1000,
             })
             .to_string(),

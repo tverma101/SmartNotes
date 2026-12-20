@@ -149,21 +149,6 @@ pub(crate) fn draw_span_highlight(
     draw_span_highlight_inner(layer, fonts, lay, em, x, baseline, style, false);
 }
 
-/// Like [`draw_span_highlight`], plus a crisp underline beneath every
-/// highlighted glyph/rule so thin wrong glyphs (`-`, `+`, `/`, `1`, small
-/// exponents) stand out directly.
-pub(crate) fn draw_wrong_row(
-    layer: &mut Layer,
-    fonts: &mut Text,
-    lay: &Layout,
-    em: f32,
-    x: f32,
-    baseline: f32,
-    style: SpanStyle,
-) {
-    draw_span_highlight_inner(layer, fonts, lay, em, x, baseline, style, true);
-}
-
 fn span_hits(highlight: Option<CharSpan>, span: CharSpan) -> bool {
     highlight.is_some_and(|(s, e)| s < e && span.0 < e && span.1 > s)
 }

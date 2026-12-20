@@ -287,7 +287,7 @@ fn main() {
     let event_loop = EventLoop::<Event>::with_user_event().build().expect("an event loop");
     let proxy = event_loop.create_proxy();
     let (reader, reader_note) = reader::Reader::from_env(proxy.clone());
-    let explainer = explainer::start(proxy.clone());
+    let explainer = explainer::start(proxy.clone(), dir.clone());
     let mut app = App::load(1200.0, 750.0, 2.0, &dir);
     if reader.is_some() {
         app.reader_available();
