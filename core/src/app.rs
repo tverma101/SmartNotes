@@ -663,6 +663,9 @@ impl Area {
     }
 }
 
+/// A question's transcripts and the answers worked out from them.
+pub(crate) type LiveAnswers = (Vec<String>, Vec<Option<String>>);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screen {
     Library,
@@ -1087,7 +1090,7 @@ pub struct App {
     /// What handwritten sums ending in '=' come to, per question, with the
     /// transcripts they were worked out from. Drawn only while the note
     /// still holds those same transcripts; never saved.
-    pub(crate) live_answers: std::collections::HashMap<(Id, usize), (Vec<String>, Vec<Option<String>>)>,
+    pub(crate) live_answers: std::collections::HashMap<(Id, usize), LiveAnswers>,
     /// The note settings were opened from (by stable note ID, never vec index).
     came: Option<Id>,
     /// The last switch flipped, on its way over.
