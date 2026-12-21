@@ -122,6 +122,7 @@ const READER_CANCEL: i64 = 21;
 #[allow(dead_code)]
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
+const FULL: i64 = 24;
 
 /// What Java should do next: `(what, full 64-bit id)`.
 static ASKS: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
@@ -229,6 +230,7 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::Owner => (OWNER, 0),
             Ask::Awake(on) => (AWAKE, on as u64),
             Ask::Dark(on) => (DARK, on as u64),
+            Ask::Full(on) => (FULL, on as u64),
             Ask::Record(id) => (RECORD, id),
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
@@ -482,7 +484,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     let same_window = out.as_ref().is_some_and(|(_, cur)| cur.0 == window.0);
                     let (dw, dh) = (w as f32 / density, h as f32 / density);
                     match &mut app {
-                        Some(a) => a.resize(dw, dh, density),
+                        Some(a) => {
+                            a.resize(dw, dh, density);
+                            // A new surface can mean a new activity, which
+                            // starts with the system's bars shown.
+                            a.shell_attached();
+                        }
                         None => {
                             let cfg = config().clone();
                             // Older builds left a plaintext key file here

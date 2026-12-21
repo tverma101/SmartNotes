@@ -15436,3 +15436,32 @@ fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
     let _ = std::fs::remove_dir_all(&fresh);
     let _ = std::fs::remove_dir_all(&dirpath);
 }
+
+#[test]
+fn full_screen_hides_the_header_and_back_brings_it_back() {
+    let mut d = Desk::demo();
+    assert!(d.app.place(Hit::Home).is_some(), "the header is there to begin with");
+    d.app.tap(Hit::Full);
+    d.wait(0.4);
+    assert!(d.app.asks.iter().any(|a| matches!(a, Ask::Full(true))), "the shell is asked for full screen");
+    assert_eq!(d.app.place(Hit::Home), None, "the header goes in full screen");
+    // The one way out stays on screen.
+    d.press(Hit::Full);
+    d.wait(0.4);
+    assert!(d.app.asks.iter().any(|a| matches!(a, Ask::Full(false))), "the shell is asked to leave full screen");
+    assert!(d.app.place(Hit::Home).is_some(), "the header is back");
+
+    // Back leaves full screen before it leaves the note.
+    d.app.tap(Hit::Full);
+    d.wait(0.4);
+    assert!(d.app.back());
+    d.wait(0.4);
+    assert!(d.app.note().is_some(), "still in the note");
+    assert!(d.app.place(Hit::Home).is_some(), "the header is back");
+
+    // A new window is told again.
+    d.app.asks.clear();
+    d.app.shell_attached();
+    d.wait(0.1);
+    assert!(d.app.asks.iter().any(|a| matches!(a, Ask::Full(false))), "a new window hears full screen again");
+}

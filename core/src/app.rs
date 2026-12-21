@@ -602,6 +602,8 @@ pub enum Hit {
     ReaderDelete,
     Ignore,
     ReadMode,
+    /// Full screen on or off.
+    Full,
     Panel,
     AddPage,
     GoPage(usize),
@@ -727,6 +729,8 @@ pub enum Ask {
     Awake(bool),
     /// The window's own bars should be dark.
     Dark(bool),
+    /// Give the window the whole screen, hiding the system's bars, or not.
+    Full(bool),
     Record(Id),
     StopRecording,
     Play(Id),
@@ -1120,7 +1124,11 @@ pub struct App {
     pub(crate) room: u64,
     /// The tablet is in dark mode.
     night: bool,
-    told: (bool, bool),
+    told: (bool, bool, bool),
+    /// The shell is new and knows none of dark, awake or full screen yet.
+    retell: bool,
+    /// The page has the whole window: no header, no system bars.
+    pub(crate) full: bool,
     /// The colour being mixed.
     pub(crate) hsv: [f32; 3],
     dropper: bool,
@@ -1536,7 +1544,9 @@ impl App {
             left: None,
             room: 0,
             night: false,
-            told: (false, false),
+            told: (false, false, false),
+            retell: false,
+            full: false,
             hsv: [0.6, 0.8, 1.0],
             dropper: false,
             asks: Vec::new(),
@@ -1776,6 +1786,8 @@ impl App {
     fn leave(&mut self) {
         self.cancel();
         self.cancel_aid();
+        // The library and settings keep their header.
+        self.full = false;
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
@@ -1916,12 +1928,16 @@ impl App {
                 self.toast = None;
             }
         }
-        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some());
-        if want.0 != self.told.0 {
+        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some(), self.full);
+        let retell = std::mem::take(&mut self.retell);
+        if retell || want.0 != self.told.0 {
             self.asks.push(Ask::Dark(want.0));
         }
-        if want.1 != self.told.1 {
+        if retell || want.1 != self.told.1 {
             self.asks.push(Ask::Awake(want.1));
+        }
+        if retell || want.2 != self.told.2 {
+            self.asks.push(Ask::Full(want.2));
         }
         self.told = want;
         if self.playing.is_some() {
@@ -2670,6 +2686,43 @@ impl App {
             Theme::Dark => true,
             Theme::Tablet => self.night,
         }
+    }
+
+    /// A shell has a new surface or window (an Android activity made again,
+    /// a desktop window opened). It starts out not knowing dark, awake or
+    /// full screen, so the next frame says all three again.
+    pub fn shell_attached(&mut self) {
+        self.retell = true;
+        self.dirty = true;
+    }
+
+    /// The shell's window entered or left full screen by itself (the
+    /// system's own control), so the app follows instead of asking again.
+    pub fn shell_full(&mut self, on: bool) {
+        // An ask still on its way is not a change by the system.
+        if self.retell || self.told.2 != self.full {
+            return;
+        }
+        if on != self.full {
+            self.set_full(on);
+        }
+        self.told.2 = on;
+    }
+
+    /// F11 on a desktop: full screen on or off, in a note.
+    pub fn toggle_full(&mut self) {
+        if self.note().is_some() {
+            self.set_full(!self.full);
+        }
+    }
+
+    /// Gives the page the whole window, or brings the header and the
+    /// system's bars back.
+    pub(crate) fn set_full(&mut self, on: bool) {
+        (self.full, self.panel, self.menu) = (on, false, None);
+        self.chrome.go(1.0, self.now, 0.2);
+        self.ink_stale = true;
+        self.dirty = true;
     }
 
     /// The tablet went into dark mode, or came out of it.
@@ -3439,6 +3492,7 @@ impl App {
             Hit::ExplainOnline => self.open_explain_consent(),
             Hit::ExplainSend => self.send_explanation(),
             Hit::ExplainCancel => self.cancel_explanation(),
+            Hit::Full => self.set_full(!self.full),
             Hit::ReadMode => {
                 self.reading ^= true;
                 self.selection = None;
@@ -4647,6 +4701,8 @@ impl App {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
             self.look_at(None);
+        } else if self.full {
+            self.set_full(false);
         } else if self.screen != Screen::Library {
             self.leave_for_home();
         } else if self.drawer && self.drawer_over() {
