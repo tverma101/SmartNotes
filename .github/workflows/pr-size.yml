@@ -1,36 +1,88 @@
 name: PR size
 
-# Warns when a PR is big. It never fails, so it never blocks a merge.
+# Labels each PR by size, the way T3 Code does (pingdotgg/t3code,
+# .github/workflows/pr-size.yml): changed lines outside tests, ignoring
+# whitespace, sorted into size:XS to size:XXL. It never fails a PR.
+
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    types: [opened, reopened, synchronize]
 
 permissions:
   contents: read
 
+# Run-level, so a newer push always replaces an older run's label.
+concurrency:
+  group: pr-size-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
-  size:
-    name: PR size
+  label:
+    name: Label PR size
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      # The pull_request checkout is a merge onto the base branch, so its
-      # first parent is the base and the diff between them is this PR.
-      - uses: actions/checkout@v4
+      # pull_request_target has a write token. The PR's commits are only
+      # fetched and diffed as git data here: never build, install or run them.
+      - name: Checkout base repository
+        uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+      - name: Sync PR size label
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { execFileSync } = require("node:child_process");
 
-      - name: Count changed lines
-        run: |
-          lines=$(git diff --numstat HEAD^1 HEAD -- . \
-              ':(exclude)core/tests' ':(exclude)out' ':(exclude)docs' \
-              ':(exclude)assets' ':(exclude)*.lock' ':(exclude)*.md' \
-            | awk '$1 != "-" { s += $1 + $2 } END { print s + 0 }')
-          echo "Changed lines outside tests, docs and generated files: $lines" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$lines" -gt 1000 ]; then
-            echo "::warning title=PR too big::$lines changed lines. Split it, or say in the PR's Size section why it can't be split (see AGENTS.md)."
-          elif [ "$lines" -gt 400 ]; then
-            echo "::warning title=PR over 400 lines::$lines changed lines. Aim for under 400 (see AGENTS.md)."
-          else
-            echo "$lines changed lines."
-          fi
+            const number = context.payload.pull_request.number;
+            const baseSha = context.payload.pull_request.base.sha;
+            const headRef = `refs/remotes/pr-size/${number}`;
+            const sizes = ["size:XS", "size:S", "size:M", "size:L", "size:XL", "size:XXL"];
+            // T3 Code's thresholds, in changed lines.
+            const sizeFor = (lines) =>
+              lines < 10 ? "size:XS"
+              : lines < 30 ? "size:S"
+              : lines < 100 ? "size:M"
+              : lines < 500 ? "size:L"
+              : lines < 1000 ? "size:XL"
+              : "size:XXL";
+            const sum = (text) =>
+              text.split("\n").filter(Boolean).reduce((total, line) => {
+                const [a = "0", d = "0"] = line.split("\t");
+                return total + (a === "-" ? 0 : Number(a) || 0) + (d === "-" ? 0 : Number(d) || 0);
+              }, 0);
+            const git = (args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+
+            try {
+              execFileSync("git", ["cat-file", "-e", `${baseSha}^{commit}`], { stdio: "ignore" });
+            } catch {
+              git(["fetch", "--no-tags", "--filter=blob:none", "origin", baseSha]);
+            }
+            git(["fetch", "--no-tags", "--filter=blob:none", "origin", `+refs/pull/${number}/head:${headRef}`]);
+
+            const diff = ["diff", "--numstat", "--ignore-all-space", "--ignore-blank-lines", `${baseSha}...${headRef}`];
+            const total = sum(git(diff));
+            const nonTest = sum(git([...diff, "--", ".", ":(glob,exclude)**/tests/**", ":(glob,exclude)**/test/**"]));
+            // A tests-only PR is sized by its test lines.
+            const lines = nonTest === 0 ? total : nonTest;
+            const next = sizeFor(lines);
+
+            const { owner, repo } = context.repo;
+            const { data: current } = await github.rest.issues.listLabelsOnIssue({ owner, repo, issue_number: number, per_page: 100 });
+            for (const label of current) {
+              if (!sizes.includes(label.name) || label.name === next) continue;
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name: label.name });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            if (!current.some((label) => label.name === next)) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [next] });
+            }
+            core.info(`PR #${number}: ${nonTest} non-test lines, ${total - nonTest} test lines -> ${next}`);

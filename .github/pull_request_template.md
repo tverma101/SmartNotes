@@ -15,9 +15,9 @@ List each command and its result. Mark anything you did not run as `NOT RUN`.
 
 ## Size
 
-Changed lines outside `core/tests/` (the `PR size` check reports this):
+Size label from the `PR size` check (`size:XS` to `size:XXL`):
 
-Over 1,000? Say why it can't be split:
+`size:XXL`? Say why it can't be split:
 
 ## Device test
 
@@ -40,7 +40,7 @@ Anything the reviewer should know, including behavior left unsupported or grey.
 ## Checklist
 
 - [ ] One linked issue and one behavior.
-- [ ] Under 400 changed lines outside tests, or Size says why not.
+- [ ] `size:L` or smaller, or Size says why not.
 - [ ] Labeled `needs-device-test` or `no-device-test`, and added to the tracker issue.
 - [ ] The checks above were actually run; unrun checks say `NOT RUN`.
 - [ ] Visual check done when pixels changed.
