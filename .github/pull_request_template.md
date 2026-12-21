@@ -1,29 +1,44 @@
+<!--
+One behavior per PR. The PR size check labels it size:XS to size:XXL.
+Keep every section. Guidance in these comments doesn't show in the PR.
+-->
+
 Fixes #
 
-<!-- One behavior per PR. The PR size check adds a size label for you. -->
+## Summary
 
-## What changed
+<!--
+Why this change, and what it does. Before: what happened. After: what happens now.
+For anything you can see, add a before/after screenshot or a short recording.
+-->
 
-<!-- Before: what happened. After: what happens now. A sentence or two each. -->
+## Tablet test
 
-## How I checked it
-
-<!-- What you ran or looked at, and what you saw. CI already runs the tests
-and lint, so "tests pass" isn't enough: name the test that covers this change,
-or the screen you looked at. Say plainly what you didn't run or couldn't check. -->
-
-## Try it on the tablet
-
-<!-- Nothing you see, touch, read or export changes? Write "Not needed",
-label the PR no-device-test, and skip the rest of this section.
-Otherwise label it needs-device-test, keep it a draft, and write steps the
-owner can follow on a lane build, with what they should see at each one. -->
+<!--
+Nothing you see, touch, read or export changes? Write "Not needed" and label
+the PR no-device-test.
+Otherwise label it needs-device-test and keep it a draft. Write numbered steps
+for a lane build, each with what the owner should see. Only the owner ticks the box.
+-->
 
 1.
 
-- [ ] Owner: I tried these steps on the tablet, and they work.
+- [ ] Owner: tried on the tablet, works.
 
-## Reviewer notes
+## Test plan
 
-<!-- Anything left out, still grey, or risky. If it's size:XXL, why it
-can't be split. Never paste real notes, handwriting, names, emails or keys. -->
+<!--
+The exact commands you ran and what they printed, or the screens you looked at.
+CI runs the tests and lint, so "tests pass" alone isn't enough: name the test
+that fails without this change and passes with it. If you added no test, say why.
+Say plainly what you didn't run or couldn't check.
+-->
+
+## Notes for review
+
+<!--
+Anything left out, still grey, or risky. If it's size:XXL, why it can't be split.
+Never paste real notes, handwriting, names, emails or keys.
+-->
+
+<!-- If an agent did the work, end with the model and tool that did it. -->
