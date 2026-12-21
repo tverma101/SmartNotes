@@ -266,7 +266,11 @@ impl ApplicationHandler<Event> for Shell {
                     Key::Named(NamedKey::Escape) => {
                         self.app.back();
                     }
-                    Key::Named(NamedKey::F11) => self.app.toggle_full(),
+                    Key::Named(NamedKey::F11) => {
+                        if !event.repeat {
+                            self.app.toggle_full();
+                        }
+                    }
                     Key::Named(NamedKey::Backspace) => self.app.key('\u{8}'),
                     Key::Character("z" | "Z") if command => {
                         if self.keys.shift_key() { self.app.redo() } else { self.app.undo() }
