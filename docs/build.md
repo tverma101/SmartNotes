@@ -25,8 +25,8 @@ SMARTNOTES_BUNDLE=1 ./android/build.sh
 `./scripts/cargo-fast` is the one entry point. It owns these defaults:
 
 - Target directory: `$HOME/.cache/smartnotes/target`. Set `SMARTNOTES_TARGET_DIR` or `CARGO_TARGET_DIR` to change it. Build two worktrees one at a time when they share a target.
-- Cargo jobs: the smaller of 8 and the available cores. Set `CARGO_BUILD_JOBS` to change it.
-- Compiler cache: `sccache`, when it is installed and no wrapper is already set. Set `SMARTNOTES_NO_SCCACHE=1` to turn it off.
+- Cargo jobs: the smaller of available cores and `4` on machines with ≤16 GiB RAM (`8` otherwise). Set `CARGO_BUILD_JOBS` to change it.
+- Compiler cache: respects a non-empty `rustc-wrapper` in `$CARGO_HOME/config.toml` (or legacy `config`) if present; otherwise uses `sccache` when installed. Set `SMARTNOTES_NO_SCCACHE=1` to skip auto-enabling `sccache`. When a wrapper is active and `CARGO_INCREMENTAL` is unset, `CARGO_INCREMENTAL=0` is exported so cache hits work.
 
 `android/build.sh` asks the wrapper for the target path, so `CARGO_TARGET_DIR` works for Android too.
 
