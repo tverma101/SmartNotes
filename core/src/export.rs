@@ -500,9 +500,24 @@ fn embed_maths<'a>(p: &mut Pdf, text: &Text, lays: impl Iterator<Item = &'a crat
     (fonts, glyphs)
 }
 
+/// Encodes `s` as a PDF UTF-16BE hex string with BOM for `/ActualText`.
+fn actual_text_hex(s: &str) -> String {
+    let mut hex = String::with_capacity(4 + s.len() * 4);
+    hex.push_str("FEFF");
+    for unit in s.encode_utf16() {
+        let _ = write!(hex, "{unit:04X}");
+    }
+    hex
+}
+
 /// Writes one typeset line from its left end and baseline, each glyph in
-/// the face the screen draws it in.
-fn draw_maths(out: &mut String, text: &Text, lay: &crate::mathtext::Layout, fonts: &FaceGlyphs, em: f32, [x, y]: [f32; 2], c: Rgba) {
+/// the face the screen draws it in, wrapped in `/ActualText` so PDF text
+/// extractors and copy-paste recover the original line text.
+fn draw_maths(out: &mut String, text: &Text, lay: &crate::mathtext::Layout, fonts: &FaceGlyphs, em: f32, [x, y]: [f32; 2], c: Rgba, actual: &str) {
+    let span = !actual.is_empty() && !lay.glyphs.is_empty();
+    if span {
+        let _ = writeln!(out, "/Span <</ActualText <{}>>> BDC", actual_text_hex(actual));
+    }
     for r in &lay.rules {
         let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(c), r.thick * em, x + r.x1 * em, y + r.y1 * em, x + r.x2 * em, y + r.y2 * em);
     }
@@ -510,6 +525,9 @@ fn draw_maths(out: &mut String, text: &Text, lay: &crate::mathtext::Layout, font
         let face = crate::mathtext::math_face(text, g.ch, g.italic);
         let Some((font, gid)) = fonts.get(&(face, g.ch)) else { continue };
         let _ = writeln!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf <{gid:04X}> Tj ET", rgb_of(c), x + g.x * em, y + g.y * em, em * g.scale);
+    }
+    if span {
+        out.push_str("EMC\n");
     }
 }
 
@@ -521,11 +539,11 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     let frame = n.questions.get(q)?.frame;
     let texts = n.line_texts.get(&q)?;
     let states = n.line_states().get(&q);
-    let mut rows: Vec<(crate::mathtext::Layout, Option<CleanMark>)> = Vec::new();
+    let mut rows: Vec<(&str, crate::mathtext::Layout, Option<CleanMark>)> = Vec::new();
     for (l, t) in texts.iter().enumerate() {
         let Some(lay) = crate::mathtext::layout(t, text) else { continue };
         let mark = states.and_then(|s| s.get(l)).and_then(clean_mark);
-        rows.push((lay, mark));
+        rows.push((t.as_str(), lay, mark));
     }
     if rows.is_empty() {
         return None;
@@ -539,7 +557,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
 
     // The lines are set in the same faces as on screen, embedded.
-    let (maths, glyph_fonts) = embed_maths(&mut p, text, rows.iter().map(|(lay, _)| lay));
+    let (maths, glyph_fonts) = embed_maths(&mut p, text, rows.iter().map(|(_, lay, _)| lay));
     let font_res = format!("/F1 3 0 R/F2 4 0 R{maths}");
 
     const W: f32 = 612.0;
@@ -604,7 +622,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
         }
     }
 
-    for (lay, mark) in &rows {
+    for (actual, lay, mark) in &rows {
         // Fit the whole line across the page, however small that makes
         // it: a page cannot pan, and a clipped line would be a copy that
         // silently drops part of what was checked.
@@ -616,7 +634,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             cursor = MARGIN;
         }
         let baseline = cursor + lay.ascent * em;
-        draw_maths(&mut out, text, lay, &glyph_fonts, em, [MARGIN, baseline], seen(INK, PAPER));
+        draw_maths(&mut out, text, lay, &glyph_fonts, em, [MARGIN, baseline], seen(INK, PAPER), actual);
         if let Some(mark) = mark {
             let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
             match mark {
@@ -1009,6 +1027,49 @@ mod tests {
         let pdf_str = String::from_utf8_lossy(&bytes);
         let xobj = pdf_str.split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
         assert_eq!(xobj.matches("/I").count(), 1, "duplicate XObject keys emitted: {xobj}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clean_copy_maths_emits_actual_text_spans() {
+        let dir = folder("actual-text");
+        let lines = vec![
+            "1/2 + x^2 = 3".to_string(),
+            "√(x+1) = 2".to_string(),
+            "lim_{x→0} sin(x)/x = 1".to_string(),
+        ];
+        let mut n = Note::blank(6, "actual-text", INK);
+        n.questions.push(crate::model::Question {
+            frame: rect(20.0, 20.0, 500.0, 200.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        n.line_texts.insert(0, lines.clone());
+        let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("clean copy pdf");
+        let content = text(&bytes);
+        for line in &lines {
+            let expected = format!("/Span <</ActualText <{}>>> BDC", actual_text_hex(line));
+            assert!(content.contains(&expected), "missing ActualText span for {line}: {content}");
+        }
+        assert!(content.contains("EMC\n"));
+        // Verify with poppler's pdftotext when installed locally.
+        if let Ok(output) = std::process::Command::new("pdftotext").arg("-").arg("-").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.as_mut().unwrap().write_all(&bytes)?;
+            child.wait_with_output()
+        }) {
+            if output.status.success() {
+                let extracted = String::from_utf8_lossy(&output.stdout);
+                for line in &lines {
+                    assert!(extracted.contains(line.as_str()), "pdftotext missing {line:?} in {extracted:?}");
+                }
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
