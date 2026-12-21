@@ -87,6 +87,9 @@ pub struct Prefs {
     /// On unless turned off; an old shelf without the field means on.
     #[serde(default = "progress_default")]
     pub progress: bool,
+    /// A handwritten sum ending in a bare '=' shows its answer.
+    #[serde(default)]
+    pub live_sums: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
     pub pens: Vec<Saved>,
@@ -125,6 +128,7 @@ impl Default for Prefs {
             sums: true,
             find: true,
             progress: true,
+            live_sums: false,
             room: true,
             pens: Vec::new(),
             inks: Vec::new(),
@@ -157,6 +161,7 @@ pub enum Set {
     Sums,
     Find,
     Progress,
+    LiveSums,
     Room,
     Finger,
     /// Sort the other way round.
@@ -248,6 +253,7 @@ impl App {
             Set::Sums => p.sums,
             Set::Find => p.find,
             Set::Progress => p.progress,
+            Set::LiveSums => p.live_sums,
             Set::Room => p.room,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
@@ -281,6 +287,7 @@ impl App {
             Set::Sums => p.sums ^= true,
             Set::Find => p.find ^= true,
             Set::Progress => p.progress ^= true,
+            Set::LiveSums => p.live_sums ^= true,
             Set::Room => p.room ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,
