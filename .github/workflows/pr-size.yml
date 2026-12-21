@@ -1,0 +1,36 @@
+name: PR size
+
+# Warns when a PR is big. It never fails, so it never blocks a merge.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  size:
+    name: PR size
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The pull_request checkout is a merge onto the base branch, so its
+      # first parent is the base and the diff between them is this PR.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Count changed lines
+        run: |
+          lines=$(git diff --numstat HEAD^1 HEAD -- . \
+              ':(exclude)core/tests' ':(exclude)out' ':(exclude)docs' \
+              ':(exclude)assets' ':(exclude)*.lock' ':(exclude)*.md' \
+            | awk '$1 != "-" { s += $1 + $2 } END { print s + 0 }')
+          echo "Changed lines outside tests, docs and generated files: $lines" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$lines" -gt 1000 ]; then
+            echo "::warning title=PR too big::$lines changed lines. Split it, or say in the PR's Size section why it can't be split (see AGENTS.md)."
+          elif [ "$lines" -gt 400 ]; then
+            echo "::warning title=PR over 400 lines::$lines changed lines. Aim for under 400 (see AGENTS.md)."
+          else
+            echo "$lines changed lines."
+          fi

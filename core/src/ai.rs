@@ -70,37 +70,14 @@ impl App {
         // address and model here, the shell holds the key in its secure
         // store. Nothing is sent until the writer taps Explain on a step the
         // checker has already proved wrong, and checks the consent card.
-        let shown = self.explainer_preset_shown();
-        let presets = crate::explainer::FREE_PRESETS
-            .iter()
-            .enumerate()
-            .map(|(k, p)| (p.name, Hit::ExplainerPreset(k as u8), shown == Some(k)))
-            .collect();
-        let mut rows = vec![
-            line("Free provider", "Fills the address and model; add your own free key", End::Pick(presets)),
-            line("Provider address", &self.explain_endpoint_word(), End::Go(Hit::ExplainerEndpoint)),
-            line("Model", &self.explain_model_word(), End::Go(Hit::ExplainerModel)),
-            line("API key", &self.explain_key_word(), End::Go(Hit::ExplainerKey)),
-            line("Save explainer settings", "The key is kept in this device's secure store", End::Go(Hit::ExplainerSaveSettings)),
-        ];
-        if self.explainer.key_saved || !self.explain_key.is_empty() {
-            // Removing the saved key turns online explaining off unless a
-            // key from the environment still applies; say which is true.
-            let sub = if self.explainer.key_from_environment {
-                "Saved key removed; the environment key still applies"
-            } else {
-                "Online explanations turn off until a new key is saved"
-            };
-            rows.push(line("Remove saved key", sub, End::Go(Hit::ExplainerRemoveKey)));
-        }
-        self.group(c, "Online explanations", rows);
+        self.draw_explainer(c);
         if !self.explainer_error.is_empty() {
             let error = self.explainer_error.clone();
             self.note_under(c, &error);
         }
         self.note_under(
             c,
-            "On a proven-wrong step, tap Send on the consent card to request an explanation. Reading and checking stay offline, and the reply never changes a mark.",
+            "Only a step the checker has proved wrong can be explained, and only after you tap Send. Reading and checking stay offline, and a reply never changes a mark.",
         );
         if self.explainer.key_from_environment {
             self.note_under(
@@ -114,6 +91,374 @@ impl App {
             vec![line("Search handwriting", "Find a word you wrote by hand", End::Soon)],
         );
         self.note_under(c, "A line the checker can't decide stays grey.");
+    }
+
+    /// Online explanations, laid out like T3 Code's provider settings: one
+    /// card with a list of providers on the left, each saying whether it
+    /// needs a key, and the chosen provider's address, key, models and Save
+    /// on the right. On a narrow column the list sits above instead. Picking
+    /// a provider or model only fills the draft; Save goes to the shell.
+    fn draw_explainer(&mut self, c: &mut Column) {
+        const PAD: f32 = 20.0;
+        const RAIL_W: f32 = 212.0;
+        self.scene.ui.text(&mut self.scene.text, Face::SemiBold, 15.0, c.x + 4.0, c.y + 18.0, SOFT, "Online explanations");
+        c.y += 32.0;
+        let top = c.y;
+        let wide = c.w >= 600.0;
+        // The card goes behind what is drawn here once its height is known.
+        let mark = self.scene.ui.shapes.len();
+        let shown = self.explainer_preset_shown();
+        let (rail_bottom, dx, dy, dw) = if wide {
+            let b = self.draw_explainer_rail(c.x + 8.0, top + 8.0, RAIL_W - 16.0, 1, shown);
+            (b + 8.0, c.x + RAIL_W + PAD, top + 18.0, c.w - RAIL_W - 2.0 * PAD)
+        } else {
+            let cols = if c.w >= 460.0 { 3 } else { 2 };
+            let b = self.draw_explainer_rail(c.x + 8.0, top + 8.0, c.w - 16.0, cols, shown);
+            (b + 8.0, c.x + PAD, b + 26.0, c.w - 2.0 * PAD)
+        };
+        let detail_bottom = self.draw_explainer_detail(dx, dy, dw, shown) + PAD;
+        let r = rect(c.x, top, c.w, rail_bottom.max(detail_bottom) - top);
+        let n = self.scene.ui.shapes.len();
+        let l = &mut self.scene.ui;
+        l.card(r, 16.0);
+        if wide {
+            l.fill(rect(c.x + RAIL_W, top + 1.0, 1.0, r.h - 2.0), LINE);
+        } else {
+            l.fill(rect(c.x + PAD, rail_bottom + 8.0, c.w - 2.0 * PAD, 1.0), LINE);
+        }
+        let behind: Vec<_> = l.shapes.drain(n..).collect();
+        l.shapes.splice(mark..mark, behind);
+        c.y = r.bottom() + 12.0;
+    }
+
+    /// The provider list: one row per free preset plus Custom, each with a
+    /// short word on what it needs. Returns where it ends.
+    fn draw_explainer_rail(&mut self, x: f32, y: f32, w: f32, cols: usize, shown: Option<usize>) -> f32 {
+        const ROW_H: f32 = 52.0;
+        let presets = &crate::explainer::FREE_PRESETS;
+        let n = presets.len() + 1;
+        let col_w = w / cols as f32;
+        let base = self.explain_shown_base().to_string();
+        for i in 0..n {
+            let b = rect(
+                x + (i % cols) as f32 * col_w,
+                y + (i / cols) as f32 * ROW_H,
+                col_w - if cols > 1 { 6.0 } else { 0.0 },
+                ROW_H - 4.0,
+            );
+            let (name, status, hit, on) = match presets.get(i) {
+                Some(p) => (p.name, self.explainer_provider_status(p), Hit::ExplainerPreset(i as u8), shown == Some(i)),
+                None => {
+                    let on = shown.is_none() && !base.is_empty();
+                    let status = if on { self.explainer_custom_status() } else { "Any compatible address".into() };
+                    ("Custom", status, Hit::ExplainerCustom, on)
+                }
+            };
+            let (ink, soft) = if on { (CARD, alpha(CARD, 0.72)) } else { (TEXT, SOFT) };
+            let room = b.w - 24.0;
+            let status = self.scene.text.fit(Face::Regular, 13.0, &status, room);
+            let l = &mut self.scene.ui;
+            if on {
+                l.chosen(b, 10.0);
+            }
+            l.text(&mut self.scene.text, Face::SemiBold, 15.5, b.x + 12.0, b.y + 21.0, ink, name);
+            l.text(&mut self.scene.text, Face::Regular, 13.0, b.x + 12.0, b.y + 39.0, soft, &status);
+            self.hit(b, hit);
+        }
+        y + n.div_ceil(cols) as f32 * ROW_H
+    }
+
+    /// What a provider row says under its name.
+    fn explainer_provider_status(&self, p: &crate::explainer::Preset) -> String {
+        let saved = self.explainer.base_url.trim().trim_end_matches('/');
+        let local = p.base_url.starts_with("http://127.0.0.1") || p.base_url.starts_with("http://localhost");
+        let need = match (local, p.key_mode) {
+            (true, _) => "On this device",
+            (false, crate::explainer::KeyMode::Optional) => "No key needed",
+            (false, crate::explainer::KeyMode::Required) => "Needs a free key",
+        };
+        if self.explainer.configured() && saved == p.base_url {
+            format!("In use · {need}")
+        } else {
+            need.into()
+        }
+    }
+
+    /// What the Custom row says when it is the one shown.
+    fn explainer_custom_status(&self) -> String {
+        match crate::explainer::parse_endpoint(self.explain_shown_base()) {
+            Ok(e) => e.host_label(),
+            Err(_) => "Address not valid yet".into(),
+        }
+    }
+
+    /// The chosen provider: its name and note, address and key rows, the
+    /// model list, and Save. Returns where it ends.
+    fn draw_explainer_detail(&mut self, x: f32, mut y: f32, w: f32, shown: Option<usize>) -> f32 {
+        let base = self.explain_shown_base().to_string();
+        let preset = shown.map(|k| &crate::explainer::FREE_PRESETS[k]);
+        let (title, note) = match preset {
+            Some(p) => (p.name, p.note),
+            None if base.is_empty() => (
+                "Choose a provider",
+                "Kilo works without a key. The others have free tiers: pick one, add its key, then Save.",
+            ),
+            None => (
+                "Custom provider",
+                "Any OpenAI-compatible address, such as Cloudflare Workers AI, Hugging Face, vLLM or LM Studio.",
+            ),
+        };
+        let saved = self.explainer.base_url.trim().trim_end_matches('/');
+        let in_use = self.explainer.configured() && !base.is_empty() && saved == base;
+        let pill = if in_use { 64.0 } else { 0.0 };
+        let l = &mut self.scene.ui;
+        l.text(&mut self.scene.text, Face::SemiBold, 20.0, x, y + 20.0, TEXT, title);
+        if in_use {
+            let b = rect(x + w - pill, y + 2.0, pill, 26.0);
+            l.round(b, 13.0, EDGE, CARD, TEXT);
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 12.5, b.x + pill / 2.0, b.y + 17.5, TEXT, "In use");
+        }
+        y += 32.0;
+        for s in self.scene.text.wrap(Face::Regular, 14.5, note, w).into_iter().take(3) {
+            self.scene.ui.text(&mut self.scene.text, Face::Regular, 14.5, x, y + 15.0, SOFT, s.trim_end());
+            y += 20.0;
+        }
+        y += 10.0;
+        if base.is_empty() && preset.is_none() {
+            return y;
+        }
+        let address = self.explain_endpoint_word();
+        let key = self.explain_key_word();
+        y = self.explainer_field(x, y, w, "Address", &address, Hit::ExplainerEndpoint);
+        y = self.explainer_field(x, y, w, "API key", &key, Hit::ExplainerKey);
+        self.scene.ui.fill(rect(x, y, w, 1.0), LINE);
+        y = self.draw_explainer_models(x, y + 16.0, w);
+        self.scene.ui.fill(rect(x, y + 4.0, w, 1.0), LINE);
+        self.draw_explainer_footer(x, y + 18.0, w)
+    }
+
+    /// One tappable "label   value  >" row with a line above it.
+    fn explainer_field(&mut self, x: f32, y: f32, w: f32, label: &str, value: &str, hit: Hit) -> f32 {
+        const H: f32 = 48.0;
+        const LABEL_W: f32 = 84.0;
+        let value = self.scene.text.fit(Face::Regular, 14.5, value, w - LABEL_W - 28.0);
+        let l = &mut self.scene.ui;
+        l.fill(rect(x, y, w, 1.0), LINE);
+        l.text(&mut self.scene.text, Face::SemiBold, 15.0, x, y + 30.0, TEXT, label);
+        l.text(&mut self.scene.text, Face::Regular, 14.5, x + LABEL_W, y + 30.0, SOFT, &value);
+        icon(l, NEXT, x + w - 8.0, y + H / 2.0, 0.65, TEXT);
+        self.hit(rect(x, y, w, H), hit);
+        y + H
+    }
+
+    /// Models for the chosen provider, one per row like T3 Code's picker:
+    /// search, a Free / All switch, vendor headings, a tick on the chosen
+    /// one, and a way to type any model ID. Taps keep the exact wire slug.
+    fn draw_explainer_models(&mut self, x: f32, mut y: f32, w: f32) -> f32 {
+        use crate::explainer::{group_models_for_picker, ModelScope, ModelTier};
+        const ROW_H: f32 = 40.0;
+        const HEAD_H: f32 = 28.0;
+        let (entries, is_live) = self.explainer_model_entries();
+        self.explain_models_drawn = entries.iter().map(|e| e.slug.clone()).collect();
+        let total = entries.len();
+        let shown_model = self.explain_model.clone().unwrap_or_else(|| self.explainer.model.clone());
+        let loading = self.explain_models_loading;
+        let filter = self.explain_models_filter.trim().to_string();
+        let free_count = entries.iter().filter(|e| e.tier != ModelTier::Standard && !e.is_variant_noise).count();
+        // A list with nothing free or auto (most presets' suggestions) has no
+        // Free view: showing it would hide every model but the chosen one.
+        let scope = match self.explain_models_scope.clone() {
+            ModelScope::Free if free_count == 0 => ModelScope::All,
+            scope => scope,
+        };
+        // The Free view hides models; the switch must be there to show them.
+        let hides = matches!(scope, ModelScope::Free) && free_count < total;
+
+        // Header: "Model" and the load button.
+        let btn_label = if loading {
+            "Loading…"
+        } else if is_live {
+            "Refresh"
+        } else {
+            "Load all models"
+        };
+        let btn_w = self.scene.text.width(Face::SemiBold, 13.5, btn_label) + 28.0;
+        let btn = rect(x + w - btn_w, y - 4.0, btn_w, 32.0);
+        let l = &mut self.scene.ui;
+        l.text(&mut self.scene.text, Face::SemiBold, 15.0, x, y + 17.0, TEXT, "Model");
+        l.round(btn, 9.0, EDGE, BASE, if loading { SOFT } else { TEXT });
+        l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, btn.x + btn_w / 2.0, btn.y + 21.0, if loading { SOFT } else { TEXT }, btn_label);
+        self.hit(btn, Hit::ExplainerLoadModels);
+        y += 36.0;
+        let note = if !self.explain_models_note.is_empty() {
+            self.explain_models_note.clone()
+        } else if is_live {
+            format!("{total} models")
+        } else if total > 0 {
+            "Suggested for this provider. Load all models for the full list.".into()
+        } else {
+            "Load all models to list them, or type a model ID.".into()
+        };
+        let note = self.scene.text.fit(Face::Regular, 13.5, &note, w);
+        self.scene.ui.text(&mut self.scene.text, Face::Regular, 13.5, x, y + 4.0, SOFT, &note);
+        y += 18.0;
+
+        // Search, and the Free / All switch.
+        if total > 4 || !filter.is_empty() || hides {
+            let field = rect(x, y, w, 40.0);
+            let text = if filter.is_empty() { format!("Search {total} models") } else { filter.clone() };
+            let clear = !filter.is_empty();
+            let room = w - 44.0 - if clear { 36.0 } else { 12.0 };
+            let text = self.scene.text.fit(Face::Regular, 14.5, &text, room);
+            let l = &mut self.scene.ui;
+            l.round(field, 10.0, EDGE, BASE, if clear { TEXT } else { LINE });
+            icon(l, SEARCH, field.x + 20.0, field.y + 20.0, 0.62, SOFT);
+            l.text(&mut self.scene.text, Face::Regular, 14.5, field.x + 38.0, field.y + 25.5, if clear { TEXT } else { SOFT }, &text);
+            self.hit(field, Hit::ExplainerModelFilter);
+            if clear {
+                let b = rect(field.right() - 38.0, field.y, 38.0, 40.0);
+                icon(&mut self.scene.ui, CLOSE, b.x + 19.0, b.y + 20.0, 0.55, TEXT);
+                self.hit(b, Hit::ExplainerModelClearFilter);
+            }
+            y += 50.0;
+            let tabs = self.explainer_model_tabs(&entries);
+            let segs: Vec<(usize, String, bool)> = tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _, _))| matches!(s, ModelScope::Free | ModelScope::All))
+                .map(|(k, (s, label, _))| (k, label.replace("Auto & Free", "Free & auto"), *s == scope))
+                .collect();
+            if segs.len() > 1 {
+                let mut sx = x;
+                for (k, label, on) in segs {
+                    let sw = self.scene.text.width(Face::SemiBold, 13.0, &label) + 26.0;
+                    let b = rect(sx, y, sw, 32.0);
+                    let l = &mut self.scene.ui;
+                    if on {
+                        l.chosen(b, 16.0);
+                    } else {
+                        l.round(b, 16.0, EDGE, CARD, LINE);
+                    }
+                    let (face, ink) = if on { (Face::SemiBold, CARD) } else { (Face::Regular, TEXT) };
+                    l.text_mid(&mut self.scene.text, face, 13.0, b.x + sw / 2.0, b.y + 21.0, ink, &label);
+                    self.hit(b, Hit::ExplainerModelTab(k as u16));
+                    sx += sw + 8.0;
+                }
+                y += 42.0;
+            }
+        }
+
+        // The list itself: headings by vendor while browsing, the vendor
+        // beside each name while searching (results are ranked, not grouped).
+        let grouped = group_models_for_picker(&entries, &shown_model, &filter, &scope);
+        let matched: usize = grouped.iter().map(|(_, items)| items.len()).sum();
+        let headings = filter.is_empty() && grouped.len() > 1;
+        let limit = self.explain_models_limit;
+        let mut drawn = 0usize;
+        let mut listed = false;
+        'groups: for (group, items) in &grouped {
+            if headings {
+                if drawn >= limit {
+                    break;
+                }
+                let label = group.to_ascii_uppercase();
+                self.scene.ui.text(&mut self.scene.text, Face::SemiBold, 11.5, x + 10.0, y + 19.0, SOFT, &label);
+                y += HEAD_H;
+            }
+            for (idx, entry) in items {
+                if drawn >= limit {
+                    break 'groups;
+                }
+                let b = rect(x, y, w, ROW_H - 2.0);
+                let on = entry.slug == shown_model;
+                let badge = matches!(scope, ModelScope::All | ModelScope::SubProvider(_)) && entry.tier == ModelTier::Free;
+                let side = if headings { String::new() } else { entry.sub_provider.clone() };
+                let face = if on { Face::SemiBold } else { Face::Regular };
+                let room = w - 52.0 - if badge { 44.0 } else { 0.0 };
+                let (name, name_w) = self.scene.text.fit_width(face, 14.5, &entry.short_name, room);
+                let side_room = room - name_w - 10.0;
+                let side = if side.is_empty() || side_room < 40.0 { None } else { Some(self.scene.text.fit(Face::Regular, 13.0, &side, side_room)) };
+                let l = &mut self.scene.ui;
+                if on {
+                    l.round(b, 9.0, 0.0, BASE, BASE);
+                }
+                let mut tx = l.text(&mut self.scene.text, face, 14.5, x + 10.0, y + 25.0, TEXT, &name) + 10.0;
+                if let Some(side) = side {
+                    tx = l.text(&mut self.scene.text, Face::Regular, 13.0, tx, y + 25.0, SOFT, &side) + 10.0;
+                }
+                if badge {
+                    let bb = rect(tx, y + 10.0, 38.0, 20.0);
+                    l.round(bb, 6.0, 1.0, CARD, LINE);
+                    l.text_mid(&mut self.scene.text, Face::SemiBold, 11.0, bb.x + 19.0, bb.y + 14.0, SOFT, "free");
+                }
+                if on {
+                    icon(l, CHECK, x + w - 18.0, y + ROW_H / 2.0 - 1.0, 0.6, TEXT);
+                }
+                self.hit(b, Hit::ExplainerPickModel(*idx as u16));
+                y += ROW_H;
+                drawn += 1;
+                listed = true;
+            }
+        }
+        if total > 0 && matched == 0 {
+            let msg = if filter.is_empty() { "Nothing in this list. Try All." } else { "No models match. Clear the search to see them all." };
+            self.scene.ui.text(&mut self.scene.text, Face::Regular, 14.0, x + 10.0, y + 22.0, SOFT, msg);
+            y += 34.0;
+        }
+        if matched > drawn {
+            let more = (matched - drawn).min(MORE_MODELS);
+            let label = format!("Show {more} more");
+            let rest = format!("{} of {matched} shown", drawn);
+            let bw = self.scene.text.width(Face::SemiBold, 13.5, &label) + 28.0;
+            let b = rect(x, y + 6.0, bw, 32.0);
+            let l = &mut self.scene.ui;
+            l.round(b, 9.0, EDGE, CARD, TEXT);
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 13.5, b.x + bw / 2.0, b.y + 21.0, TEXT, &label);
+            l.text(&mut self.scene.text, Face::Regular, 13.5, b.right() + 12.0, b.y + 21.0, SOFT, &rest);
+            self.hit(b, Hit::ExplainerModelMore);
+            y += 46.0;
+        }
+
+        // Any model ID at all: the row says which one when it isn't listed.
+        let unlisted = !shown_model.trim().is_empty() && !entries.iter().any(|e| e.slug == shown_model);
+        let value = if unlisted { shown_model } else { "Type any model ID".into() };
+        if listed || unlisted || total > 0 {
+            y += 4.0;
+        }
+        self.explainer_field(x, y, w, "Model ID", &value, Hit::ExplainerModel)
+    }
+
+    /// Save, what state the settings are in, and Remove key.
+    fn draw_explainer_footer(&mut self, x: f32, y: f32, w: f32) -> f32 {
+        let save = rect(x, y, 104.0, 40.0);
+        let saving = self.explainer_pending.is_some();
+        let state = if saving {
+            "Saving…"
+        } else if self.explainer_draft_changed() {
+            "Not saved yet"
+        } else if self.explainer.configured() {
+            "Saved"
+        } else {
+            ""
+        };
+        let l = &mut self.scene.ui;
+        l.chosen(save, 10.0);
+        l.text_mid(&mut self.scene.text, Face::SemiBold, 15.0, save.x + 52.0, save.y + 26.0, CARD, "Save");
+        l.text(&mut self.scene.text, Face::Regular, 14.0, save.right() + 14.0, save.y + 25.5, SOFT, state);
+        self.hit(save, Hit::ExplainerSaveSettings);
+        // Remove key deletes the saved provider's key only on that provider's
+        // own pane (or any pane, when the saved address no longer parses);
+        // elsewhere it only throws away a key typed there.
+        if self.explainer_key_owned() || !self.explain_key.is_empty() {
+            let label = "Remove key";
+            let bw = self.scene.text.width(Face::SemiBold, 14.0, label) + 28.0;
+            let b = rect(x + w - bw, y, bw, 40.0);
+            let l = &mut self.scene.ui;
+            l.round(b, 10.0, EDGE, CARD, TEXT);
+            l.text_mid(&mut self.scene.text, Face::SemiBold, 14.0, b.x + bw / 2.0, b.y + 26.0, TEXT, label);
+            self.hit(b, Hit::ExplainerRemoveKey);
+        }
+        y + 40.0
     }
 
     /// Whether handwriting gets read here, and the switch for it. A shell
