@@ -17,3 +17,22 @@
   `SmartNotes Dev L<N>` (requiring `Dev` in any custom lane label) and swaps in
   the blue `DEV` icon from `android/dev-res/`. Keep device kits, serials, APKs
   and screenshots outside the repo, and never touch the real app or display 0.
+
+## Pull requests
+
+- One behaviour per PR. Aim for under 400 changed lines outside `core/tests/`.
+  The `PR size` check warns past 400. Past 1,000, split it, or say in the
+  PR's Size section why it can't be split.
+- Split big work into steps that each pass CI alone, branch each from main,
+  and merge them in the order the tracker issue gives. If two steps edit the
+  same file, merge one before building the next on top of it.
+- A review fix that would push a PR past the limit goes in a new PR. Review is
+  one full pass and one follow-up, then it stops.
+- Label each PR `needs-device-test` if it changes what is drawn, pen or touch
+  input, the reader, the Android or desktop shell, or exported files, and
+  `no-device-test` otherwise. A `needs-device-test` PR lists its steps under
+  Device test and stays a draft until the owner has tried them. Only the
+  owner takes it out of draft.
+- Keep the open-PR tracker issue (#312) current: each PR, its labels, what it waits
+  on and its merge order. If main already does what an old draft does, say so
+  there so the owner can close it.
