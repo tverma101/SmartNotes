@@ -20,13 +20,15 @@
 
 ## Pull requests
 
-- One behaviour per PR. Aim for under 400 changed lines outside `core/tests/`.
-  The `PR size` check warns past 400. Past 1,000, split it, or say in the
-  PR's Size section why it can't be split.
+- One behaviour per PR. The `PR size` check labels each PR by changed lines
+  outside tests, the way T3 Code does: `size:XS` under 10, `size:S` under 30,
+  `size:M` under 100, `size:L` under 500, `size:XL` under 1,000 and
+  `size:XXL` past that. Aim for `size:L` or smaller. Split a `size:XXL` PR, or
+  say in its Size section why it can't be split.
 - Split big work into steps that each pass CI alone, branch each from main,
   and merge them in the order the tracker issue gives. If two steps edit the
   same file, merge one before building the next on top of it.
-- A review fix that would push a PR past the limit goes in a new PR. Review is
+- A review fix that would push a PR past `size:L` goes in a new PR. Review is
   one full pass and one follow-up, then it stops.
 - Label each PR `needs-device-test` if it changes what is drawn, pen or touch
   input, the reader, the Android or desktop shell, or exported files, and
