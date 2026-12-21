@@ -513,7 +513,8 @@ fn actual_text_hex(s: &str) -> String {
 /// Writes one typeset line from its left end and baseline, each glyph in
 /// the face the screen draws it in, wrapped in `/ActualText` so PDF text
 /// extractors and copy-paste recover the original line text.
-fn draw_maths(out: &mut String, text: &Text, lay: &crate::mathtext::Layout, fonts: &FaceGlyphs, em: f32, [x, y]: [f32; 2], c: Rgba, actual: &str) {
+/// `at` is the line's left end, its baseline and its letter size.
+fn draw_maths(out: &mut String, text: &Text, lay: &crate::mathtext::Layout, fonts: &FaceGlyphs, [x, y, em]: [f32; 3], c: Rgba, actual: &str) {
     let span = !actual.is_empty() && !lay.glyphs.is_empty();
     if span {
         let _ = writeln!(out, "/Span <</ActualText <{}>>> BDC", actual_text_hex(actual));
@@ -634,7 +635,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             cursor = MARGIN;
         }
         let baseline = cursor + lay.ascent * em;
-        draw_maths(&mut out, text, lay, &glyph_fonts, em, [MARGIN, baseline], seen(INK, PAPER), actual);
+        draw_maths(&mut out, text, lay, &glyph_fonts, [MARGIN, baseline, em], seen(INK, PAPER), actual);
         if let Some(mark) = mark {
             let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
             match mark {
