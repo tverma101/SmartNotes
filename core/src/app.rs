@@ -2947,7 +2947,19 @@ impl App {
         self.fling = None;
         self.pressed_path.clear();
         self.dirty = true;
-        let hit = self.hits.iter().enumerate().rev().find(|(_, (a, _))| a.has(p.x, p.y)).map(|(k, (_, h))| (k, *h));
+        let hit = self
+            .hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (a, _))| a.has(p.x, p.y))
+            .map(|(k, (_, h))| (k, *h))
+            .filter(|(_, h)| {
+                !(matches!(h, Hit::LiveStep(..) | Hit::PrintLine(..))
+                    && !self.reading
+                    && self.selection.is_some()
+                    && self.on_selection(p.x, p.y))
+            });
         if let Some((k, h)) = hit {
             self.menu_at = [p.x, p.y];
             // Two taps on one button can be queued before the next frame.
