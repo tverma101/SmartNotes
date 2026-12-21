@@ -1,54 +1,29 @@
 Fixes #
 
+<!-- One behavior per PR. The PR size check adds a size label for you. -->
+
 ## What changed
 
-One behavior, in a sentence or two.
+<!-- Before: what happened. After: what happens now. A sentence or two each. -->
 
-## Checks
+## How I checked it
 
-List each command and its result. Mark anything you did not run as `NOT RUN`.
+<!-- What you ran or looked at, and what you saw. CI already runs the tests
+and lint, so "tests pass" isn't enough: name the test that covers this change,
+or the screen you looked at. Say plainly what you didn't run or couldn't check. -->
 
-- `cargo test --workspace` —
-- `cargo clippy --workspace --all-targets -- -D warnings` —
-- `git diff --check` —
-- Visual check (`cargo run --release -- out/`) — only when pixels change
+## Try it on the tablet
 
-## Size
+<!-- Nothing you see, touch, read or export changes? Write "Not needed",
+label the PR no-device-test, and skip the rest of this section.
+Otherwise label it needs-device-test, keep it a draft, and write steps the
+owner can follow on a lane build, with what they should see at each one. -->
 
-Size label from the `PR size` check (`size:XS` to `size:XXL`):
+1.
 
-`size:XXL`? Say why it can't be split:
+- [ ] Owner: I tried these steps on the tablet, and they work.
 
-## Device test
+## Reviewer notes
 
-- [ ] `no-device-test`: nothing drawn, touched, read or exported changes.
-- [ ] `needs-device-test`: steps for the owner to try on the tablet:
-  1.
-
-Owner only: [ ] Tried on the tablet, and it works.
-
-## Proof
-
-What shows this works? Link the focused test that now passes, or the screen or
-CI run that proves it. Do not paste whole logs or claim a check you did not
-run. Screenshots are optional evidence, not a routine requirement.
-
-## Assumptions and limits
-
-Anything the reviewer should know, including behavior left unsupported or grey.
-
-## Checklist
-
-- [ ] One linked issue and one behavior.
-- [ ] `size:L` or smaller, or Size says why not.
-- [ ] Labeled `needs-device-test` or `no-device-test`, and added to the tracker issue.
-- [ ] The checks above were actually run; unrun checks say `NOT RUN`.
-- [ ] Visual check done when pixels changed.
-- [ ] No unrelated refactor, formatting, or dependency change.
-- [ ] No real notes, handwriting, names, emails, keys, weights, APKs, or new service dependency.
-
-## Review
-
-Review looks for correctness, privacy, scope, and missing proof. It is one
-complete pass plus at most one focused follow-up on those points, then it
-stops. Taste-only rewrites and open-ended review loops are out of scope.
+<!-- Anything left out, still grey, or risky. If it's size:XXL, why it
+can't be split. Never paste real notes, handwriting, names, emails or keys. -->
