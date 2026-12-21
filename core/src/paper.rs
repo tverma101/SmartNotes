@@ -1036,7 +1036,17 @@ impl App {
                             }
                             match draw {
                                 Some(m) => self.live_marker(m, mx, my, c),
-                                None => self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c),
+                                None => {
+                                    let answered = if self.shelf.prefs.live_sums {
+                                        self.live_answer(id, q, i)
+                                            .is_some_and(|answer| self.live_answer_at(id, right, line.top + dy, line.bottom + dy, &answer))
+                                    } else {
+                                        false
+                                    };
+                                    if !answered {
+                                        self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c);
+                                    }
+                                }
                             }
                         }
                         if !self.reading {
@@ -1227,7 +1237,16 @@ impl App {
                     },
                     None => Some(if self.reader_seen { LiveMark::Pending } else { LiveMark::Unavailable }),
                 };
-                let Some(mark) = mark else { continue };
+                let Some(mark) = mark else {
+                    if self.shelf.prefs.live_sums {
+                        if let Some(answer) = self.live_answer(id, q, i) {
+                            let right = wide.get(i).copied().unwrap_or(line.right);
+                            let dy = moved(i);
+                            self.live_answer_at(id, right, line.top + dy, line.bottom + dy, &answer);
+                        }
+                    }
+                    continue;
+                };
                 let c = tone(self.mark(line.state));
                 let right = wide.get(i).copied().unwrap_or(line.right);
                 let dy = moved(i);
@@ -1917,6 +1936,41 @@ fn ink_wrong_rect(note: &crate::model::Note, q: usize, line_idx: usize, text: &s
     Some(rect(x0, group.top, (x1 - x0).max(8.0), (group.bottom - group.top).max(10.0)))
 }
 
+impl App {
+    /// What line `l` of question `q` comes to, when it ends in a bare '='
+    /// and the note still holds the transcripts the answer came from.
+    fn live_answer(&self, id: usize, q: usize, l: usize) -> Option<String> {
+        let note = self.notes.get(id)?;
+        let (texts, answers) = self.live_answers.get(&(note.id, q))?;
+        if note.line_texts.get(&q) != Some(texts) {
+            return None;
+        }
+        answers.get(l).cloned().flatten()
+    }
+
+    /// A live answer after a bare '=': soft grey text just past the ink,
+    /// never green or red, never saved. Shown only with room beside the
+    /// line: if any ink stands where the words would go, it is not drawn.
+    /// Returns whether the answer was drawn.
+    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) -> bool {
+        if self.reading {
+            return false;
+        }
+        let size = ((bottom - top) * 0.75).clamp(9.0, 30.0);
+        let x = right + 12.0;
+        let w = self.scene.text.width(Face::Regular, size, answer);
+        let zone = rect(x - 4.0, top, w + 8.0, (bottom - top).max(1.0));
+        let page = page_at(top + (bottom - top) / 2.0);
+        let blocked = self.notes[id].live_items().any(|it| page_at(it.bounds.y + it.bounds.h / 2.0) == page && it.bounds.overlaps(&zone));
+        if blocked {
+            return false;
+        }
+        let c = if self.scene.night { dim(SOFT) } else { SOFT };
+        self.scene.over.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{live_stroke, ribbon, LiveKey, INK_LIMIT, MINI_LIMIT};
@@ -2185,3 +2239,4 @@ mod tests {
         assert_eq!(app.minis_bytes, 0, "and their byte count");
     }
 }
+

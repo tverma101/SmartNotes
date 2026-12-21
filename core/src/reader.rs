@@ -210,6 +210,10 @@ pub struct Stats {
 pub struct Outcome {
     pub states: Vec<LineState>,
     pub texts: Vec<String>,
+    /// Aligned with `texts`: what a line ending in a bare '=' comes to when
+    /// every reading agrees on it, else None. A hint for drawing, never a
+    /// verdict, and never saved.
+    pub answers: Vec<Option<String>>,
 }
 
 /// One settled question handed to a reader outside core. A missing input is
@@ -506,7 +510,7 @@ impl Cache {
         let format = reader.format();
         let freeform = note.questions.get(q).is_some_and(|qq| qq.auto);
         let (mut reads, mut proofs) = (0, 0);
-        let (states, texts) = {
+        let (states, texts, answers) = {
             let entry = self.entry((note.id, q));
             entry.ready(version, format);
             let mut texts = Vec::new();
@@ -631,14 +635,21 @@ impl Cache {
                 entry.remember(key, &states);
                 states
             };
+            // Live answers are worked out from the readings either way: one
+            // exact evaluation per line, from alternatives the proof cache
+            // does not keep.
+            let mut answers = crate::live::answers(&full_texts, &full_alts, &vec![freeform; full_texts.len()]);
             match premise {
-                Some(_) if !texts.is_empty() => (strip_premise(states), texts),
-                _ => (states, texts),
+                Some(_) if !texts.is_empty() => {
+                    answers.drain(..1);
+                    (strip_premise(states), texts, answers)
+                }
+                _ => (states, texts, answers),
             }
         };
         self.stats.reads += reads;
         self.stats.proofs += proofs;
-        Outcome { states, texts }
+        Outcome { states, texts, answers }
     }
 
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
@@ -1053,9 +1064,12 @@ pub fn outcome_with_options_and_blocks_cached(
     }
     let ink_texts: Vec<String> = texts[1..].to_vec();
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache, freeform);
+    let mut answers = crate::live::answers(&texts, &alternatives, &vec![freeform; texts.len()]);
+    answers.drain(..1);
     Outcome {
         states: strip_premise(states),
         texts: ink_texts,
+        answers,
     }
 }
 
@@ -1080,7 +1094,8 @@ fn outcome_inner(
         min_probs.push(read.min_prob);
     }
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache, false);
-    Outcome { states, texts }
+    let answers = crate::live::answers(&texts, &alternatives, &[]);
+    Outcome { states, texts, answers }
 }
 
 /// Checks a blank freeform page partitioned by spatial block ids (when given)
@@ -1109,7 +1124,8 @@ fn outcome_freeform(
         }
     }
     let states = states_for_freeform_blocks(&texts, &alternatives, &min_probs, freeform_blocks, cache);
-    Outcome { states, texts }
+    let answers = crate::live::answers(&texts, &alternatives, &vec![true; texts.len()]);
+    Outcome { states, texts, answers }
 }
 
 fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
@@ -1331,6 +1347,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         return Outcome {
             states: vec![LineState::Unsupported(StepError::LongDivisionForm); batch.lines],
             texts: vec![String::new(); batch.lines],
+            answers: vec![None; batch.lines],
         };
     }
     let transcripts: Vec<Option<String>> = reads.iter().map(|r| transcript(r, format)).collect();
@@ -1495,7 +1512,8 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             *state = LineState::LongDivision;
         }
     }
-    Outcome { states, texts }
+    let answers = vec![None; texts.len()];
+    Outcome { states, texts, answers }
 }
 
 /// The checked outcome for one shell batch: a scaffold batch assembles

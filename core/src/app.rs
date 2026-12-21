@@ -689,6 +689,9 @@ impl Area {
     }
 }
 
+/// A question's transcripts and the answers worked out from them.
+pub(crate) type LiveAnswers = (Vec<String>, Vec<Option<String>>);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screen {
     Library,
@@ -1114,6 +1117,10 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
+    /// What handwritten sums ending in '=' come to, per question, with the
+    /// transcripts they were worked out from. Drawn only while the note
+    /// still holds those same transcripts; never saved.
+    pub(crate) live_answers: std::collections::HashMap<(Id, usize), LiveAnswers>,
     /// The open answer-and-hint panel, where it was drawn, and how far its
     /// content can scroll.
     pub(crate) qpanel: Option<crate::question_panel::QPanel>,
@@ -1544,6 +1551,7 @@ impl App {
             topic: Topic::Ai,
             topic_y: 0.0,
             topic_tall: 0.0,
+            live_answers: Default::default(),
             qpanel: None,
             qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
             qpanel_max: 0.0,
@@ -2046,8 +2054,9 @@ impl App {
                 continue;
             };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let crate::reader::Outcome { states, texts } = outcome;
+            let crate::reader::Outcome { states, texts, answers } = outcome;
             if self.apply_read(&job, states) {
+                self.live_answers.insert((self.notes[i].id, q), (texts.clone(), answers));
                 self.notes[i].line_texts.insert(q, texts);
                 self.maybe_auto_open_live_tip(q);
                 read = true;
@@ -2581,9 +2590,10 @@ impl App {
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let crate::reader::Outcome { states, texts } = outcome;
+        let crate::reader::Outcome { states, texts, answers } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
+                self.live_answers.insert((self.notes[i].id, job.question), (texts.clone(), answers));
                 self.notes[i].line_texts.insert(job.question, texts);
                 self.maybe_auto_open_live_tip(job.question);
             }
