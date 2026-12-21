@@ -393,6 +393,37 @@ fn wrong_line(a: &mut App) {
     }
 }
 
+/// Kilo saved without a key, its model list loaded from a made-up catalog.
+fn kilo_catalog(a: &mut App) {
+    use smartnotes::explainer::{ExplainerReply, ExplainerSettings, Transport};
+    a.apply_explainer_settings(ExplainerSettings {
+        base_url: "https://api.kilo.ai/api/gateway".into(),
+        model: "kilo-auto/free".into(),
+        key_saved: false,
+        key_from_environment: false,
+    });
+    a.tap(Hit::Settings(Topic::Ai));
+    a.frame(0.5);
+    a.tap(Hit::ExplainerLoadModels);
+    let sink = DoneSink(std::cell::RefCell::new(None));
+    a.pump_explainer(&sink);
+    let request = sink.0.borrow_mut().take().expect("one catalog request");
+    let ids = [
+        "kilo-auto/free", "kilo-auto/efficient", "openrouter/free",
+        "deepseek/deepseek-chat-v3:free", "deepseek/deepseek-r1:free", "deepseek/deepseek-v3.2",
+        "google/gemini-2.5-flash-lite", "google/gemini-flash-latest", "google/gemini-2.5-pro",
+        "meta-llama/llama-3.3-70b-instruct:free", "meta-llama/llama-4-maverick", "meta-llama/llama-3.1-8b-instruct",
+        "qwen/qwen3-coder:free", "qwen/qwen3-235b-a22b", "mistralai/mistral-small-3.2:free",
+        "mistralai/mistral-large", "openai/gpt-oss-20b:free", "openai/gpt-oss-120b", "openai/gpt-4.1-mini",
+        "anthropic/claude-sonnet-4", "z-ai/glm-4.5-air:free", "nvidia/nemotron-nano-9b:free",
+    ];
+    let body = format!(r#"{{"data":[{}]}}"#, ids.map(|id| format!(r#"{{"id":"{id}"}}"#)).join(","));
+    a.finish_explainer(
+        request.id,
+        ExplainerReply { status: 200, retry_after: None, body: body.into_bytes(), transport: Transport::None },
+    );
+}
+
 /// Captures one explainer request so the scene can answer it by hand.
 struct DoneSink(std::cell::RefCell<Option<smartnotes::explainer::ExplainerRequest>>);
 
@@ -1299,6 +1330,37 @@ fn main() {
             a.frame(0.5);
             a.scroll(600.0, 375.0, 0.0, -1610.0);
         }),
+        ("explainer-kilo", 2.0, |a| {
+            kilo_catalog(a);
+            a.scroll(600.0, 375.0, 0.0, -1960.0);
+        }),
+        ("explainer-search", 2.0, |a| {
+            kilo_catalog(a);
+            a.tap(Hit::ExplainerModelTab(1));
+            a.tap(Hit::ExplainerModelFilter);
+            for ch in "llama".chars() {
+                a.key(ch);
+            }
+            a.key('\n');
+            a.scroll(600.0, 375.0, 0.0, -1960.0);
+        }),
+        ("wrong-issue", 2.0, wrong_line),
+        ("wrong-pull", 2.0, |a| {
+            // A finger halfway through pulling the tip down: the fix shows through.
+            wrong_line(a);
+            a.frame(1.7);
+            a.frame(1.9);
+            let [x, y] = a.place(Hit::LiveStep(0, 2)).expect("the wrong line is on screen");
+            let finger = |phase, y: f32, time: f64| Pointer { id: 7, kind: Kind::Finger, phase, x, y, pressure: 0.5, time };
+            a.pointer(&finger(Phase::Down, y, 1.9));
+            for (i, dy) in [6.0, 10.0, 16.0].into_iter().enumerate() {
+                a.pointer(&finger(Phase::Move, y + dy, 1.92 + i as f64 * 0.02));
+            }
+        }),
+        ("wrong-fix", 2.0, |a| {
+            wrong_line(a);
+            a.tap(Hit::LiveStep(0, 2));
+        }),
         ("wrong-explain", 2.0, |a| {
             wrong_line(a);
             a.tap(Hit::ExplainOnline);
@@ -1356,6 +1418,17 @@ fn main() {
         let path = dir.join("clean-copy.pdf");
         std::fs::rename(dir.join("export-1.pdf"), &path).expect("the clean copy landed");
         println!("{}", path.display());
+    }
+    // The provider card on a phone-wide window, where the list sits on top.
+    if only.is_empty() || only.iter().any(|o| o == "explainer-narrow") {
+        let (nw, nh) = (430.0, 900.0);
+        let mut studio = Studio::open((nw * d) as u32, (nh * d) as u32);
+        let mut app = App::new(nw, nh, d);
+        app.frame(0.0);
+        kilo_catalog(&mut app);
+        app.scroll(200.0, 450.0, 0.0, -2450.0);
+        run(&mut app, 0.0, 2.0);
+        studio.shoot(&mut app, 2.0, &Path::new(&out).join("explainer-narrow.png"));
     }
     // One cramped generated worksheet, imported as it was and laid out
     // with room. These need a folder behind the app, so they stand apart.

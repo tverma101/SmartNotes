@@ -14,9 +14,10 @@
 
 use smartnotes::app::ExplainerSave;
 use smartnotes::explainer::{
-    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport,
-    MAX_RESPONSE_BYTES,
+    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, HttpMethod, Transport,
 };
+#[cfg(test)]
+use smartnotes::explainer::MAX_RESPONSE_BYTES;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
@@ -35,7 +36,7 @@ impl ExplainerSink for Explainer {
     }
 }
 
-pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
+pub(crate) fn start(proxy: EventLoopProxy<Event>, dir: PathBuf) -> Explainer {
     let (tx, rx) = sync_channel::<ExplainerRequest>(1);
     std::thread::spawn(move || {
         let store = platform_store();
@@ -55,7 +56,13 @@ pub(crate) fn start(proxy: EventLoopProxy<Event>) -> Explainer {
                     agent
                 }
             };
-            let reply = perform_on(&agent, &request, resolve_key(&*store).as_deref());
+            // Core says whether this call may carry the key at all. The
+            // store holds one key with no address of its own, so, like
+            // Android's keyForUrl, the worker also checks it goes only to
+            // the address saved beside it now: a save can land while a
+            // request waits for this worker, after core decided.
+            let key = if request.with_key && key_belongs(&dir, &request.url) { resolve_key(&*store) } else { None };
+            let reply = perform_on(&agent, &request, key.as_deref());
             let _ = proxy.send_event(Event::ExplainDone(request.id, reply));
         }
     });
@@ -89,14 +96,16 @@ fn perform(request: &ExplainerRequest, key: Option<&str>) -> ExplainerReply {
 }
 
 fn perform_on(agent: &ureq::Agent, request: &ExplainerRequest, key: Option<&str>) -> ExplainerReply {
-    let Some(key) = key.filter(|key| !key.trim().is_empty()) else {
+    let key = key.filter(|key| !key.trim().is_empty());
+    if key.is_none() && !request.key_optional {
         return ExplainerReply::failed(Transport::NoKey);
-    };
+    }
     // A key carrying whitespace or controls (an environment value can)
     // would make an invalid header; fail safe here instead.
-    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if key.is_some_and(|k| k.chars().any(|c| c.is_whitespace() || c.is_control())) {
         return ExplainerReply::failed(Transport::Offline);
     }
+    let max_bytes = request.max_bytes.max(1024);
     let deadline = Instant::now() + Duration::from_secs(request.timeout_secs.max(1));
     let mut attempt = 0;
     loop {
@@ -109,11 +118,25 @@ fn perform_on(agent: &ureq::Agent, request: &ExplainerRequest, key: Option<&str>
         // client bound to the time actually left, so the whole call stays
         // inside its budget.
         let agent = if attempt == 1 { agent.clone() } else { agent_for(remaining) };
-        let result = agent
-            .post(&request.url)
-            .header("Authorization", format!("Bearer {key}"))
-            .header("Content-Type", "application/json")
-            .send(request.body.as_str());
+        let result = match request.method {
+            HttpMethod::Get => {
+                let mut req = agent.get(&request.url).header("Accept", "application/json");
+                if let Some(key) = key {
+                    req = req.header("Authorization", format!("Bearer {key}"));
+                }
+                req.call()
+            }
+            HttpMethod::Post => {
+                let mut req = agent
+                    .post(&request.url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json");
+                if let Some(key) = key {
+                    req = req.header("Authorization", format!("Bearer {key}"));
+                }
+                req.send(request.body.as_str())
+            }
+        };
         match result {
             Ok(mut response) => {
                 let status = response.status().as_u16();
@@ -122,7 +145,7 @@ fn perform_on(agent: &ureq::Agent, request: &ExplainerRequest, key: Option<&str>
                 let read = response
                     .body_mut()
                     .as_reader()
-                    .take((MAX_RESPONSE_BYTES + 1) as u64)
+                    .take((max_bytes + 1) as u64)
                     .read_to_end(&mut body);
                 // Any read error is an error, never a partial reply: a
                 // body cut off mid-flight (the global timeout included)
@@ -379,6 +402,12 @@ pub(crate) fn apply_save(dir: &Path, save: &ExplainerSave) -> bool {
     apply_save_with(dir, save, &*platform_store())
 }
 
+/// Whether `url` is on the saved provider's origin, so the one stored key
+/// (which is not tied to an address) may go there.
+fn key_belongs(dir: &Path, url: &str) -> bool {
+    same_origin(&read_file_settings(dir).base_url, url)
+}
+
 fn same_origin(a: &str, b: &str) -> bool {
     let a = smartnotes::explainer::parse_endpoint(a).ok().map(|e| e.origin());
     let b = smartnotes::explainer::parse_endpoint(b).ok().map(|e| e.origin());
@@ -527,10 +556,13 @@ mod tests {
 
     fn request(base: &str, timeout_secs: u64) -> ExplainerRequest {
         ExplainerRequest {
-            id: 7,
-            url: format!("{base}/v1/chat/completions"),
-            body: "{\"model\":\"demo\"}".into(),
             timeout_secs,
+            ..ExplainerRequest::completion(
+                7,
+                format!("{base}/v1/chat/completions"),
+                "{\"model\":\"demo\"}".into(),
+                false,
+            )
         }
     }
 
@@ -584,6 +616,36 @@ mod tests {
         let reply = perform(&request("http://127.0.0.1:1", 8), None);
         assert_eq!(reply.transport, Transport::NoKey);
         assert_eq!(reply.status, 0);
+    }
+
+    #[test]
+    fn keyless_completion_omits_authorization_header() {
+        let (base, seen) = serve(vec![Answer { status: 200, retry_after: None, body: ok_body(), delay_ms: 0 }]);
+        let req = ExplainerRequest::completion(
+            8,
+            format!("{base}/v1/chat/completions"),
+            "{\"model\":\"kilo-auto/free\"}".into(),
+            true,
+        );
+        let reply = perform(&req, None);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, ok_body());
+        let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.contains("POST /v1/chat/completions"), "{got}");
+        assert!(!got.to_ascii_lowercase().contains("authorization:"), "no auth header when keyless: {got}");
+    }
+
+    #[test]
+    fn catalog_get_sends_no_body_and_honors_catalog_cap() {
+        let body = br#"{"data":[{"id":"openrouter/free"},{"id":"demo/model"}]}"#.to_vec();
+        let (base, seen) = serve(vec![Answer { status: 200, retry_after: None, body: body.clone(), delay_ms: 0 }]);
+        let req = ExplainerRequest::catalog(9, format!("{base}/v1/models"), true);
+        let reply = perform(&req, None);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, body);
+        let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(got.contains("GET /v1/models"), "{got}");
+        assert!(!got.to_ascii_lowercase().contains("authorization:"), "{got}");
     }
 
     #[test]

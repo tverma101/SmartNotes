@@ -37,6 +37,9 @@ const MARGIN: f32 = 16.0;
 /// Windows at least this wide keep the drawer beside the notes.
 const ROOMY: f32 = 900.0;
 pub(crate) const CHROME_BACK: f64 = 1.1;
+/// Model rows the AI page lists at first, and how many more each "Show more" adds.
+pub(crate) const FIRST_MODELS: usize = 8;
+pub(crate) const MORE_MODELS: usize = 16;
 const HOLD: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,13 +269,13 @@ type WrongSpan = Option<(String, (usize, usize))>;
 type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
 
 pub(crate) struct LiveFeedback {
-    message: String,
+    pub(crate) message: String,
     answer: Option<String>,
     pub(crate) wrong_text: Option<String>,
     pub(crate) wrong_span: Option<(usize, usize)>,
-    ghost_text: Option<String>,
+    pub(crate) ghost_text: Option<String>,
     ghost_changed: Option<(usize, usize)>,
-    final_answer: Option<String>,
+    pub(crate) final_answer: Option<String>,
 }
 
 /// Progressive local reveal depth for a wrong-step tip.
@@ -308,6 +311,8 @@ pub(crate) struct LiveTip {
     pub bottom: f32,
     pub x: f32,
     pub w: f32,
+    /// How tall the handwritten line is, so the fix is shown at its scale.
+    pub size: f32,
     pub message: String,
     pub answer: Option<String>,
     /// The read written line for typeset wrong-glyph highlighting.
@@ -531,6 +536,11 @@ pub enum Hit {
     Question(usize),
     /// The writer's own done mark on question `.0`.
     QuestionDone(usize),
+    /// Open the answer-and-hint panel for a question.
+    QuestionPanel(usize),
+    QuestionPanelClose,
+    /// Show the corrected step past the hint.
+    QuestionPanelShow,
     /// Show question `.0` typeset instead of ink, or the ink again.
     Format(usize),
     /// Export question `.0` as a clean typeset PDF.
@@ -562,6 +572,20 @@ pub enum Hit {
     /// Fill the explainer address and model from a free-tier preset
     /// (`explainer::FREE_PRESETS`); nothing is saved until Save.
     ExplainerPreset(u8),
+    /// Fetch the configured provider's live `GET /models` catalog.
+    ExplainerLoadModels,
+    /// Select one model from the displayed catalog or preset suggestions.
+    ExplainerPickModel(u16),
+    /// Switch the Models card scope/sub-provider tab (0 = Auto & Free, 1 = All, 2.. = vendor).
+    ExplainerModelTab(u16),
+    /// Edit the multi-token model filter query.
+    ExplainerModelFilter,
+    /// Clear the active model filter query.
+    ExplainerModelClearFilter,
+    /// List more of the loaded models.
+    ExplainerModelMore,
+    /// Pick a custom OpenAI-compatible address instead of a listed provider.
+    ExplainerCustom,
     /// Edit the explainer provider address.
     ExplainerEndpoint,
     /// Edit the explainer model name.
@@ -584,6 +608,8 @@ pub enum Hit {
     ReaderDelete,
     Ignore,
     ReadMode,
+    /// Full screen on or off.
+    Full,
     Panel,
     AddPage,
     GoPage(usize),
@@ -712,6 +738,8 @@ pub enum Ask {
     Awake(bool),
     /// The window's own bars should be dark.
     Dark(bool),
+    /// Give the window the whole screen, hiding the system's bars, or not.
+    Full(bool),
     Record(Id),
     StopRecording,
     Play(Id),
@@ -900,6 +928,8 @@ pub(crate) enum Field {
     ExplainerEndpoint,
     /// AI settings: the explainer model name being edited.
     ExplainerModel,
+    /// AI settings: multi-token filter query for the loaded model catalog.
+    ExplainerModelFilter,
     /// AI settings: a new explainer API key being typed (masked).
     ExplainerKey,
 }
@@ -1095,6 +1125,11 @@ pub struct App {
     pub(crate) progress_help: std::collections::HashSet<u64>,
     pub(crate) progress_y: f32,
     pub(crate) progress_tall: f32,
+    /// The open answer-and-hint panel, where it was drawn, and how far its
+    /// content can scroll.
+    pub(crate) qpanel: Option<crate::question_panel::QPanel>,
+    pub(crate) qpanel_rect: Rect,
+    pub(crate) qpanel_max: f32,
     /// The note settings were opened from (by stable note ID, never vec index).
     pub(crate) came: Option<Id>,
     /// The last switch flipped, on its way over.
@@ -1110,7 +1145,11 @@ pub struct App {
     pub(crate) room: u64,
     /// The tablet is in dark mode.
     night: bool,
-    told: (bool, bool),
+    told: (bool, bool, bool),
+    /// The shell is new and knows none of dark, awake or full screen yet.
+    retell: bool,
+    /// The page has the whole window: no header, no system bars.
+    pub(crate) full: bool,
     /// The colour being mixed.
     pub(crate) hsv: [f32; 3],
     dropper: bool,
@@ -1177,6 +1216,9 @@ pub struct App {
     dismissed_tips: std::collections::HashSet<(Id, usize, usize, String)>,
     /// Active single-finger/mouse drag to expand or dismiss a wrong-step tip.
     tip_drag: Option<TipDrag>,
+    /// How far the open tip is being pulled: up to 1 down (the next level
+    /// shows through), down to -1 up (the tip fades toward closing).
+    pub(crate) tip_pull: f32,
     /// Per-verdict cache of `(wrong_text, wrong_span)` for drawing direct
     /// handwritten character highlights without re-running repairs every frame.
     wrong_span_cache: WrongSpanCache,
@@ -1268,6 +1310,9 @@ pub struct App {
     pub(crate) explain_model: Option<String>,
     /// A newly typed key, held only until the shell confirms it saved.
     pub(crate) explain_key: String,
+    /// The origin shown when that key was typed. Save stores a typed key
+    /// only for that same origin, however the address changed since.
+    explain_key_for: Option<String>,
     /// The last settings mistake, shown on the AI page.
     pub(crate) explainer_error: String,
     pub(crate) explainer_pending: Option<ExplainerPending>,
@@ -1280,6 +1325,21 @@ pub struct App {
     pub(crate) explain_request: Option<ExplainerRequest>,
     pub(crate) explain_serial: u64,
     pub(crate) explain_cache: explainer::Cache,
+    /// Live model IDs fetched from `GET {base}/models` for `explain_models_for`.
+    pub(crate) explain_models: Vec<String>,
+    pub(crate) explain_models_for: String,
+    pub(crate) explain_models_loading: bool,
+    pub(crate) explain_models_note: String,
+    /// The model-list call under way: its id, the address it lists, the
+    /// settings generation it was sent under, and when it is given up on.
+    pub(crate) explain_models_flight: Option<(u64, String, u64, f64, bool)>,
+    pub(crate) explain_models_filter: String,
+    /// The model slugs as last drawn, so a tap picks the row it was on even
+    /// if a reply changed the list since.
+    pub(crate) explain_models_drawn: Vec<String>,
+    pub(crate) explain_models_scope: explainer::ModelScope,
+    /// How many model rows the AI page lists before "Show more".
+    pub(crate) explain_models_limit: usize,
 }
 
 /// A clean copy made on a side thread, reported back to the next frame.
@@ -1501,6 +1561,9 @@ impl App {
             progress_help: Default::default(),
             progress_y: 0.0,
             progress_tall: 0.0,
+            qpanel: None,
+            qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
+            qpanel_max: 0.0,
             came: None,
             flip: None,
             side_y: 0.0,
@@ -1511,7 +1574,9 @@ impl App {
             left: None,
             room: 0,
             night: false,
-            told: (false, false),
+            told: (false, false, false),
+            retell: false,
+            full: false,
             hsv: [0.6, 0.8, 1.0],
             dropper: false,
             asks: Vec::new(),
@@ -1554,6 +1619,7 @@ impl App {
             tip_shown: None,
             dismissed_tips: std::collections::HashSet::new(),
             tip_drag: None,
+            tip_pull: 0.0,
             wrong_span_cache: ((0, 0, 0), HashMap::new()),
             premise_pick: None,
             reader_seen: false,
@@ -1604,6 +1670,7 @@ impl App {
             explain_endpoint: None,
             explain_model: None,
             explain_key: String::new(),
+            explain_key_for: None,
             explainer_error: String::new(),
             explainer_pending: None,
             explainer_before: None,
@@ -1612,6 +1679,15 @@ impl App {
             explain_request: None,
             explain_serial: 0,
             explain_cache: explainer::Cache::default(),
+            explain_models: Vec::new(),
+            explain_models_for: String::new(),
+            explain_models_loading: false,
+            explain_models_note: String::new(),
+            explain_models_flight: None,
+            explain_models_filter: String::new(),
+            explain_models_drawn: Vec::new(),
+            explain_models_scope: explainer::ModelScope::Free,
+            explain_models_limit: FIRST_MODELS,
         }
     }
 
@@ -1739,8 +1815,11 @@ impl App {
     }
 
     pub(crate) fn leave(&mut self) {
+        self.qpanel = None;
         self.cancel();
         self.cancel_aid();
+        // The library and settings keep their header.
+        self.full = false;
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
@@ -1885,12 +1964,16 @@ impl App {
                 self.toast = None;
             }
         }
-        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some());
-        if want.0 != self.told.0 {
+        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some(), self.full);
+        let retell = std::mem::take(&mut self.retell);
+        if retell || want.0 != self.told.0 {
             self.asks.push(Ask::Dark(want.0));
         }
-        if want.1 != self.told.1 {
+        if retell || want.1 != self.told.1 {
             self.asks.push(Ask::Awake(want.1));
+        }
+        if retell || want.2 != self.told.2 {
+            self.asks.push(Ask::Full(want.2));
         }
         self.told = want;
         if self.playing.is_some() {
@@ -2595,6 +2678,7 @@ impl App {
             // A flight the shell never answers ends at its deadline, so the
             // app wakes for it even though nothing moves meanwhile.
             self.explain_flight.as_ref().map(|f| f.deadline),
+            self.explain_models_flight.as_ref().map(|f| f.3),
         ]
         .into_iter()
         .flatten()
@@ -2612,7 +2696,10 @@ impl App {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
             Screen::Progress => self.draw_progress(),
-            Screen::Note(_) => self.draw_note(),
+            Screen::Note(_) => {
+                self.draw_note();
+                self.draw_question_panel();
+            }
         }
         self.draw_menu();
         self.draw_dialog();
@@ -2643,6 +2730,43 @@ impl App {
         }
     }
 
+    /// A shell has a new surface or window (an Android activity made again,
+    /// a desktop window opened). It starts out not knowing dark, awake or
+    /// full screen, so the next frame says all three again.
+    pub fn shell_attached(&mut self) {
+        self.retell = true;
+        self.dirty = true;
+    }
+
+    /// The shell's window entered or left full screen by itself (the
+    /// system's own control), so the app follows instead of asking again.
+    pub fn shell_full(&mut self, on: bool) {
+        // An ask still on its way is not a change by the system.
+        if self.retell || self.told.2 != self.full {
+            return;
+        }
+        if on != self.full {
+            self.set_full(on);
+        }
+        self.told.2 = on;
+    }
+
+    /// F11 on a desktop: full screen on or off, in a note.
+    pub fn toggle_full(&mut self) {
+        if self.note().is_some() {
+            self.set_full(!self.full);
+        }
+    }
+
+    /// Gives the page the whole window, or brings the header and the
+    /// system's bars back.
+    pub(crate) fn set_full(&mut self, on: bool) {
+        (self.full, self.panel, self.menu) = (on, false, None);
+        self.chrome.go(1.0, self.now, 0.2);
+        self.ink_stale = true;
+        self.dirty = true;
+    }
+
     /// The tablet went into dark mode, or came out of it.
     pub fn set_night(&mut self, on: bool) {
         self.night = on;
@@ -2653,7 +2777,8 @@ impl App {
     fn draw_press(&mut self) {
         let Some((_, h, x, y, _)) = self.pressed else { return };
         // Notes in the grid pop out instead.
-        if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
+        // A tip on the page follows the finger instead of greying under it.
+        if matches!(h, Hit::Chrome | Hit::Dismiss | Hit::Line(..) | Hit::Hue | Hit::Shade | Hit::Weight | Hit::LiveTipCard(..) | Hit::LiveTipGhost(..)) || matches!(h, Hit::Card(_)) && self.shelf.view == View::Grid {
             return;
         }
         if let Some((Area::Box(r), _)) = self.hits.iter().rev().find(|(a, _)| a.has(x, y)) {
@@ -2800,6 +2925,8 @@ impl App {
                 });
                 if self.tip_drag.is_some_and(|td| td.id == p.id) {
                     self.tip_drag = None;
+                    self.tip_pull = 0.0;
+                    self.dirty = true;
                 }
                 if dragged_tip {
                     self.pressed = None;
@@ -2853,6 +2980,7 @@ impl App {
                 }
                 if self.tip_drag.is_some_and(|td| td.id == p.id) {
                     self.tip_drag = None;
+                    self.tip_pull = 0.0;
                 }
                 if let Some(pos) = self.touches.down.iter().position(|d| d.0 == p.id) {
                     self.touches.down.remove(pos);
@@ -2933,6 +3061,7 @@ impl App {
                         .as_ref()
                         .filter(|t| t.q == q && t.line == l && self.hint_open.to == 1.0)
                         .map(|t| t.reveal);
+                    self.tip_pull = 0.0;
                     self.tip_drag = Some(TipDrag {
                         id: p.id,
                         q,
@@ -3325,6 +3454,14 @@ impl App {
             Hit::QuestionRoom(q) => {
                 self.add_room(q, crate::room::ROOM_STEP);
             }
+            Hit::QuestionPanel(q) => self.open_question_panel(q),
+            Hit::QuestionPanelClose => self.close_question_panel(),
+            Hit::QuestionPanelShow => {
+                if let Some(p) = &mut self.qpanel {
+                    p.shown = true;
+                    self.dirty = true;
+                }
+            }
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -3349,21 +3486,24 @@ impl App {
                 }
             }
             Hit::LiveStep(q, l) => {
-                if self.live_tip.as_ref().is_some_and(|t| t.q == q && t.line == l) && self.hint_open.to == 1.0 {
+                // On a wrong step a tap shows one more level, then closes.
+                let open = self.live_tip.as_ref().filter(|t| t.q == q && t.line == l && self.hint_open.to == 1.0);
+                let wrong = self.note().is_some_and(|n| n.lines(q).get(l).is_some_and(|line| line.state == State::Wrong));
+                if wrong && open.is_some_and(|t| Self::next_tip_level(t) > t.reveal) {
+                    self.advance_live_tip(q, l);
+                } else if open.is_some() {
                     self.dismiss_live_tip(q, l);
                 } else {
                     self.open_live_tip(q, l);
-                }
-            }
-            Hit::LiveTipGhost(q, l) => {
-                if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == q && t.line == l) {
-                    if tip.reveal < TipReveal::Answer {
-                        tip.reveal = TipReveal::Answer;
-                        self.dirty = true;
+                    // A wrong step with a fix says nothing at rest, so the
+                    // tap that opens it shows the fix straight away.
+                    if wrong {
+                        self.advance_live_tip(q, l);
                     }
                 }
             }
-            Hit::LiveTipCard(_, _) => {}
+            // A tap shows one more level, the same as a pull down.
+            Hit::LiveTipGhost(q, l) | Hit::LiveTipCard(q, l) => self.advance_live_tip(q, l),
             Hit::Word(k, para) => {
                 if self.typing.is_some() {
                     self.stop_typing(true);
@@ -3403,6 +3543,7 @@ impl App {
             Hit::ExplainOnline => self.open_explain_consent(),
             Hit::ExplainSend => self.send_explanation(),
             Hit::ExplainCancel => self.cancel_explanation(),
+            Hit::Full => self.set_full(!self.full),
             Hit::ReadMode => {
                 self.reading ^= true;
                 self.selection = None;
@@ -3958,10 +4099,22 @@ impl App {
         self.typing.is_some()
     }
 
+    /// Escape from a hardware keyboard. Returns true when it dismissed something.
+    pub fn escape(&mut self) -> bool {
+        if self.pad.is_none() && self.typing.is_none() && self.qpanel.is_none() {
+            return false;
+        }
+        self.key('\u{1b}');
+        true
+    }
+
     /// A key from any keyboard. Backspace is '\u{8}', Escape '\u{1b}'.
     pub fn key(&mut self, c: char) {
         if self.pad.is_some() {
             return self.pad_key(c);
+        }
+        if c == '\u{1b}' && self.typing.is_none() && self.qpanel.is_some() {
+            return self.close_question_panel();
         }
         let Some(t) = &mut self.typing else { return };
         self.dirty = true;
@@ -4049,9 +4202,24 @@ impl App {
                 let color = BLOCKS[self.shelf.folders.len() % BLOCKS.len()];
                 self.shelf.folders.push(Folder { id, name: text, color, parent });
             }
-            Field::ExplainerEndpoint if keep => self.explain_endpoint = Some(text),
+            Field::ExplainerEndpoint if keep => {
+                self.explain_endpoint = Some(text);
+                // A key typed while no address was set belongs to the first
+                // address given after it.
+                if !self.explain_key.is_empty() && self.explain_key_for.is_none() {
+                    self.explain_key_for = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
+                }
+            }
             Field::ExplainerModel if keep => self.explain_model = Some(text),
-            Field::ExplainerKey if keep => self.explain_key = text,
+            Field::ExplainerModelFilter if keep => {
+                self.explain_models_filter = text;
+                self.explain_models_limit = FIRST_MODELS;
+                self.dirty = true;
+            }
+            Field::ExplainerKey if keep => {
+                self.explain_key = text;
+                self.explain_key_for = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
+            }
             Field::Search if !keep => self.search.clear(),
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
@@ -4611,6 +4779,8 @@ impl App {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
             self.look_at(None);
+        } else if self.full {
+            self.set_full(false);
         } else if self.screen != Screen::Library {
             self.leave_for_home();
         } else if self.drawer && self.drawer_over() {
@@ -4738,7 +4908,7 @@ impl App {
         // Adaptively attach an already-cached AI explanation (zero network call).
         let cached_explain = self
             .explain_context_for(i, q, l)
-            .filter(|_| self.explainer.has_key())
+            .filter(|_| self.explainer.can_send())
             .and_then(|ctx| self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).map(str::to_string))
             .map(ExplainUi::Done);
         self.hint = None;
@@ -4750,6 +4920,7 @@ impl App {
             bottom: line.bottom,
             x,
             w,
+            size: line.bottom - line.top,
             message: fb.message,
             answer: fb.answer,
             wrong_text: fb.wrong_text,
@@ -4762,6 +4933,51 @@ impl App {
         });
         self.hint_open = Ease::at(0.0);
         self.hint_open.go(1.0, self.now, 0.32);
+    }
+
+    /// The level a tip shows next: the corrected step, then the answer. A
+    /// tip with no corrected step but an answer goes straight to it.
+    pub(crate) fn next_tip_level(tip: &LiveTip) -> TipReveal {
+        let has_answer = Self::tip_has_distinct_answer(tip);
+        match tip.reveal {
+            TipReveal::Issue if tip.ghost_text.is_some() => TipReveal::Equation,
+            TipReveal::Issue | TipReveal::Equation if has_answer => TipReveal::Answer,
+            r => r,
+        }
+    }
+
+    /// Whether a tip's answer says more than its corrected step does.
+    pub(crate) fn tip_has_distinct_answer(tip: &LiveTip) -> bool {
+        let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        // Under a corrected step only `final_answer` is drawn as a row, so
+        // only it makes a further level there; with no step the short
+        // answer shows as words.
+        let answer = match tip.ghost_text {
+            Some(_) => tip.final_answer.as_deref(),
+            None => tip.final_answer.as_deref().or(tip.answer.as_deref()),
+        }
+        .filter(|a| !a.trim().is_empty());
+        match (tip.ghost_text.as_deref(), answer) {
+            (Some(eq), Some(ans)) => norm(eq) != norm(ans),
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// How far the open tip is being pulled right now (0 when no finger is).
+    pub(crate) fn tip_pulling(&self) -> f32 {
+        if self.tip_drag.is_some() { self.tip_pull } else { 0.0 }
+    }
+
+    /// Shows one more level of an open tip, if it has one.
+    fn advance_live_tip(&mut self, q: usize, l: usize) {
+        if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == q && t.line == l) {
+            let next = Self::next_tip_level(tip);
+            if next > tip.reveal {
+                tip.reveal = next;
+                self.dirty = true;
+            }
+        }
     }
 
     /// Closes an open live tip and records its dismissal so adaptive auto-open
@@ -4800,6 +5016,8 @@ impl App {
         let dy = p.y - td.start_y;
         const DRAG_UP_CLOSE: f32 = -22.0;
         const DRAG_DOWN_EXPAND: f32 = 26.0;
+        // How far a finger may wobble and still tap.
+        const SLOP: f32 = 12.0;
         if dy <= DRAG_UP_CLOSE && td.start_reveal.is_some() {
             td.moved = true;
             td.closed = true;
@@ -4814,37 +5032,45 @@ impl App {
             td.advanced = true;
             self.pressed = None;
             self.held = None;
-            let next = match td.start_reveal {
-                None => {
-                    self.open_live_tip(td.q, td.line);
-                    TipReveal::Equation
-                }
-                Some(TipReveal::Issue) => TipReveal::Equation,
-                Some(TipReveal::Equation) => TipReveal::Answer,
-                Some(TipReveal::Answer) => TipReveal::Answer,
-            };
-            if let Some(tip) = self.live_tip.as_mut().filter(|t| t.q == td.q && t.line == td.line) {
-                let target = if next == TipReveal::Equation
-                    && tip.ghost_text.is_none()
-                    && (tip.final_answer.is_some() || tip.answer.is_some())
-                {
-                    TipReveal::Answer
-                } else {
-                    next
-                };
-                if target > tip.reveal {
-                    tip.reveal = target;
-                    self.dirty = true;
-                }
+            if td.start_reveal.is_none() {
+                self.open_live_tip(td.q, td.line);
             }
+            self.advance_live_tip(td.q, td.line);
+            self.tip_pull = 0.0;
             td.start_y = p.y;
             self.tip_drag = Some(td);
             return true;
         }
+        // Until a level is reached, the tip follows the finger: the next
+        // level shows through on the way down, the tip fades on the way up.
+        // Past a small slop it is a pull, not a tap, so letting go short of
+        // a level leaves the tip as it was.
+        let open = td.start_reveal.is_some() && !td.advanced;
+        // The slop matches a finger tap's usual wobble, so a slightly shaky
+        // tap still shows the next level or closes the tip.
+        if open && dy.abs() > SLOP && !td.moved {
+            td.moved = true;
+            self.pressed = None;
+            self.tip_drag = Some(td);
+        }
+        // Nothing moves under the finger until it is a pull, so a release
+        // inside the slop is a plain tap on an unchanged tip.
+        let pull = if open && td.moved {
+            // Measured from the slop's edge, so the tip starts to move from
+            // where it stood instead of jumping.
+            let past = (dy.abs() - SLOP).max(0.0).copysign(dy);
+            (past / if dy < 0.0 { -(DRAG_UP_CLOSE + SLOP) } else { DRAG_DOWN_EXPAND - SLOP }).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        if (pull - self.tip_pull).abs() > 0.02 {
+            self.tip_pull = pull;
+            self.dirty = true;
+        }
         // Consume vertical drag motion inside an open tip card/equation row so
         // dragging up to close or down to expand never scrolls the canvas
         // underneath even after `self.pressed` clears at 18px.
-        td.moved || (td.start_reveal.is_some() && td.from_card)
+        td.moved || (open && dy.abs() > 6.0) || (td.start_reveal.is_some() && td.from_card)
     }
 
     /// Adaptively opens the local wrong-step explanation for the newest
@@ -4907,7 +5133,27 @@ impl App {
         self.explainer_error.clear();
         self.explainer_pending = None;
         self.explainer_before = None;
+        self.clear_explainer_models();
         self.dirty = true;
+    }
+
+    fn clear_explainer_models(&mut self) {
+        self.explain_models.clear();
+        self.explain_models_for.clear();
+        self.explain_models_note.clear();
+        // A list still queued never reaches the shell. One the shell already
+        // took stays, and the button keeps saying Loading, until it answers
+        // or its deadline passes; its reply is dropped if the address has
+        // changed.
+        let queued = self.explain_request.as_ref().map(|r| r.id);
+        if self.explain_models_flight.as_ref().is_some_and(|f| Some(f.0) == queued) {
+            self.explain_request = None;
+            self.explain_models_flight = None;
+        }
+        self.explain_models_loading = self.explain_models_flight.is_some();
+        self.explain_models_filter.clear();
+        self.explain_models_scope = explainer::ModelScope::Free;
+        self.explain_models_limit = FIRST_MODELS;
     }
 
     /// Turning online explaining off in fact: forget every cached answer,
@@ -4920,7 +5166,15 @@ impl App {
         self.explain_cache.clear();
         self.explainer_gen += 1;
         self.explain_flight = None;
-        self.explain_request = None;
+        // A model list still queued here never reaches the shell, so it is
+        // retired with the request. One the shell already took stays: its
+        // reply is still wanted while the same address is shown, and the
+        // shell stays busy with it until it answers or its deadline passes.
+        let queued = self.explain_request.take().map(|r| r.id);
+        if queued.is_some() && self.explain_models_flight.as_ref().map(|f| f.0) == queued {
+            self.explain_models_flight = None;
+            self.explain_models_loading = false;
+        }
         if let Some(tip) = &mut self.live_tip {
             tip.explain = None;
         }
@@ -4968,18 +5222,217 @@ impl App {
     /// a saved key there.
     pub(crate) fn pick_explainer_preset(&mut self, k: u8) {
         let Some(p) = explainer::FREE_PRESETS.get(k as usize) else { return };
-        self.explain_endpoint = Some(p.base_url.to_string());
-        self.explain_model = Some(p.model.to_string());
+        if self.explainer_preset_shown() == Some(k as usize) {
+            // Already shown: keep whatever model was picked for it.
+            return;
+        }
+        // A key typed on one provider's pane is that provider's; it never
+        // follows the writer to another pane, where Save would send it.
+        self.explain_key.clear();
+        if self.explain_models_for != p.base_url {
+            self.clear_explainer_models();
+        }
+        if self.explainer.base_url.trim().trim_end_matches('/') == p.base_url && self.explainer.configured() {
+            // Back to the saved provider: show what is saved, model included.
+            self.explain_endpoint = None;
+            self.explain_model = None;
+        } else {
+            self.explain_endpoint = Some(p.base_url.to_string());
+            self.explain_model = Some(p.model.to_string());
+        }
         self.explainer_error.clear();
-        self.say(&format!("{} filled in. Add your free key from {}, then save.", p.name, p.name));
+        self.say(p.note);
         self.dirty = true;
     }
 
-    /// The free preset the shown address and model match, if any.
+    /// The active base URL shown on the AI page (unsaved draft or saved).
+    pub(crate) fn explain_shown_base(&self) -> &str {
+        self.explain_endpoint
+            .as_deref()
+            .unwrap_or(&self.explainer.base_url)
+            .trim()
+            .trim_end_matches('/')
+    }
+
+    /// The free preset whose base URL matches the shown address, if any.
     pub(crate) fn explainer_preset_shown(&self) -> Option<usize> {
-        let base = self.explain_endpoint.as_deref().unwrap_or(&self.explainer.base_url).trim().trim_end_matches('/');
-        let model = self.explain_model.as_deref().unwrap_or(&self.explainer.model).trim();
-        explainer::FREE_PRESETS.iter().position(|p| p.base_url == base && p.model == model)
+        let base = self.explain_shown_base();
+        explainer::FREE_PRESETS.iter().position(|p| p.base_url == base)
+    }
+
+    /// The models offered as tappable chips: live catalog results when fetched
+    /// for the current endpoint, otherwise the active preset's curated list.
+    pub(crate) fn explainer_model_choices(&self) -> (Vec<String>, bool) {
+        let base = self.explain_shown_base();
+        if !self.explain_models.is_empty() && self.explain_models_for == base {
+            return (self.explain_models.clone(), true);
+        }
+        if let Some(p) = explainer::preset_for_url(base) {
+            return (p.suggested_models.iter().map(|s| (*s).to_string()).collect(), false);
+        }
+        (Vec::new(), false)
+    }
+
+    /// Parsed entries for the active model list, mirroring `explainer_model_choices`.
+    pub(crate) fn explainer_model_entries(&self) -> (Vec<explainer::ModelEntry>, bool) {
+        let (choices, is_live) = self.explainer_model_choices();
+        let entries = choices
+            .into_iter()
+            .map(|slug| explainer::parse_model_entry(&slug))
+            .collect();
+        (entries, is_live)
+    }
+
+    /// Deterministic tab list for the Models card (`0 = Free`, `1 = All`,
+    /// `2.. = top sub-providers`). Used by both `draw_explainer_models` and
+    /// `pick_explainer_model_tab` so indices always agree.
+    pub(crate) fn explainer_model_tabs(&self, entries: &[explainer::ModelEntry]) -> Vec<(explainer::ModelScope, String, usize)> {
+        let free_count = entries
+            .iter()
+            .filter(|e| e.tier != explainer::ModelTier::Standard && !e.is_variant_noise)
+            .count();
+        let mut tabs = Vec::new();
+        if free_count > 0 {
+            tabs.push((explainer::ModelScope::Free, format!("Auto & Free ({free_count})"), free_count));
+        }
+        tabs.push((explainer::ModelScope::All, format!("All ({})", entries.len()), entries.len()));
+        let include_std = free_count == 0 || matches!(self.explain_models_scope, explainer::ModelScope::All);
+        for (name, count) in explainer::model_sub_providers(entries, include_std).into_iter().take(8) {
+            if name == "Auto" && free_count > 0 && !matches!(self.explain_models_scope, explainer::ModelScope::SubProvider(ref s) if s == "Auto") {
+                continue;
+            }
+            tabs.push((explainer::ModelScope::SubProvider(name.clone()), format!("{name} ({count})"), count));
+        }
+        if let explainer::ModelScope::SubProvider(ref active) = self.explain_models_scope {
+            if !tabs.iter().any(|(s, _, _)| s == &self.explain_models_scope) {
+                let count = entries.iter().filter(|e| e.sub_provider == *active).count();
+                tabs.push((self.explain_models_scope.clone(), format!("{active} ({count})"), count));
+            }
+        }
+        tabs
+    }
+
+    pub(crate) fn pick_explainer_model_tab(&mut self, index: u16) {
+        let (entries, _) = self.explainer_model_entries();
+        let tabs = self.explainer_model_tabs(&entries);
+        let Some((scope, _, _)) = tabs.get(index as usize) else { return };
+        self.explain_models_scope = scope.clone();
+        self.explain_models_limit = FIRST_MODELS;
+        self.dirty = true;
+    }
+
+    pub(crate) fn clear_explainer_model_filter(&mut self) {
+        self.explain_models_filter.clear();
+        self.explain_models_limit = FIRST_MODELS;
+        self.dirty = true;
+    }
+
+    /// Select one model chip from the displayed list.
+    pub(crate) fn pick_explainer_model(&mut self, index: u16) {
+        let (choices, _) = self.explainer_model_choices();
+        // Pick from the list the row was drawn from; a list that changed
+        // since then has no row for this tap.
+        if !self.explain_models_drawn.is_empty() && self.explain_models_drawn != choices {
+            return;
+        }
+        let Some(model) = choices.get(index as usize) else { return };
+        self.explain_model = Some(model.clone());
+        self.explainer_error.clear();
+        self.say(&format!("Model set to {model}. Tap Save to keep it."));
+        self.dirty = true;
+    }
+
+    /// Queue a `GET {base}/models` catalog request through the shell's
+    /// existing explainer transport. Always uses `key_optional: true` so
+    /// public catalogs (Kilo, OpenRouter) load even before entering a key,
+    /// and carries the saved key only to the saved provider's own origin,
+    /// and never while a save is still on its way.
+    pub(crate) fn request_explainer_models(&mut self) {
+        if self.explain_request.is_some()
+            || self.explain_flight.is_some()
+            || self.explain_models_flight.is_some()
+        {
+            self.say("Wait for the current request to finish.");
+            return;
+        }
+        // Until a save is confirmed the shell may hold either key, so a list
+        // would have to go without one and could fail for that alone.
+        if self.explainer_pending.is_some() {
+            self.say("Wait for the explainer settings to save");
+            return;
+        }
+        let base = self.explain_shown_base().to_string();
+        let endpoint = match explainer::parse_endpoint(&base) {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                self.explainer_error = message.clone();
+                self.say(&message);
+                return;
+            }
+        };
+        let url = endpoint.models_url();
+        // The saved key goes only to the saved provider's own origin. A
+        // provider being browsed, or an address only typed, gets no key.
+        let saved_origin = explainer::parse_endpoint(&self.explainer.base_url).ok().map(|e| e.origin());
+        let with_key = saved_origin.is_some_and(|o| o == endpoint.origin()) && (self.explainer.key_saved || self.explainer.key_from_environment);
+        self.explain_serial += 1;
+        let id = self.explain_serial;
+        self.explain_models_loading = true;
+        self.explain_models_note.clear();
+        let deadline = self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
+        self.explain_models_flight = Some((id, base, self.explainer_gen, deadline, with_key));
+        self.explain_request = Some(ExplainerRequest::catalog(id, url, with_key));
+        self.dirty = true;
+    }
+
+    fn finish_models(&mut self, id: u64, reply: ExplainerReply) -> bool {
+        let Some((fid, base, generation, deadline, sent_key)) = self.explain_models_flight.take() else {
+            return false;
+        };
+        if fid != id {
+            self.explain_models_flight = Some((fid, base, generation, deadline, sent_key));
+            return false;
+        }
+        self.explain_models_loading = false;
+        // A list for an address no longer shown is dropped: switching
+        // providers or typing an address keeps the generation, so the
+        // address alone decides.
+        if self.explain_shown_base() != base {
+            return false;
+        }
+        match explainer::parse_models_reply(&reply) {
+            Ok(models) => {
+                let count = models.len();
+                let free_count = models
+                    .iter()
+                    .map(|id| explainer::parse_model_entry(id))
+                    .filter(|e| e.tier != explainer::ModelTier::Standard && !e.is_variant_noise)
+                    .count();
+                self.explain_models_for = base;
+                self.explain_models = models;
+                self.explain_models_filter.clear();
+                self.explain_models_scope = if free_count > 0 {
+                    explainer::ModelScope::Free
+                } else {
+                    explainer::ModelScope::All
+                };
+                self.explain_models_note = if free_count > 0 {
+                    format!("{count} models · {free_count} free & auto · grouped by provider")
+                } else {
+                    format!("{count} models · grouped by provider")
+                };
+            }
+            // A list for a provider that is not the saved one went out with
+            // no key, so a refusal says nothing about the key typed here.
+            Err(explainer::ExplainerError::Unauthorized) if !sent_key => {
+                self.explain_models_note = "This provider lists its models only with a key. Save its key, then load them.".into();
+            }
+            Err(err) => {
+                self.explain_models_note = err.message();
+            }
+        }
+        self.dirty = true;
+        true
     }
 
     pub(crate) fn explain_endpoint_word(&self) -> String {
@@ -4987,15 +5440,6 @@ impl App {
             Some(text) => text.clone(),
             None if self.explainer.base_url.is_empty() => "Not set".into(),
             None => self.explainer.base_url.clone(),
-        }
-    }
-
-    /// What the AI page shows for the model field.
-    pub(crate) fn explain_model_word(&self) -> String {
-        match &self.explain_model {
-            Some(text) => text.clone(),
-            None if self.explainer.model.is_empty() => "Not set".into(),
-            None => self.explainer.model.clone(),
         }
     }
 
@@ -5007,11 +5451,40 @@ impl App {
             "Typed - not saved yet".into()
         } else if self.explainer.key_from_environment {
             "from environment".into()
-        } else if self.explainer.key_saved {
+        } else if self.explainer.key_saved && self.explainer_key_follows() {
             "Saved".into()
+        } else if explainer::key_optional_for_url(self.explain_shown_base()) {
+            "Optional - works without one".into()
         } else {
-            "Not saved".into()
+            "Needed - tap to add".into()
         }
+    }
+
+    /// Whether Remove key on the pane shown removes the saved key: it is
+    /// that provider's own pane, or the saved address no longer parses and
+    /// so belongs to no pane.
+    pub(crate) fn explainer_key_owned(&self) -> bool {
+        self.explainer.key_saved && (self.explainer_key_follows() || self.explainer.origin().is_none())
+    }
+
+    /// Whether the saved key belongs to the address shown. Saving a new
+    /// origin drops the key, so another provider's draft never claims it.
+    pub(crate) fn explainer_key_follows(&self) -> bool {
+        let shown = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
+        shown.is_some() && shown == self.explainer.origin()
+    }
+
+    /// Whether the AI page shows anything Save would change.
+    pub(crate) fn explainer_draft_changed(&self) -> bool {
+        let base = self.explain_endpoint.as_deref().is_some_and(|e| e.trim().trim_end_matches('/') != self.explainer.base_url.trim().trim_end_matches('/'));
+        let model = self.explain_model.as_deref().is_some_and(|m| m.trim() != self.explainer.model.trim());
+        base || model || !self.explain_key.is_empty()
+    }
+
+    /// Show more of the loaded model list.
+    pub(crate) fn more_explainer_models(&mut self) {
+        self.explain_models_limit += MORE_MODELS;
+        self.dirty = true;
     }
 
     /// Save the AI-page explainer fields. Validation failures stay on the
@@ -5044,7 +5517,14 @@ impl App {
                 return;
             }
         };
+        let mut dropped_key = false;
         let new_key = if self.explain_key.trim().is_empty() {
+            None
+        } else if self.explain_key_for.as_deref() != Some(endpoint.origin().as_str()) {
+            // The key was typed for another address than the one saved now:
+            // it is never stored for (or sent to) this one. The address and
+            // model still save; the key has to be typed again here.
+            dropped_key = true;
             None
         } else {
             match explainer::validate_key(&self.explain_key) {
@@ -5066,6 +5546,17 @@ impl App {
         // configured address.
         let origin_changed = self.explainer.origin() != Some(endpoint.origin());
         let remove_key = origin_changed && self.explainer.key_saved;
+        // Moving to a new address takes the saved key out of the store. With
+        // the typed key dropped, that would leave no key anywhere for an
+        // address that needs one, so the save waits, keeping everything as
+        // it was, until the key is typed for the new address.
+        if dropped_key && remove_key && !explainer::key_optional_for_url(&endpoint_raw) {
+            let message = "The key you typed was for another address. Type it again for this one, or clear the key to save without one.".to_string();
+            self.explainer_error = message.clone();
+            self.say(&message);
+            self.dirty = true;
+            return;
+        }
         // Keep the old settings until the shell confirms the new ones
         // persisted, and forget cached answers when the destination (the
         // full address or the model) actually changes.
@@ -5077,6 +5568,9 @@ impl App {
         }
         self.explainer.base_url = endpoint_raw.trim().to_string();
         self.explainer.model = model;
+        if self.explain_models_for != self.explainer.base_url.trim_end_matches('/') {
+            self.clear_explainer_models();
+        }
         self.explainer_pending = Some(if new_key.is_some() {
             ExplainerPending::Stored
         } else if remove_key {
@@ -5095,10 +5589,27 @@ impl App {
             key: new_key,
             remove_key,
         }));
+        if dropped_key {
+            let message = if explainer::key_optional_for_url(&self.explainer.base_url) {
+                "The key you typed was for another address, so it wasn't saved."
+            } else {
+                "The key you typed was for another address, so it wasn't saved. Type it again for this one."
+            }
+            .to_string();
+            self.explainer_error = message.clone();
+            self.say(&message);
+        }
         self.dirty = true;
     }
 
     pub(crate) fn remove_explainer_key(&mut self) {
+        // On a pane the saved key does not belong to, the button only
+        // throws away a key typed there.
+        if !self.explainer_key_owned() {
+            self.explain_key.clear();
+            self.dirty = true;
+            return;
+        }
         if self.explainer_pending.is_some() {
             self.say("Wait for the explainer settings to save");
             return;
@@ -5196,7 +5707,7 @@ impl App {
         // is only ever for the same destination the writer consented to
         // send that exact text to; with no key there is no hit at all and
         // the consent card (which then refuses to send) shows instead.
-        if self.explainer.has_key() {
+        if self.explainer.can_send() {
             if let Some(text) = self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)) {
                 let text = text.to_string();
                 if let Some(tip) = &mut self.live_tip {
@@ -5253,7 +5764,7 @@ impl App {
             self.say("Wait for the explainer settings to save");
             return refuse(self, None);
         }
-        if !self.explainer.has_key() {
+        if !self.explainer.can_send() {
             return refuse(self, Some(ExplainUi::Failed(ExplainerError::NoKey)));
         }
         let Some(now) = self.explain_context_for(i, q, l) else {
@@ -5271,6 +5782,13 @@ impl App {
             let text = text.to_string();
             return refuse(self, Some(ExplainUi::Done(text)));
         }
+        // The shell makes one call at a time; an explanation queued behind a
+        // model list would spend its own time budget waiting. The card
+        // stays up, so Send works once the list is in.
+        if self.explain_models_flight.is_some() {
+            self.say("Wait for the model list to load");
+            return;
+        }
         let note = self.notes[i].id;
         self.explain_serial += 1;
         let id = self.explain_serial;
@@ -5284,12 +5802,12 @@ impl App {
             generation: self.explainer_gen,
             deadline: self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS,
         });
-        self.explain_request = Some(ExplainerRequest {
+        self.explain_request = Some(ExplainerRequest::completion(
             id,
-            url: built.url,
-            body: built.body,
-            timeout_secs: explainer::TIMEOUT_SECS,
-        });
+            built.url,
+            built.body,
+            self.explainer.key_optional(),
+        ));
         refuse(self, Some(ExplainUi::Waiting { host, fingerprint }));
     }
 
@@ -5310,6 +5828,15 @@ impl App {
     /// message, when the shell never answered. Runs from `frame`, which
     /// `wake` schedules at the deadline, so the app still goes idle after.
     fn expire_explain_flight(&mut self) {
+        if let Some((id, _, _, deadline, _)) = &self.explain_models_flight {
+            if self.now >= *deadline {
+                let id = *id;
+                if self.explain_request.as_ref().is_some_and(|r| r.id == id) {
+                    self.explain_request = None;
+                }
+                self.finish_models(id, ExplainerReply::failed(explainer::Transport::Timeout));
+            }
+        }
         let expired = matches!(&self.explain_flight, Some(f) if self.now >= f.deadline);
         if !expired {
             return;
@@ -5337,8 +5864,18 @@ impl App {
     pub fn pump_explainer(&mut self, sink: &dyn ExplainerSink) {
         let Some(request) = self.explain_request.take() else { return };
         let id = request.id;
+        // A model list's time starts when the shell takes it, not when it
+        // was queued here.
+        let deadline = self.now + explainer::TIMEOUT_SECS as f64 + explainer::EXPIRY_SLACK_SECS;
+        if let Some(flight) = self.explain_models_flight.as_mut().filter(|f| f.0 == id) {
+            flight.3 = deadline;
+        }
         if !sink.send(request) {
-            self.finish_explainer(id, ExplainerReply::failed(explainer::Transport::Offline));
+            if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
+                self.finish_models(id, ExplainerReply::failed(explainer::Transport::Offline));
+            } else {
+                self.finish_explainer(id, ExplainerReply::failed(explainer::Transport::Offline));
+            }
         }
     }
 
@@ -5347,6 +5884,9 @@ impl App {
     /// what was sent; anything else drops it silently. Returns whether the
     /// reply was used. Verdicts never change here.
     pub fn finish_explainer(&mut self, id: u64, reply: ExplainerReply) -> bool {
+        if self.explain_models_flight.as_ref().is_some_and(|f| f.0 == id) {
+            return self.finish_models(id, reply);
+        }
         let flight = match &self.explain_flight {
             Some(flight) if flight.id == id => self.explain_flight.take().expect("checked above"),
             _ => return false,
@@ -7395,6 +7935,11 @@ impl App {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
         } else if self.screen == Screen::Progress {
             self.progress_y = (self.progress_y - dy).clamp(0.0, (self.progress_tall - self.h).max(0.0));
+        } else if self.qpanel.is_some() && self.qpanel_rect.has(x, y) {
+            let most = self.qpanel_max;
+            if let Some(p) = &mut self.qpanel {
+                p.y = (p.y - dy).clamp(0.0, most);
+            }
         } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
@@ -7607,7 +8152,7 @@ impl App {
     /// it sends nothing; only the card's own Send does.
     fn step_explain_eligible(&self, i: usize, q: usize, l: usize) -> bool {
         let Some(ctx) = self.explain_context_for(i, q, l) else { return false };
-        if self.explainer.has_key() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
+        if self.explainer.can_send() && self.explain_cache.get(explainer::cache_key(&self.explainer, &ctx)).is_some() {
             return true;
         }
         explainer::build(&self.explainer, &ctx).is_ok()

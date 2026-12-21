@@ -90,7 +90,7 @@ pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
 
 /// Chooses the authentic KaTeX face for a laid-out math glyph, falling back to
 /// `Face::Regular` only when KaTeX has no glyph for `ch` (never a tofu box).
-fn math_face(fonts: &Text, ch: char, italic: bool) -> Face {
+pub(crate) fn math_face(fonts: &Text, ch: char, italic: bool) -> Face {
     if italic && fonts.has_glyph(Face::MathItalic, ch) {
         Face::MathItalic
     } else if fonts.has_glyph(Face::Math, ch) {
@@ -147,21 +147,6 @@ pub(crate) fn draw_span_highlight(
     style: SpanStyle,
 ) {
     draw_span_highlight_inner(layer, fonts, lay, em, x, baseline, style, false);
-}
-
-/// Like [`draw_span_highlight`], plus a crisp underline beneath every
-/// highlighted glyph/rule so thin wrong glyphs (`-`, `+`, `/`, `1`, small
-/// exponents) stand out directly.
-pub(crate) fn draw_wrong_row(
-    layer: &mut Layer,
-    fonts: &mut Text,
-    lay: &Layout,
-    em: f32,
-    x: f32,
-    baseline: f32,
-    style: SpanStyle,
-) {
-    draw_span_highlight_inner(layer, fonts, lay, em, x, baseline, style, true);
 }
 
 fn span_hits(highlight: Option<CharSpan>, span: CharSpan) -> bool {

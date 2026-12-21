@@ -34,6 +34,7 @@ pub mod print;
 pub mod progress;
 mod progress_view;
 pub mod concepts;
+mod question_panel;
 pub mod read;
 pub mod reader;
 #[cfg(feature = "onnx-reader")]

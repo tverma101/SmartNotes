@@ -25,8 +25,8 @@ SMARTNOTES_BUNDLE=1 ./android/build.sh
 `./scripts/cargo-fast` is the one entry point. It owns these defaults:
 
 - Target directory: `$HOME/.cache/smartnotes/target`. Set `SMARTNOTES_TARGET_DIR` or `CARGO_TARGET_DIR` to change it. Build two worktrees one at a time when they share a target.
-- Cargo jobs: the smaller of 8 and the available cores. Set `CARGO_BUILD_JOBS` to change it.
-- Compiler cache: `sccache`, when it is installed and no wrapper is already set. Set `SMARTNOTES_NO_SCCACHE=1` to turn it off.
+- Cargo jobs: the smaller of available cores and `4` on machines with ≤16 GiB RAM (`8` otherwise). Set `CARGO_BUILD_JOBS` to change it.
+- Compiler cache: respects a non-empty `rustc-wrapper` in `$CARGO_HOME/config.toml` (or legacy `config`) if present; otherwise uses `sccache` when installed. Set `SMARTNOTES_NO_SCCACHE=1` to skip auto-enabling `sccache`. When a wrapper is active and `CARGO_INCREMENTAL` is unset, `CARGO_INCREMENTAL=0` is exported so cache hits work.
 
 `android/build.sh` asks the wrapper for the target path, so `CARGO_TARGET_DIR` works for Android too.
 
@@ -136,15 +136,13 @@ env HOME="$COLD_HOME" USERPROFILE="$COLD_HOME" \
   ./scripts/cargo-fast test --workspace --locked
 ```
 
-## Dev and lane APKs
+## Dev APKs
 
-Builds with a non-production `SMARTNOTES_APP_ID` (such as
-`com.tverma101.smartnotes.lane1`) automatically stay visually distinct from the
-real SmartNotes app:
+Builds with a non-production `SMARTNOTES_APP_ID` automatically stay visually
+distinct from the real SmartNotes app:
 
-- The launcher label gets `Dev` in its name (`SmartNotes Dev L1` for `.lane1`,
-  or `SmartNotes Dev` for other non-production ids). Override it with
-  `SMARTNOTES_APP_LABEL`; lane ids reject labels that omit `Dev`.
+- The launcher label gets `Dev` in its name. Override it with
+  `SMARTNOTES_APP_LABEL`; test ids reject labels that omit `Dev`.
 - The launcher icon swaps to the blue `DEV` variant under `android/dev-res/`
   (overlaid onto a build-time copy so `android/res/` and production builds stay
   unchanged). Pass `SMARTNOTES_DEV_ICON=1` to preview it on the ordinary id.

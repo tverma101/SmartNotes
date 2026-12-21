@@ -47,6 +47,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     /** Turns the reader worker on or off, releasing its session when off. */
     static native void setReaderEnabled(boolean on);
     static native boolean back();
+    static native boolean escape();
     /** Going out of view. Waits until everything is on disk. */
     static native void save();
     static native void show();
@@ -72,9 +73,9 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static final int SHARE = 9, PRINT = 10, SHOT = 11, CAMERA = 12, BACKUP = 13, RESTORE = 14;
     static final int OWNER = 15, AWAKE = 16, DARK = 17;
     static final int EXPLAIN = 18, EXPLAIN_SAVE = 19;
-    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23;
+    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23, FULL = 24;
 
-    private static final int BACKSPACE = 8, ESCAPE = 27;
+    private static final int BACKSPACE = 8;
 
     private float density;
     private boolean typing, keyboard, literal;
@@ -242,6 +243,10 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public boolean onKeyDown(int code, KeyEvent e) {
+        if (code == KeyEvent.KEYCODE_ESCAPE) {
+            if (e.getRepeatCount() == 0 && escape()) return true;
+            return super.onKeyDown(code, e);
+        }
         if (!typing) return super.onKeyDown(code, e);
         switch (code) {
             case KeyEvent.KEYCODE_DEL:
@@ -250,9 +255,6 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
                 press('\n');
-                return true;
-            case KeyEvent.KEYCODE_ESCAPE:
-                key(ESCAPE);
                 return true;
             default:
                 int c = e.getUnicodeChar();
