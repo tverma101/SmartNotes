@@ -3,9 +3,12 @@ name: PR size
 # Labels each PR by size, the way T3 Code does (pingdotgg/t3code,
 # .github/workflows/pr-size.yml): changed lines outside tests, ignoring
 # whitespace, sorted into size:XS to size:XXL. It never fails a PR.
+#
+# It runs on pull_request with the gh CLI that the runner already has, so it
+# needs no extra action. Forks get a read-only token, so their PRs are skipped.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize]
 
 permissions:
@@ -19,70 +22,51 @@ concurrency:
 jobs:
   label:
     name: Label PR size
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: write
     steps:
-      # pull_request_target has a write token. The PR's commits are only
-      # fetched and diffed as git data here: never build, install or run them.
-      - name: Checkout base repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           filter: blob:none
-          sparse-checkout: .github
+
       - name: Sync PR size label
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { execFileSync } = require("node:child_process");
-
-            const number = context.payload.pull_request.number;
-            const baseSha = context.payload.pull_request.base.sha;
-            const headRef = `refs/remotes/pr-size/${number}`;
-            const sizes = ["size:XS", "size:S", "size:M", "size:L", "size:XL", "size:XXL"];
-            // T3 Code's thresholds, in changed lines.
-            const sizeFor = (lines) =>
-              lines < 10 ? "size:XS"
-              : lines < 30 ? "size:S"
-              : lines < 100 ? "size:M"
-              : lines < 500 ? "size:L"
-              : lines < 1000 ? "size:XL"
-              : "size:XXL";
-            const sum = (text) =>
-              text.split("\n").filter(Boolean).reduce((total, line) => {
-                const [a = "0", d = "0"] = line.split("\t");
-                return total + (a === "-" ? 0 : Number(a) || 0) + (d === "-" ? 0 : Number(d) || 0);
-              }, 0);
-            const git = (args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
-
-            try {
-              execFileSync("git", ["cat-file", "-e", `${baseSha}^{commit}`], { stdio: "ignore" });
-            } catch {
-              git(["fetch", "--no-tags", "--filter=blob:none", "origin", baseSha]);
-            }
-            git(["fetch", "--no-tags", "--filter=blob:none", "origin", `+refs/pull/${number}/head:${headRef}`]);
-
-            const diff = ["diff", "--numstat", "--ignore-all-space", "--ignore-blank-lines", `${baseSha}...${headRef}`];
-            const total = sum(git(diff));
-            const nonTest = sum(git([...diff, "--", ".", ":(glob,exclude)**/tests/**", ":(glob,exclude)**/test/**"]));
-            // A tests-only PR is sized by its test lines.
-            const lines = nonTest === 0 ? total : nonTest;
-            const next = sizeFor(lines);
-
-            const { owner, repo } = context.repo;
-            const { data: current } = await github.rest.issues.listLabelsOnIssue({ owner, repo, issue_number: number, per_page: 100 });
-            for (const label of current) {
-              if (!sizes.includes(label.name) || label.name === next) continue;
-              try {
-                await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name: label.name });
-              } catch (error) {
-                if (error.status !== 404) throw error;
-              }
-            }
-            if (!current.some((label) => label.name === next)) {
-              await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [next] });
-            }
-            core.info(`PR #${number}: ${nonTest} non-test lines, ${total - nonTest} test lines -> ${next}`);
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            || git fetch --no-tags --filter=blob:none origin "$BASE_SHA"
+          count() {
+            git diff --numstat --ignore-all-space --ignore-blank-lines \
+              "$BASE_SHA...$HEAD_SHA" "$@" \
+              | awk '{ a = ($1 == "-") ? 0 : $1; d = ($2 == "-") ? 0 : $2; s += a + d } END { print s + 0 }'
+          }
+          total=$(count)
+          nontest=$(count -- . ':(glob,exclude)**/tests/**' ':(glob,exclude)**/test/**')
+          # A tests-only PR is sized by its test lines.
+          lines=$nontest
+          if [ "$nontest" -eq 0 ]; then lines=$total; fi
+          # T3 Code's thresholds, in changed lines.
+          if   [ "$lines" -lt 10 ];   then next=size:XS
+          elif [ "$lines" -lt 30 ];   then next=size:S
+          elif [ "$lines" -lt 100 ];  then next=size:M
+          elif [ "$lines" -lt 500 ];  then next=size:L
+          elif [ "$lines" -lt 1000 ]; then next=size:XL
+          else                             next=size:XXL
+          fi
+          for old in $(gh api "repos/$REPO/issues/$NUMBER/labels" --jq '.[].name | select(startswith("size:"))'); do
+            if [ "$old" != "$next" ]; then
+              gh api -X DELETE "repos/$REPO/issues/$NUMBER/labels/$old" --silent
+            fi
+          done
+          gh api "repos/$REPO/issues/$NUMBER/labels" -f "labels[]=$next" --silent
+          echo "PR #$NUMBER: $nontest non-test lines, $((total - nontest)) test lines -> $next" | tee -a "$GITHUB_STEP_SUMMARY"
