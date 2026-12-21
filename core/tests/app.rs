@@ -15484,3 +15484,39 @@ fn undoing_reading_correction_drops_stale_verdict() {
     let after_redo = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
     assert!(matches!(after_redo.get(1), Some(LineState::Proven)), "expected Proven after redo re-read: {after_redo:?}");
 }
+
+#[test]
+fn a_moved_reading_correction_can_be_edited_then_cleared() {
+    let mut d = live_desk();
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    d.write("x=4");
+    d.app.key('\n');
+    let original = d.app.note().unwrap().corrections[0].clone();
+
+    // Move the intact second line sideways within its question using the lasso.
+    let c = d.app.scene.camera;
+    let at = |x, y| [c.x + c.zoom * x, c.y + c.zoom * y];
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[at(28.0, 158.0), at(255.0, 158.0), at(255.0, 201.0), at(28.0, 201.0), at(28.0, 160.0)]);
+    d.drag(Kind::Pen, at(145.0, 180.0), at(195.0, 180.0));
+    d.wait(0.3);
+
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.write("5");
+    d.app.key('\n');
+    let corrections = &d.app.note().unwrap().corrections;
+    assert_eq!(corrections.len(), 1, "editing the moved line replaces its statement");
+    assert_eq!(corrections[0].text, "x=5", "the moved line opens with its previous correction");
+    assert_eq!(corrections[0].key, original.key);
+    assert!(corrections[0].anchor[0] - original.anchor[0] > 1.0);
+
+    d.app.tap(Hit::LiveFix(0, 1));
+    for _ in "x=5".chars() {
+        d.app.key('\u{8}');
+    }
+    d.app.key('\n');
+    assert!(d.app.note().unwrap().corrections.is_empty(), "Clear cannot revive the old statement");
+}

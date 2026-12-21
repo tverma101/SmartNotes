@@ -135,7 +135,14 @@ impl Note {
     /// exactly between two matching lines binds to neither, so it
     /// never lands on the wrong line.
     pub fn resolve_corrections(&self, lines: &[(u64, [f32; 2])]) -> Vec<Option<String>> {
-        let mut out: Vec<Option<String>> = vec![None; lines.len()];
+        self.resolve_correction_indices(lines)
+            .into_iter()
+            .map(|index| index.map(|i| self.corrections[i].text.clone()))
+            .collect()
+    }
+
+    fn resolve_correction_indices(&self, lines: &[(u64, [f32; 2])]) -> Vec<Option<usize>> {
+        let mut out = vec![None; lines.len()];
         let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
         for (ci, c) in self.corrections.iter().enumerate() {
             if c.key == 0 || c.text.trim().is_empty() {
@@ -164,41 +171,30 @@ impl Note {
             }
         }
         let mut used_c = vec![false; self.corrections.len()];
-        let mut used_l = vec![false; lines.len()];
         for &(_, ci, li) in &pairs {
-            if ci >= tied.len() || tied[ci] || used_c[ci] || used_l[li] {
+            if ci >= tied.len() || tied[ci] || used_c[ci] || out[li].is_some() {
                 continue;
             }
             used_c[ci] = true;
-            used_l[li] = true;
-            out[li] = Some(self.corrections[ci].text.clone());
+            out[li] = Some(ci);
         }
         out
     }
 
-    /// Says what this line says, or takes the statement back when the
-    /// text is blank. A second statement on stroke-identical ink is
-    /// kept beside the first, told apart by where the line stands.
-    pub fn set_correction(&mut self, key: u64, anchor: [f32; 2], text: &str) {
-        let text = text.trim().to_string();
-        if key == 0 {
-            return;
-        }
-        if text.is_empty() {
-            if let Some(i) = self.correction_index(key, anchor) {
-                self.corrections.remove(i);
-            }
-            return;
-        }
-        if let Some(i) = self.correction_index(key, anchor) {
-            let near = (self.corrections[i].anchor[0] - anchor[0]).hypot(self.corrections[i].anchor[1] - anchor[1]) <= 1.0;
-            if near {
-                self.corrections[i].text = text;
-                self.corrections[i].anchor = anchor;
-                return;
+    /// Changes the assigned statement, or creates one for an unclaimed line.
+    fn set_correction(&mut self, assigned: Option<usize>, key: u64, anchor: [f32; 2], text: &str) {
+        match (assigned, text.is_empty()) {
+            (Some(i), true) => { self.corrections.remove(i); }
+            (None, true) => {}
+            (index, false) => {
+                let statement = Correction { key, anchor, text: text.to_owned() };
+                if let Some(i) = index {
+                    self.corrections[i] = statement;
+                } else {
+                    self.corrections.push(statement);
+                }
             }
         }
-        self.corrections.push(Correction { key, anchor, text });
     }
 
     /// A stamp over the statements on these lines, in order, so a
@@ -367,14 +363,14 @@ impl App {
 
     /// What is said about this line now: the writer's statement if there
     /// is one, else the reader's confident reading.
-    pub(crate) fn line_said(&self, i: usize, target: &ReadingTarget) -> (String, bool) {
+    fn line_said(&self, i: usize, target: &ReadingTarget) -> (String, Option<usize>) {
         let note = &self.notes[i];
         let keys: Vec<(u64, [f32; 2])> = self.question_keys(i, target.q).into_iter().map(|(k, a, _)| (k, a)).collect();
-        if let Some(Some(text)) = note.resolve_corrections(&keys).get(target.line) {
-            return (text.clone(), true);
+        if let Some(&Some(index)) = note.resolve_correction_indices(&keys).get(target.line) {
+            return (note.corrections[index].text.clone(), Some(index));
         }
         let text = note.line_texts.get(&target.q).and_then(|t| t.get(target.line)).cloned().unwrap_or_default();
-        (text, false)
+        (text, None)
     }
 
     /// Opens the typed line for one handwritten line, prefilled with what
@@ -398,14 +394,14 @@ impl App {
         }
         let Some(i) = self.open_note() else { return };
         let Some(target) = self.resolve_target(i, &target) else { return };
-        let (now, corrected) = self.line_said(i, &target);
+        let (now, assigned) = self.line_said(i, &target);
         let said = text.trim();
-        if said.is_empty() && !corrected || !said.is_empty() && said == now.trim() {
+        if said.is_empty() && assigned.is_none() || !said.is_empty() && said == now.trim() {
             return;
         }
         let old_texts = self.notes[i].line_texts.get(&target.q).cloned().unwrap_or_default();
         let before = self.notes[i].corrections.clone();
-        self.notes[i].set_correction(target.key, target.anchor, said);
+        self.notes[i].set_correction(assigned, target.key, target.anchor, said);
         if self.notes[i].corrections == before {
             return;
         }
@@ -413,7 +409,7 @@ impl App {
         self.touch(i);
         // The statement is judged on the spot, and the question is read
         // again too, so a reply still on its way cannot take it back.
-        self.recheck(i, target.q, &old_texts, if corrected && said.is_empty() { Some(target.line) } else { None });
+        self.recheck(i, target.q, &old_texts, if assigned.is_some() && said.is_empty() { Some(target.line) } else { None });
         self.dirty = true;
     }
 
