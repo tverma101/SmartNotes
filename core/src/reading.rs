@@ -434,7 +434,17 @@ impl App {
                 },
             })
             .collect();
-        let Outcome { states, texts, .. } = self.outcome_from(i, q, &reads);
+        let Outcome { states, texts, mut answers } = self.outcome_from(i, q, &reads);
+        // Only typed statements carry fresh certainty. For other lines,
+        // keep the answer that was checked with the reader's alternatives.
+        let prior = self.live_answers.get(&(note.id, q)).filter(|(texts, _)| texts == old_texts);
+        for (l, answer) in answers.iter_mut().enumerate() {
+            if resolved[l].is_none() {
+                *answer = prior
+                    .filter(|_| skip != Some(l) && texts[l] == old_texts.get(l).map_or("", String::as_str))
+                    .and_then(|(_, answers)| answers.get(l).cloned().flatten());
+            }
+        }
         if self.notes[i].lines(q).len() != states.len() {
             return;
         }
@@ -442,6 +452,7 @@ impl App {
         let note = &mut self.notes[i];
         note.line_sigs.insert(q, sig);
         note.set_line_states(q, states);
+        self.live_answers.insert((note.id, q), (texts.clone(), answers));
         note.line_texts.insert(q, texts);
         self.live_tip = None;
         self.ink_stale = true;
@@ -486,7 +497,15 @@ impl App {
                 },
             })
             .collect();
-        self.outcome_from(i, q, &reads)
+        let mut corrected = self.outcome_from(i, q, &reads);
+        for (l, answer) in corrected.answers.iter_mut().enumerate() {
+            if !said.iter().any(|(line, _)| *line == l) {
+                *answer = outcome.texts.get(l)
+                    .filter(|text| *text == &corrected.texts[l])
+                    .and_then(|_| outcome.answers.get(l).cloned().flatten());
+            }
+        }
+        corrected
     }
 }
 

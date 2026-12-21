@@ -21,6 +21,7 @@ mod icons;
 mod library;
 pub mod line_input;
 pub mod lines;
+pub mod live;
 mod lock;
 pub mod math;
 mod mathtext;

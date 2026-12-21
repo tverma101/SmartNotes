@@ -15160,6 +15160,98 @@ fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
 }
 
 #[test]
+fn live_answer_refuses_mixed_numbers_in_the_main_read_or_an_alternative() {
+    use smartnotes::check::CheckCache;
+    use smartnotes::reader::{outcome_from_reads_cached, Read, TextFormat};
+
+    for (format, mixed) in [
+        (TextFormat::Exact, "2 1/2 + 1/2 ="),
+        (TextFormat::Exact, "2\u{2009}1/2 + 1/2 ="),
+        (TextFormat::Latex, r"2\,1/2 + 1/2 ="),
+    ] {
+        let reads = [
+            strong_read(mixed),
+            Read::sure_with_alternatives("10 + 1 =", vec![mixed.into()]),
+            strong_read("12 × 4 ="),
+            strong_read("x + 2 ="),
+        ];
+        let outcome = outcome_from_reads_cached(&reads, format, &mut CheckCache::new());
+        assert_eq!(outcome.texts.len(), reads.len(), "every sample must reach live sums");
+        assert_eq!(
+            outcome.answers,
+            [None, None, Some("48".into()), None],
+            "don't join a mixed number's digits, even when the resulting wrong answer would agree with the main reading: {mixed}"
+        );
+    }
+}
+
+#[test]
+fn live_answer_draws_on_boxed_question_when_enabled_and_survives_draw_live() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    d.app.shelf.prefs.live_sums = true;
+    // Place a typed box right where line 0's answer would sit (just past x=240).
+    d.app.notes.last_mut().unwrap().items_mut().push({
+        let mut it = smartnotes::model::Item::new(
+            Body::Words { text: "blocker".into(), size: 16.0, color: smartnotes::theme::INK, look: Default::default(), ticks: 0 },
+            smartnotes::draw::rect(248.0, 65.0, 80.0, 32.0),
+        );
+        it.question = Some(0);
+        it
+    });
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    // Line 0 (y=80) is blocked right past x=240;
+    // line 1 (y=180) is clear to the right and should show "15".
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("6+7="), strong_read("12+3="), strong_read("x=4")]);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text().to_vec();
+    assert!(drawn.iter().any(|s| s == "15"), "expected live answer 15 on boxed line: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "13"), "blocked line must not draw 13: {drawn:?}");
+    assert!(d.app.scene.live.shapes.is_empty(), "live answer must not live in scene.live where draw_live clears it");
+
+    d.app.shelf.prefs.live_sums = false;
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "15"), "live answer hides when setting is off");
+}
+
+#[test]
+fn live_answer_draws_on_freeform_page_when_enabled() {
+    use smartnotes::model::{Note, Question};
+    use smartnotes::reader::Fixture;
+    use smartnotes::theme::INK;
+    let mut d = Desk::with(|a| {
+        let mut n = Note::blank(902, "freeform-live", INK);
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: true,
+        });
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    d.app.shelf.prefs.live_sums = true;
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 120.0);
+    let open = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&open, 0, &[strong_read("12+3=")]);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "15"), "expected live answer 15 on freeform line: {drawn:?}");
+}
+
+#[test]
 fn the_provider_list_says_what_each_needs_and_keeps_picks() {
     use smartnotes::app::Ask;
     use smartnotes::explainer::{ExplainerReply, ExplainerRequest, ExplainerSink, Transport};
@@ -15548,4 +15640,56 @@ fn full_screen_hides_the_header_and_back_brings_it_back() {
     d.app.shell_attached();
     d.wait(0.1);
     assert!(d.app.asks.iter().any(|a| matches!(a, Ask::Full(false))), "a new window hears full screen again");
+}
+
+#[test]
+fn reading_correction_refreshes_visible_live_answer_without_waiting_for_reader() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    d.app.shelf.prefs.live_sums = true;
+    draw_line(&mut d, 280.0);
+    let note = d.app.note().unwrap().clone();
+    let reads = [
+        Read::sure_with_alternatives("24+5=", vec!["24+6=".into()]).with_min_prob(1.0),
+        strong_read("12+3="),
+        strong_read("x=4"),
+    ];
+    let mut reader = Fixture::for_lines(&note, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "15"));
+
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "29"));
+
+    tap_live_line(&mut d, 0, 1);
+    d.wait(0.4);
+    d.press(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    for _ in "12+3=".chars() {
+        d.app.key('\u{8}');
+    }
+    d.write("12+7=");
+    d.app.key('\n');
+    assert_eq!(d.app.note().unwrap().line_texts[&0][1], "12+7=");
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(!drawn.iter().any(|s| s == "15"), "don't show the stale answer: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "29"), "do not turn an untouched ambiguous reading into an answer: {drawn:?}");
+    assert!(drawn.iter().any(|s| s == "19"), "expected the corrected answer immediately: {drawn:?}");
+
+    // New ink queues another read. The reader still disagrees with the
+    // typed line, and its alternatives still govern the untouched line.
+    draw_line(&mut d, 380.0);
+    let note = d.app.note().unwrap().clone();
+    let mut reads = reads.to_vec();
+    reads.push(strong_read("x=4"));
+    let mut reader = Fixture::for_lines(&note, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "19"), "the reader cannot overwrite the correction: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "29"), "the untouched reading remains ambiguous: {drawn:?}");
 }
