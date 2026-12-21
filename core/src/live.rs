@@ -21,16 +21,27 @@ use crate::words;
 /// it aside; the rest must still hold an operator, never a bare number
 /// that a decimal point could be hiding in.
 pub fn answer(main: &str, alternatives: &[Option<String>], strip_number: bool) -> Option<String> {
-    let main = strip(main, strip_number)?;
-    let value = words::answer(&main)?;
+    let value = arithmetic_answer(main, strip_number)?;
     for alternative in alternatives {
-        let alternative = alternative.as_deref()?;
-        let alternative = strip(alternative, strip_number)?;
-        if words::answer(&alternative).as_deref() != Some(value.as_str()) {
+        if arithmetic_answer(alternative.as_deref()?, strip_number).as_deref() != Some(value.as_str()) {
             return None;
         }
     }
     Some(value)
+}
+
+fn arithmetic_answer(text: &str, strip_number: bool) -> Option<String> {
+    let text = strip(text, strip_number)?;
+    // The typed sum evaluator removes all whitespace. A digit gap still
+    // present in the translated handwriting can separate a whole number
+    // from its fraction; don't silently turn 2 1/2 into 21/2.
+    let parts = text.split_whitespace();
+    let digit_gap = parts.clone().zip(parts.skip(1)).any(|(left, right)| {
+        left.as_bytes().last().is_some_and(u8::is_ascii_digit)
+            && right.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    });
+    if digit_gap { return None; }
+    words::answer(&text)
 }
 
 fn strip(text: &str, strip_number: bool) -> Option<String> {

@@ -15160,6 +15160,32 @@ fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
 }
 
 #[test]
+fn live_answer_refuses_mixed_numbers_in_the_main_read_or_an_alternative() {
+    use smartnotes::check::CheckCache;
+    use smartnotes::reader::{outcome_from_reads_cached, Read, TextFormat};
+
+    for (format, mixed) in [
+        (TextFormat::Exact, "2 1/2 + 1/2 ="),
+        (TextFormat::Exact, "2\u{2009}1/2 + 1/2 ="),
+        (TextFormat::Latex, r"2\,1/2 + 1/2 ="),
+    ] {
+        let reads = [
+            strong_read(mixed),
+            Read::sure_with_alternatives("10 + 1 =", vec![mixed.into()]),
+            strong_read("12 × 4 ="),
+            strong_read("x + 2 ="),
+        ];
+        let outcome = outcome_from_reads_cached(&reads, format, &mut CheckCache::new());
+        assert_eq!(outcome.texts.len(), reads.len(), "every sample must reach live sums");
+        assert_eq!(
+            outcome.answers,
+            [None, None, Some("48".into()), None],
+            "don't join a mixed number's digits, even when the resulting wrong answer would agree with the main reading: {mixed}"
+        );
+    }
+}
+
+#[test]
 fn live_answer_draws_on_boxed_question_when_enabled_and_survives_draw_live() {
     use smartnotes::reader::Fixture;
     let mut d = live_desk();
