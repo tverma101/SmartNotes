@@ -6,12 +6,12 @@
 # SMARTNOTES_APP_ID=<id> builds under a different application id (for
 # testing beside an installed production app); the ordinary id is unchanged.
 # Non-production app ids automatically use the blue DEV launcher icon from
-# android/dev-res and a label containing "Dev" (e.g. "SmartNotes Dev L1" for
-# *.lane1) so test installs cannot be confused with the main app. Override the
-# name with SMARTNOTES_APP_LABEL=<label> (lane ids must still contain "Dev").
+# android/dev-res and a label containing "Dev" so test installs cannot be
+# confused with the main app. Override the name with SMARTNOTES_APP_LABEL=<label>
+# (test ids must still contain "Dev").
 # SMARTNOTES_DEV_ICON=1 forces the dev icon even on the ordinary app id.
 # SMARTNOTES_READER_FIXTURE=1 builds the test-only deterministic reader
-# fixture (no model, no ONNX runtime) for lane verification of the Android
+# fixture (no model, no ONNX runtime) for test-build verification of the Android
 # transport. It never ships in the ordinary APK.
 # SMARTNOTES_READER_URL=<base> bakes the opt-in reader download address
 # into this build (a generated ReaderUrl class; nothing is committed).
@@ -23,10 +23,10 @@
 # copy on your own tablet only: the weights stay out of the repo, and a
 # release bundle or a build with a download address refuses it.
 # SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 additionally allows a plain
-# http://127.0.0.1 address, for lane builds against a local server only.
+# http://127.0.0.1 address, for test builds against a local server only.
 # A release build must never set it: production downloads are https.
 # SMARTNOTES_NO_INTERNET=1 strips the INTERNET permission from the built
-# manifest copy only (the source manifest is unchanged), so a lane build
+# manifest copy only (the source manifest is unchanged), so a test build
 # cannot use the network at all. Off by default; the ordinary build keeps
 # the permission its explainer needs.
 # SMARTNOTES_BUNDLE=1 builds a Google Play release bundle
@@ -95,13 +95,14 @@ if [ "$APP_ID" != "com.tverma101.smartnotes" ] || [ "${SMARTNOTES_DEV_ICON:-}" =
 fi
 APP_LABEL="${SMARTNOTES_APP_LABEL:-}"
 if [ -z "$APP_LABEL" ] && [ "$IS_DEV" = "1" ]; then
-    case "$APP_ID" in
-        *.lane[0-9]*)
-            LANE_TAG="${APP_ID##*.lane}"
-            APP_LABEL="SmartNotes Dev L$LANE_TAG" ;;
-        *)
-            APP_LABEL="SmartNotes Dev" ;;
-    esac
+    # A test id whose last part ends in a number keeps that number in its label.
+    ID_TAIL="${APP_ID##*.}"
+    ID_NUM="${ID_TAIL##*[!0-9]}"
+    if [ -n "$ID_NUM" ] && [ "$ID_NUM" != "$ID_TAIL" ]; then
+        APP_LABEL="SmartNotes Dev L$ID_NUM"
+    else
+        APP_LABEL="SmartNotes Dev"
+    fi
 fi
 if [ -n "$APP_LABEL" ]; then
     case "$APP_LABEL" in
@@ -110,15 +111,14 @@ if [ -n "$APP_LABEL" ]; then
             exit 1 ;;
     esac
 fi
-case "$APP_ID" in
-    *.lane[0-9]*|*.lane[-_]*|*.lane)
-        case "$APP_LABEL" in
-            *[Dd][Ee][Vv]*) ;;
-            *)
-                echo "refusing lane build without 'Dev' in app label: '$APP_LABEL'" >&2
-                exit 1 ;;
-        esac ;;
-esac
+if [ "$APP_ID" != "com.tverma101.smartnotes" ]; then
+    case "$APP_LABEL" in
+        *[Dd][Ee][Vv]*) ;;
+        *)
+            echo "refusing test build without 'Dev' in app label: '$APP_LABEL'" >&2
+            exit 1 ;;
+    esac
+fi
 
 # The packed reader bundle, checked before the long cargo build. Core
 # verifies every file against its pins again before installing it.
@@ -295,7 +295,7 @@ mkdir -p "$REGEN"
 javac -nowarn --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/tverma101/smartnotes/*.java "$REGEN/ReaderUrl.java"
 "$TOOLS/d8" --release --min-api 30 --lib "$JAR" --output "$OUT/apk" "$OUT"/classes/com/tverma101/smartnotes/*.class
 if [ "$IS_DEV" = "1" ]; then
-    # Dev/lane builds overlay android/dev-res onto a temp copy so the source
+    # Dev/test builds overlay android/dev-res onto a temp copy so the source
     # res/ directory and the production APK icon remain untouched.
     rm -rf "$OUT/res-dev"
     cp -R res "$OUT/res-dev"
@@ -332,7 +332,7 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
 if [ "${SMARTNOTES_NO_INTERNET:-}" = "1" ]; then
-    # Offline lane builds only: drop the permission from the manifest copy
+    # Offline test builds only: drop the permission from the manifest copy
     # aapt2 links, never from the source manifest. Without the permission
     # Android gives the app no network access at all.
     sed -e "/android.permission.INTERNET/d" \
@@ -340,7 +340,7 @@ if [ "${SMARTNOTES_NO_INTERNET:-}" = "1" ]; then
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
 if [ "${SMARTNOTES_DEBUGGABLE:-}" = "1" ]; then
-    # Lane/test builds only: android:debuggable so `run-as` can inspect the
+    # Test builds only: android:debuggable so `run-as` can inspect the
     # app-private explainer store on a device. An ordinary build never sets
     # this, so production manifests stay non-debuggable.
     sed -e "s/<application /<application android:debuggable=\"true\" /" \

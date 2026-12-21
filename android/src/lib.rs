@@ -53,6 +53,7 @@ enum Msg {
     },
     Hover,
     Back(SyncSender<bool>),
+    Escape(SyncSender<bool>),
     Save(SyncSender<()>),
     Key(char),
     Done {
@@ -122,6 +123,7 @@ const READER_CANCEL: i64 = 21;
 #[allow(dead_code)]
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
+const FULL: i64 = 24;
 
 /// What Java should do next: `(what, full 64-bit id)`.
 static ASKS: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
@@ -229,6 +231,7 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::Owner => (OWNER, 0),
             Ask::Awake(on) => (AWAKE, on as u64),
             Ask::Dark(on) => (DARK, on as u64),
+            Ask::Full(on) => (FULL, on as u64),
             Ask::Record(id) => (RECORD, id),
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
@@ -482,7 +485,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     let same_window = out.as_ref().is_some_and(|(_, cur)| cur.0 == window.0);
                     let (dw, dh) = (w as f32 / density, h as f32 / density);
                     match &mut app {
-                        Some(a) => a.resize(dw, dh, density),
+                        Some(a) => {
+                            a.resize(dw, dh, density);
+                            // A new surface can mean a new activity, which
+                            // starts with the system's bars shown.
+                            a.shell_attached();
+                        }
                         None => {
                             let cfg = config().clone();
                             // Older builds left a plaintext key file here
@@ -697,6 +705,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 }
                 Msg::Back(done) => {
                     let _ = done.send(app.as_mut().is_some_and(|a| a.back()));
+                }
+                Msg::Escape(done) => {
+                    let _ = done.send(app.as_mut().is_some_and(|a| a.escape()));
                 }
             }
             next = rx.try_recv().ok();
@@ -1087,6 +1098,16 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_back(
 ) -> u8 {
     let (tx, rx) = sync_channel(1);
     send(Msg::Back(tx));
+    rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false) as u8
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_escape(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u8 {
+    let (tx, rx) = sync_channel(1);
+    send(Msg::Escape(tx));
     rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false) as u8
 }
 

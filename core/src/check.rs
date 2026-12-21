@@ -1695,7 +1695,10 @@ fn check_exact_with_deps(
         }
         // A trig value or identity is also a self-contained exercise. It is
         // judged on its own and neither supplies nor breaks algebra context.
-        if flags & TRIG != 0 && !crate::math::is_polar_relation_line(line) {
+        if flags & TRIG != 0
+            && !crate::math::is_polar_relation_line(line)
+            && !is_mat172_claim(line)
+        {
             bounded = None;
             bounded_root = None;
             let state = cached_line(&mut cache, line, |line| match trig_claim(line) {

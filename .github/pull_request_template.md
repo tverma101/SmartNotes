@@ -1,54 +1,29 @@
-Fixes #
+<!-- Agents: fill every section and delete none. Rules are in AGENTS.md under "Pull requests". -->
 
-## What changed
+Fixes #<!-- issue number, or "none" and why -->
 
-One behavior, in a sentence or two.
+## Problem
 
-## Checks
+<!-- One or two sentences: what the user sees go wrong or can't do today. -->
 
-List each command and its result. Mark anything you did not run as `NOT RUN`.
+## Change
 
-- `cargo test --workspace` —
-- `cargo clippy --workspace --all-targets -- -D warnings` —
-- `git diff --check` —
-- Visual check (`cargo run --release -- out/`) — only when pixels change
+<!-- One or two sentences: what the app does now instead. One behavior only.
+If the size label is size:XXL, add one line on why it can't be split. -->
 
-## Size
+## Verification
 
-Changed lines outside `core/tests/` (the `PR size` check reports this):
+<!-- A list: each command you ran, then what it printed (pass, fail, or the
+key line). Name the test that covers this change. End with "Not checked:"
+and anything you didn't run or couldn't check, or "none". -->
 
-Over 1,000? Say why it can't be split:
+## Tablet test
 
-## Device test
+<!-- Write "Not needed" only if nothing drawn, touched, read or exported
+changes; then label the PR no-device-test.
+Otherwise label it needs-device-test, leave it a draft, and write numbered
+steps on a tablet build, each ending with what the owner should see. -->
 
-- [ ] `no-device-test`: nothing drawn, touched, read or exported changes.
-- [ ] `needs-device-test`: steps for the owner to try on the tablet:
-  1.
+1.
 
-Owner only: [ ] Tried on the tablet, and it works.
-
-## Proof
-
-What shows this works? Link the focused test that now passes, or the screen or
-CI run that proves it. Do not paste whole logs or claim a check you did not
-run. Screenshots are optional evidence, not a routine requirement.
-
-## Assumptions and limits
-
-Anything the reviewer should know, including behavior left unsupported or grey.
-
-## Checklist
-
-- [ ] One linked issue and one behavior.
-- [ ] Under 400 changed lines outside tests, or Size says why not.
-- [ ] Labeled `needs-device-test` or `no-device-test`, and added to the tracker issue.
-- [ ] The checks above were actually run; unrun checks say `NOT RUN`.
-- [ ] Visual check done when pixels changed.
-- [ ] No unrelated refactor, formatting, or dependency change.
-- [ ] No real notes, handwriting, names, emails, keys, weights, APKs, or new service dependency.
-
-## Review
-
-Review looks for correctness, privacy, scope, and missing proof. It is one
-complete pass plus at most one focused follow-up on those points, then it
-stops. Taste-only rewrites and open-ended review loops are out of scope.
+<!-- Agents: end with "Made with" and the model and tool that did the work. -->
