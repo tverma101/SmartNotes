@@ -46,8 +46,8 @@ final class Files {
         }
     }
 
-    /** What a backup holds: the library, the notes, their pictures and their recordings. */
-    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
+    /** What a backup holds: the library, progress, the notes, their pictures and their recordings. */
+    private static final Pattern KEPT = Pattern.compile("library\\.json|progress\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
 
     static void picture(Context c, Uri from, long id) {
         picture(c, ImageDecoder.createSource(c.getContentResolver(), from), id);
