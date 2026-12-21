@@ -1036,7 +1036,17 @@ impl App {
                             }
                             match draw {
                                 Some(m) => self.live_marker(m, mx, my, c),
-                                None => self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c),
+                                None => {
+                                    let answered = if self.shelf.prefs.live_sums {
+                                        self.live_answer(id, q, i)
+                                            .is_some_and(|answer| self.live_answer_at(id, right, line.top + dy, line.bottom + dy, &answer))
+                                    } else {
+                                        false
+                                    };
+                                    if !answered {
+                                        self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c);
+                                    }
+                                }
                             }
                         }
                         if !self.reading {
@@ -2016,9 +2026,10 @@ impl App {
     /// A live answer after a bare '=': soft grey text just past the ink,
     /// never green or red, never saved. Shown only with room beside the
     /// line: if any ink stands where the words would go, it is not drawn.
-    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) {
+    /// Returns whether the answer was drawn.
+    fn live_answer_at(&mut self, id: usize, right: f32, top: f32, bottom: f32, answer: &str) -> bool {
         if self.reading {
-            return;
+            return false;
         }
         let size = ((bottom - top) * 0.75).clamp(9.0, 30.0);
         let x = right + 12.0;
@@ -2027,10 +2038,11 @@ impl App {
         let page = page_at(top + (bottom - top) / 2.0);
         let blocked = self.notes[id].live_items().any(|it| page_at(it.bounds.y + it.bounds.h / 2.0) == page && it.bounds.overlaps(&zone));
         if blocked {
-            return;
+            return false;
         }
         let c = if self.scene.night { dim(SOFT) } else { SOFT };
-        self.scene.live.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
+        self.scene.over.text(&mut self.scene.text, Face::Regular, size, x, bottom - size * 0.18, c, answer);
+        true
     }
 }
 

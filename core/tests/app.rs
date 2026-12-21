@@ -14927,3 +14927,69 @@ fn hardware_stylus_eraser_on_checked_line_erases_even_under_lasso_tool() {
         "hardware Kind::Eraser over Hit::LiveStep under Tool::Lasso must erase ink ({before} -> {after})"
     );
 }
+
+#[test]
+fn live_answer_draws_on_boxed_question_when_enabled_and_survives_draw_live() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    d.app.shelf.prefs.live_sums = true;
+    // Place a typed box right where line 0's answer would sit (just past x=240).
+    d.app.notes.last_mut().unwrap().items_mut().push({
+        let mut it = smartnotes::model::Item::new(
+            Body::Words { text: "blocker".into(), size: 16.0, color: smartnotes::theme::INK, look: Default::default(), ticks: 0 },
+            smartnotes::draw::rect(248.0, 65.0, 80.0, 32.0),
+        );
+        it.question = Some(0);
+        it
+    });
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    // Line 0 (y=80) is blocked right past x=240;
+    // line 1 (y=180) is clear to the right and should show "15".
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("6+7="), strong_read("12+3="), strong_read("x=4")]);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text().to_vec();
+    assert!(drawn.iter().any(|s| s == "15"), "expected live answer 15 on boxed line: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "13"), "blocked line must not draw 13: {drawn:?}");
+    assert!(d.app.scene.live.shapes.is_empty(), "live answer must not live in scene.live where draw_live clears it");
+
+    d.app.shelf.prefs.live_sums = false;
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "15"), "live answer hides when setting is off");
+}
+
+#[test]
+fn live_answer_draws_on_freeform_page_when_enabled() {
+    use smartnotes::model::{Note, Question};
+    use smartnotes::reader::Fixture;
+    use smartnotes::theme::INK;
+    let mut d = Desk::with(|a| {
+        let mut n = Note::blank(902, "freeform-live", INK);
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(20.0, 20.0, 700.0, 500.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: true,
+        });
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    d.app.shelf.prefs.live_sums = true;
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 120.0);
+    let open = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&open, 0, &[strong_read("12+3=")]);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "15"), "expected live answer 15 on freeform line: {drawn:?}");
+}
