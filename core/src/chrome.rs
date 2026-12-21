@@ -21,7 +21,11 @@ impl App {
             if self.panel {
                 self.draw_pages(id, chrome);
             }
-            self.draw_head(id, chrome);
+            if self.full {
+                self.draw_unfull(chrome);
+            } else {
+                self.draw_head(id, chrome);
+            }
             self.draw_dock(id, chrome);
             self.draw_stepper(id, chrome);
         }
@@ -35,7 +39,22 @@ impl App {
 
     /// How much of the top the bar covers.
     pub(crate) fn head(&self) -> f32 {
-        HEAD
+        if self.full {
+            0.0
+        } else {
+            HEAD
+        }
+    }
+
+    /// In full screen, the one way back out: a small round button in the
+    /// top right corner that fades with the rest of the controls.
+    fn draw_unfull(&mut self, chrome: f32) {
+        let b = rect(self.w - 58.0, 10.0 - 60.0 * (1.0 - chrome), 48.0, 48.0);
+        self.scene.ui.raised(b, 24.0, CARD);
+        icon(&mut self.scene.ui, SHRINK, b.x + 24.0, b.y + 24.0, 0.95, TEXT);
+        if chrome > 0.5 {
+            self.hit(b.grow(4.0), Hit::Full);
+        }
     }
 
     fn draw_head(&mut self, id: usize, chrome: f32) {
@@ -202,6 +221,10 @@ impl App {
             b.right() - 144.0
         };
         let label_room = (action_left - (b.x + 40.0) - 8.0).max(0.0);
+        // The heading opens the question's answer-and-hint panel.
+        if label_room >= 24.0 {
+            self.hit(rect(b.x + 8.0, b.y + 4.0, action_left - b.x - 12.0, 52.0), Hit::QuestionPanel(q));
+        }
         let l = &mut self.scene.ui;
         l.raised(b, 16.0, CARD);
         l.round(rect(b.x + 20.0, b.y + 30.0, 11.0, 11.0), 3.0, 0.0, c, c);

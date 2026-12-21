@@ -1,11 +1,12 @@
 //! Saves a note as a PDF. Ink stays sharp because it is drawn, not pictured.
-use crate::draw::{Rect, Text};
+use crate::draw::{face_bytes, Face, Rect, Text};
 use crate::graph::Drawn;
 use crate::model::{page_rect, Body, Id, Nib, Note, Point, Template, PAGE_H, PAGE_W};
 use crate::paper::{ruling, RULE};
 use crate::store;
 use crate::theme::*;
 use crate::words::{self as set, Mark, LEAD};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::io;
 use std::path::Path;
@@ -393,6 +394,144 @@ fn clean_mark(state: &crate::check::LineState) -> Option<CleanMark> {
     })
 }
 
+/// A font's box, ascent and descent in thousandths of an em, for its PDF
+/// descriptor.
+fn font_box(b: &[u8]) -> Option<[i32; 6]> {
+    let word = |at: usize| Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?));
+    let table = |tag: &[u8]| {
+        let entry = (0..word(4)? as usize).map(|i| 12 + i * 16).find(|&at| b.get(at..at + 4) == Some(tag))?;
+        Some(u32::from_be_bytes(b.get(entry + 8..entry + 12)?.try_into().ok()?) as usize)
+    };
+    let (head, hhea) = (table(b"head")?, table(b"hhea")?);
+    let em = word(head + 18)? as i32;
+    let mut out = [head + 36, head + 38, head + 40, head + 42, hhea + 4, hhea + 6].map(|at| at as i32);
+    for v in &mut out {
+        *v = word(*v as usize)? as i16 as i32 * 1000 / em.max(1);
+    }
+    Some(out)
+}
+
+/// What a drawn glyph reads back as in extracted text: the dot operator
+/// stands for the middle dot it was drawn for.
+fn pdf_unicode(ch: char) -> u32 {
+    match ch {
+        '⋅' => 0xB7,
+        _ => ch as u32,
+    }
+}
+
+fn utf16_hex(cp: u32) -> String {
+    if cp <= 0xFFFF {
+        format!("{cp:04X}")
+    } else {
+        let v = cp - 0x10000;
+        format!("{:04X}{:04X}", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF))
+    }
+}
+
+/// Where each character of an embedded face lives in the PDF: the font's
+/// resource name and the glyph's code.
+type FaceGlyphs = HashMap<(Face, char), (String, u16)>;
+
+/// Embeds one face as a Type0 font keyed by glyph index (the codes in the
+/// content stream are glyph ids), with a ToUnicode map so the text stays
+/// selectable. Returns the font object and where its glyphs are.
+fn embed_face(p: &mut Pdf, text: &Text, face: Face, name: &str, glyphs: &BTreeSet<char>) -> (usize, FaceGlyphs) {
+    let bytes = face_bytes(face);
+    let ps = match face {
+        Face::Regular => "Geist-Regular",
+        Face::SemiBold => "Geist-SemiBold",
+        Face::Math => "KaTeX_Main-Regular",
+        Face::MathItalic => "KaTeX_Math-Italic",
+    };
+    let [x0, y0, x1, y1, up, down] = font_box(bytes).unwrap_or([0, -250, 1000, 1000, 1000, -250]);
+    let file = p.add(&format!("/Length1 {}", bytes.len()), Some(bytes));
+    let desc = p.add(
+        &format!("<</Type/FontDescriptor/FontName/{ps}/Flags 4/ItalicAngle 0/FontBBox[{x0} {y0} {x1} {y1}]/Ascent {up}/Descent {down}/CapHeight {up}/StemV 80/FontFile2 {file} 0 R>>"),
+        None,
+    );
+    let mut ids: Vec<(u16, char)> = glyphs.iter().map(|&ch| (text.glyph_index(face, ch), ch)).filter(|(g, _)| *g != 0).collect();
+    ids.sort();
+    ids.dedup_by_key(|(g, _)| *g);
+    let mut widths = String::new();
+    for &(gid, ch) in &ids {
+        let w = text.glyph_em(face, ch).map_or(1000, |g| (g.0 * 1000.0).round() as i32);
+        let _ = write!(widths, "{gid} [{w}] ");
+    }
+    let cid = p.add(
+        &format!("<</Type/Font/Subtype/CIDFontType2/BaseFont/{ps}/CIDToGIDMap/Identity/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor {desc} 0 R/DW 1000/W[{widths}]>>"),
+        None,
+    );
+    let mut cmap = String::from("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    for chunk in ids.chunks(100) {
+        let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
+        for &(gid, ch) in chunk {
+            let _ = writeln!(cmap, "<{gid:04X}> <{}>", utf16_hex(pdf_unicode(ch)));
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let tu = p.add("", Some(cmap.as_bytes()));
+    let font = p.add(&format!("<</Type/Font/Subtype/Type0/BaseFont/{ps}/Encoding/Identity-H/DescendantFonts[{cid} 0 R]/ToUnicode {tu} 0 R>>"), None);
+    let map = glyphs.iter().filter_map(|&ch| {
+        let gid = text.glyph_index(face, ch);
+        (gid != 0).then(|| ((face, ch), (name.to_string(), gid)))
+    });
+    (font, map.collect())
+}
+
+/// Embeds the faces these lines use, so the page matches the screen glyph
+/// for glyph and its text stays selectable. Returns them as font resources,
+/// named from F4 on.
+fn embed_maths<'a>(p: &mut Pdf, text: &Text, lays: impl Iterator<Item = &'a crate::mathtext::Layout>) -> (String, FaceGlyphs) {
+    let mut used: HashMap<Face, BTreeSet<char>> = HashMap::new();
+    for g in lays.flat_map(|lay| &lay.glyphs) {
+        used.entry(crate::mathtext::math_face(text, g.ch, g.italic)).or_default().insert(g.ch);
+    }
+    let (mut fonts, mut glyphs, mut next) = (String::new(), FaceGlyphs::new(), 4);
+    for face in [Face::Math, Face::MathItalic, Face::Regular] {
+        let Some(chars) = used.get(&face) else { continue };
+        let name = format!("F{next}");
+        next += 1;
+        let (obj, map) = embed_face(p, text, face, &name, chars);
+        let _ = write!(fonts, "/{name} {obj} 0 R");
+        glyphs.extend(map);
+    }
+    (fonts, glyphs)
+}
+
+/// Encodes `s` as a PDF UTF-16BE hex string with BOM for `/ActualText`.
+fn actual_text_hex(s: &str) -> String {
+    let mut hex = String::with_capacity(4 + s.len() * 4);
+    hex.push_str("FEFF");
+    for unit in s.encode_utf16() {
+        let _ = write!(hex, "{unit:04X}");
+    }
+    hex
+}
+
+/// Writes one typeset line from its left end and baseline, each glyph in
+/// the face the screen draws it in, wrapped in `/ActualText` so PDF text
+/// extractors and copy-paste recover the original line text.
+/// `at` is the line's left end, its baseline and its letter size.
+fn draw_maths(out: &mut String, text: &Text, lay: &crate::mathtext::Layout, fonts: &FaceGlyphs, [x, y, em]: [f32; 3], c: Rgba, actual: &str) {
+    let span = !actual.is_empty() && !lay.glyphs.is_empty();
+    if span {
+        let _ = writeln!(out, "/Span <</ActualText <{}>>> BDC", actual_text_hex(actual));
+    }
+    for r in &lay.rules {
+        let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(c), r.thick * em, x + r.x1 * em, y + r.y1 * em, x + r.x2 * em, y + r.y2 * em);
+    }
+    for g in &lay.glyphs {
+        let face = crate::mathtext::math_face(text, g.ch, g.italic);
+        let Some((font, gid)) = fonts.get(&(face, g.ch)) else { continue };
+        let _ = writeln!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf <{gid:04X}> Tj ET", rgb_of(c), x + g.x * em, y + g.y * em, em * g.scale);
+    }
+    if span {
+        out.push_str("EMC\n");
+    }
+}
+
 /// One typeset question as a clean PDF: the worksheet crop first when the
 /// question sits on a printed page, then each readable line typeset as
 /// vector text with its verdict mark. None when no line can be typeset.
@@ -401,11 +540,11 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     let frame = n.questions.get(q)?.frame;
     let texts = n.line_texts.get(&q)?;
     let states = n.line_states().get(&q);
-    let mut rows: Vec<(crate::mathtext::Layout, Option<CleanMark>)> = Vec::new();
+    let mut rows: Vec<(&str, crate::mathtext::Layout, Option<CleanMark>)> = Vec::new();
     for (l, t) in texts.iter().enumerate() {
         let Some(lay) = crate::mathtext::layout(t, text) else { continue };
         let mark = states.and_then(|s| s.get(l)).and_then(clean_mark);
-        rows.push((lay, mark));
+        rows.push((t.as_str(), lay, mark));
     }
     if rows.is_empty() {
         return None;
@@ -417,6 +556,10 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>", None);
     p.add("<</BM/Multiply>>", None);
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
+
+    // The lines are set in the same faces as on screen, embedded.
+    let (maths, glyph_fonts) = embed_maths(&mut p, text, rows.iter().map(|(_, lay, _)| lay));
+    let font_res = format!("/F1 3 0 R/F2 4 0 R{maths}");
 
     const W: f32 = 612.0;
     const H: f32 = 792.0;
@@ -434,7 +577,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             let _ = write!(x, "/I{o} {o} 0 R");
         }
         pages.push(p.add(
-            &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {W} {H}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>"),
+            &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {W} {H}]/Contents {content} 0 R/Resources<</Font<<{font_res}>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>"),
             None,
         ));
     };
@@ -480,7 +623,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
         }
     }
 
-    for (lay, mark) in &rows {
+    for (actual, lay, mark) in &rows {
         // Fit the whole line across the page, however small that makes
         // it: a page cannot pan, and a clipped line would be a copy that
         // silently drops part of what was checked.
@@ -492,22 +635,7 @@ pub fn clean_copy_question(n: &Note, q: usize, text: &Text, dir: &Path) -> Optio
             cursor = MARGIN;
         }
         let baseline = cursor + lay.ascent * em;
-        for r in &lay.rules {
-            let _ = writeln!(out, "{} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S", rgb_of(seen(INK, PAPER)), r.thick * em, MARGIN + r.x1 * em, baseline + r.y1 * em, MARGIN + r.x2 * em, baseline + r.y2 * em);
-        }
-        for g in &lay.glyphs {
-            let (font, shown) = match symbol_code(g.ch) {
-                Some(code) => ("F3", char::from(code).to_string()),
-                None => ("F1", if g.ch == '′' { "'".to_string() } else { g.ch.to_string() }),
-            };
-            let _ = write!(out, "{} rg BT 1 0 0 -1 {:.2} {:.2} Tm /{font} {:.2} Tf ", rgb_of(seen(INK, PAPER)), MARGIN + g.x * em, baseline + g.y * em, em * g.scale);
-            if font == "F3" {
-                symbols(&mut out, &shown);
-            } else {
-                words(&mut out, &shown);
-            }
-            out.push_str(" Tj ET\n");
-        }
+        draw_maths(&mut out, text, lay, &glyph_fonts, [MARGIN, baseline, em], seen(INK, PAPER), actual);
         if let Some(mark) = mark {
             let (mx, my) = (W - MARGIN - 16.0, baseline - (lay.ascent - lay.descent) / 2.0 * em);
             match mark {
@@ -692,8 +820,12 @@ mod tests {
         let bytes = clean_copy_question(&clean_note(), 0, &Text::default(), &dir).expect("a clean copy");
         assert!(bytes.starts_with(b"%PDF"), "not a PDF: {bytes:?}");
         let content = text(&bytes);
-        assert!(content.contains("/F3"), "the root uses the symbol font: {content}");
-        assert!(content.contains("\\326"), "the root glyph reached the PDF: {content}");
+        // The root is drawn from the embedded maths face, by glyph index,
+        // not through the PDF Symbol font.
+        let gid = Text::default().glyph_index(Face::Math, '√');
+        assert!(gid != 0, "KaTeX Main has a root");
+        assert!(content.contains(&format!("<{gid:04X}> Tj")), "the root glyph reached the PDF: {content}");
+        assert!(!content.contains("\\326"), "the Symbol-font root code is gone: {content}");
         assert!(content.contains(" l S"), "the fraction bar is a drawn rule: {content}");
         assert!(!content.contains("(?)"), "a glyph became a question mark: {content}");
         assert!(!content.contains("/I"), "no picture belongs in a plain clean copy: {content}");
@@ -778,6 +910,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The clean copy embeds the maths faces its lines use, and its text
+    /// layer reads back what was typeset.
+    #[test]
+    fn clean_copy_embeds_the_maths_faces_and_text_reads_back() {
+        let dir = folder("clean-copy-embed");
+        let bytes = clean_copy_question(&clean_note(), 0, &Text::default(), &dir).expect("a clean copy");
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/FontFile2"), "a font file is embedded");
+        assert!(raw.contains("/Subtype/Type0"), "a Type0 font");
+        assert!(raw.contains("/ToUnicode"), "a ToUnicode map");
+        assert!((2..=3).contains(&raw.matches("/FontFile2").count()), "only the faces in use are embedded");
+        let content = text(&bytes);
+        let t = Text::default();
+        let shown = |face: Face, ch: char, uni: u32| {
+            let gid = t.glyph_index(face, ch);
+            assert!(gid != 0, "{ch} has no glyph");
+            assert!(content.contains(&format!("<{gid:04X}> <{uni:04X}>")), "{ch} maps to U+{uni:04X} in ToUnicode");
+            assert!(content.contains(&format!("<{gid:04X}> Tj")), "{ch} is shown by index");
+        };
+        shown(Face::Math, '√', 0x221A);
+        shown(Face::Math, '=', 0x3D);
+        shown(Face::Math, '2', 0x32);
+        shown(Face::MathItalic, 'x', 0x78);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn clean_copy_refuses_when_nothing_read() {
         let dir = folder("clean-copy-none");
@@ -823,6 +981,9 @@ mod tests {
         let page_streams: Vec<String> = streams(&bytes)
             .into_iter()
             .filter_map(|b| String::from_utf8(b).ok())
+            // The embedded fonts' ToUnicode maps are streams too; only page
+            // content counts here.
+            .filter(|s| !s.contains("begincmap"))
             .collect();
         assert!(page_streams.len() >= 2, "expected multiple pages, got {}", page_streams.len());
         assert!(page_streams[0].contains(" Do "), "page 1 draws the cropped worksheet");
@@ -867,6 +1028,49 @@ mod tests {
         let pdf_str = String::from_utf8_lossy(&bytes);
         let xobj = pdf_str.split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
         assert_eq!(xobj.matches("/I").count(), 1, "duplicate XObject keys emitted: {xobj}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clean_copy_maths_emits_actual_text_spans() {
+        let dir = folder("actual-text");
+        let lines = vec![
+            "1/2 + x^2 = 3".to_string(),
+            "√(x+1) = 2".to_string(),
+            "lim_{x→0} sin(x)/x = 1".to_string(),
+        ];
+        let mut n = Note::blank(6, "actual-text", INK);
+        n.questions.push(crate::model::Question {
+            frame: rect(20.0, 20.0, 500.0, 200.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        n.line_texts.insert(0, lines.clone());
+        let bytes = clean_copy_question(&n, 0, &Text::default(), &dir).expect("clean copy pdf");
+        let content = text(&bytes);
+        for line in &lines {
+            let expected = format!("/Span <</ActualText <{}>>> BDC", actual_text_hex(line));
+            assert!(content.contains(&expected), "missing ActualText span for {line}: {content}");
+        }
+        assert!(content.contains("EMC\n"));
+        // Verify with poppler's pdftotext when installed locally.
+        if let Ok(output) = std::process::Command::new("pdftotext").arg("-").arg("-").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut child| {
+            use std::io::Write as _;
+            child.stdin.as_mut().unwrap().write_all(&bytes)?;
+            child.wait_with_output()
+        }) {
+            if output.status.success() {
+                let extracted = String::from_utf8_lossy(&output.stdout);
+                for line in &lines {
+                    assert!(extracted.contains(line.as_str()), "pdftotext missing {line:?} in {extracted:?}");
+                }
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

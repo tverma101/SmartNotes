@@ -503,7 +503,7 @@ fn run(
         });
         log_line(&format!("reply batch {} texts={:?} states={:?}", batch_id, outcome.texts, outcome.states));
         // The fixture pauses before replying, as a slow real reader would,
-        // so lane runs can edit, navigate away or supersede the batch while
+        // so test runs can edit, navigate away or supersede the batch while
         // it is in flight and watch the outcome land (or be dropped). The
         // delay is the fixture's own; transport timing is in the logs.
         std::thread::sleep(std::time::Duration::from_millis(3000));

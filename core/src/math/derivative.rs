@@ -1956,6 +1956,42 @@ fn mk_div(a: Expr, b: Expr) -> Expr {
 /// any form outside the exact rules (degree angles, variable bases).
 /// The result holds wherever the original is differentiable.
 pub(super) fn diff_expr(expr: &Expr) -> Option<Expr> {
+    // A flat sum is one Add/Sub spine as deep as it has terms (a page line
+    // may reach the parser's depth cap), and a recursive frame per term
+    // overflows a 1 MiB thread. Walk the spine on a heap stack instead,
+    // differentiate each short term, and rebuild the chain in written order.
+    if !matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        return diff_node(expr);
+    }
+    let mut terms: Vec<(bool, &Expr)> = Vec::new();
+    let mut stack = vec![(false, expr)];
+    while let Some((minus, node)) = stack.pop() {
+        match node {
+            Expr::Add(a, b) => {
+                stack.push((minus, b));
+                stack.push((minus, a));
+            }
+            Expr::Sub(a, b) => {
+                stack.push((!minus, b));
+                stack.push((minus, a));
+            }
+            other => terms.push((minus, other)),
+        }
+    }
+    let mut out: Option<Expr> = None;
+    for (minus, term) in terms {
+        let d = diff_expr(term)?;
+        out = Some(match out {
+            None if minus => mk_neg(d),
+            None => d,
+            Some(acc) if minus => mk_sub(acc, d),
+            Some(acc) => mk_add(acc, d),
+        });
+    }
+    Some(out.unwrap_or_else(calc_zero))
+}
+
+fn diff_node(expr: &Expr) -> Option<Expr> {
     match expr {
         Expr::Number(_) | Expr::E | Expr::Pi => Some(calc_zero()),
         Expr::X => Some(calc_one()),
@@ -3283,6 +3319,46 @@ pub(super) fn calc_exprs_equal(a: &Expr, b: &Expr) -> bool {
 }
 
 fn calc_canon(expr: &Expr, depth: u32) -> Option<CalcCanon> {
+    // A flat sum is one Add/Sub spine as deep as it has terms. Walking it
+    // recursively costs a frame per term (each frame holds whole canonical
+    // forms), which overflows a 1 MiB thread at the parser's depth cap.
+    // Fold the spine on a heap stack instead; normalization is canonical,
+    // so the left-to-right fold is the written chain's own order.
+    if !matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        return calc_canon_node(expr, depth);
+    }
+    enum Work<'a> {
+        Visit(&'a Expr),
+        Combine(bool),
+    }
+    let mut work = vec![Work::Visit(expr)];
+    let mut values: Vec<CalcCanon> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Visit(node) => match node {
+                Expr::Add(a, b) => {
+                    work.push(Work::Combine(false));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                Expr::Sub(a, b) => {
+                    work.push(Work::Combine(true));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                other => values.push(calc_canon(other, depth)?),
+            },
+            Work::Combine(subtract) => {
+                let b = values.pop()?;
+                let a = values.pop()?;
+                values.push(calc_add(&a, &b, subtract)?);
+            }
+        }
+    }
+    values.pop()
+}
+
+fn calc_canon_node(expr: &Expr, depth: u32) -> Option<CalcCanon> {
     match expr {
         Expr::Number(value) => Some(calc_const_canon(RationalFunction::constant(*value))),
         Expr::X => {
@@ -3815,6 +3891,50 @@ fn calc_function(canon: &CalcCanon) -> Option<RationalFunction> {
 /// An expression as one canon over another, so that a sum underneath
 /// (`1 + cos x`) is no obstacle.
 fn calc_over(expr: &Expr) -> Option<(CalcCanon, CalcCanon)> {
+    // The same deep Add/Sub spine as `calc_canon`: fold it on a heap stack
+    // instead of spending one large frame per term.
+    if !matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        return calc_over_node(expr);
+    }
+    enum Work<'a> {
+        Visit(&'a Expr),
+        Combine(bool),
+    }
+    let mut work = vec![Work::Visit(expr)];
+    let mut values: Vec<(CalcCanon, CalcCanon)> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Visit(node) => match node {
+                Expr::Add(a, b) => {
+                    work.push(Work::Combine(false));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                Expr::Sub(a, b) => {
+                    work.push(Work::Combine(true));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                other => values.push(calc_over(other)?),
+            },
+            Work::Combine(subtract) => {
+                let (b, under_b) = values.pop()?;
+                let (a, under_a) = values.pop()?;
+                values.push(if calc_canon_eq(&under_a, &under_b) {
+                    (calc_add(&a, &b, subtract)?, under_a)
+                } else {
+                    (
+                        calc_add(&calc_mul(&a, &under_b)?, &calc_mul(&b, &under_a)?, subtract)?,
+                        calc_mul(&under_a, &under_b)?,
+                    )
+                });
+            }
+        }
+    }
+    values.pop()
+}
+
+fn calc_over_node(expr: &Expr) -> Option<(CalcCanon, CalcCanon)> {
     let one = || calc_const_canon(RationalFunction::constant(Rational::ONE));
     Some(match expr {
         Expr::Neg(inner) => {

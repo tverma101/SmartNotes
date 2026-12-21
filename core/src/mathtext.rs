@@ -90,7 +90,7 @@ pub(crate) fn layout(text: &str, fonts: &Text) -> Option<Layout> {
 
 /// Chooses the authentic KaTeX face for a laid-out math glyph, falling back to
 /// `Face::Regular` only when KaTeX has no glyph for `ch` (never a tofu box).
-fn math_face(fonts: &Text, ch: char, italic: bool) -> Face {
+pub(crate) fn math_face(fonts: &Text, ch: char, italic: bool) -> Face {
     if italic && fonts.has_glyph(Face::MathItalic, ch) {
         Face::MathItalic
     } else if fonts.has_glyph(Face::Math, ch) {

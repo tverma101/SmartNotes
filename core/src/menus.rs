@@ -342,6 +342,7 @@ impl App {
                 }
                 v.push(Row { on: kit.finger, ..row(HAND, "Draw with finger", Hit::Finger) });
                 v.push(Row { on: self.shelf.prefs.still, ..row(SEARCH, "Lock zoom", Hit::Set(Set::Still)) });
+                v.push(row(EXPAND, "Full screen", Hit::Full));
                 v.push(row(INFO, "Details", Hit::Menu(Menu::Info(i))));
                 if !n.clips.is_empty() {
                     v.insert(0, row(MIC, &format!("Recordings ({})", n.clips.len()), Hit::Menu(Menu::Clips)));

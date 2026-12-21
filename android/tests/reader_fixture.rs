@@ -101,11 +101,11 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
     assert!(outcome.states.iter().all(|s| matches!(s, LineState::Unsupported(_))));
 }
 
-/// The lane replay, simulated on the host: generated strokes go in as pen
+/// The on-device replay, simulated on the host: generated strokes go in as pen
 /// pointer events at screen points (through the app's camera, the way the
 /// tablet delivers them), a pause releases one batch, and the Android
 /// fixture worker must return the checked transcripts for that batch.
-/// This is the shape of the on-device lane run; it does not replace it.
+/// This is the shape of the on-device test run; it does not replace it.
 #[test]
 fn pen_replay_through_app_reaches_the_fixture_worker() {
     use app::app::{App, Kind, Phase, Pointer, Screen};

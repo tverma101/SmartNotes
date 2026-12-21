@@ -46,7 +46,7 @@ Set `SMARTNOTES_READER_URL=https://...` to the address where the reader
 bundle is hosted. Without it, the Play build offers no reader download, and
 handwritten lines stay grey while typed lines are still checked. A bundle
 build refuses a URL that is not https and refuses
-`SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which is for lane builds only,
+`SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which is for test builds only,
 and `SMARTNOTES_READER_BUNDLE`, which packs the weights into a private APK.
 
 Environment for a bundle build:
@@ -134,9 +134,9 @@ publish updates as you.
 ## Targeting Android 16 (API 36) on tablets
 
 The three behaviour changes that matter for a tablet app, and how each is
-handled. Verified 12 December 2026 on a Galaxy Tab S8+ (SM-X800,
-Android 16) through a headless lane: a universal APK generated from the
-signed `.aab`, installed under a lane app id.
+handled. Verified 12 December 2026 on an Android 16 tablet, driven headlessly:
+a universal APK generated from the signed `.aab`, installed under a test
+app id.
 
 **Large screens: orientation, resizability, aspect ratio.**
 For apps targeting API 36, Android 16 ignores orientation/resizability/
@@ -146,12 +146,12 @@ app fills the window and is not pillarboxed. SmartNotes declares no
 limits (it declares `resizeableActivity="true"` and handles
 `orientation|screenSize|…` config changes without recreation, because the
 page is drawn to the surface it is given). No opt-out property is used:
-the app is ready for the unrestricted behaviour. On the lane (824dp
+the app is ready for the unrestricted behaviour. On the test display (824dp
 smallest width in both geometries) the window bounds equalled the full
 display in landscape (1400×876) and in a portrait resize (876×1400), and
 a note created and checked in landscape was intact, tick and all, after
 the resize and relaunch. A live rotation of one running display was not
-exercised (the lane display is fixed-size); the portrait-geometry
+exercised (the test display is fixed-size); the portrait-geometry
 relaunch covers the same window/config-change path.
 
 **Edge-to-edge.**
@@ -161,7 +161,7 @@ The shell already does: `setDecorFitsSystemWindows(false)`, transparent
 system bars with appearance matched to the theme, and a window-insets
 listener that pads the frame by the status-bar/cutout and tappable-element
 insets, so the page and dock clear the bars while the background runs
-under them (visible in the lane screenshots as the clock over the app).
+under them (visible in the test screenshots as the clock over the app).
 
 **Predictive back.**
 For targetSdk 36 on Android 16, predictive system animations are on by
@@ -170,7 +170,7 @@ with `android:enableOnBackInvokedCallback="true"` and `Main` registers an
 `OnBackInvokedCallback` (Android 13+) that applies the same rule as the
 old override: Rust takes the back (`Pad.back()` — commit text, close a
 page, leave for home), or the task steps aside (`moveTaskToBack`). The
-`onBackPressed` override remains for pre-13 devices. On the lane, Back
+`onBackPressed` override remains for pre-13 devices. On the test display, Back
 while typing committed the text and dismissed the keyboard (stayed in
 the note); a second Back returned to the library with the note saved.
 The gesture animation itself is the system's; the callback only decides.
@@ -252,13 +252,13 @@ a network call is added or changed.
   keystore (path and alias), and keystore/password files inside the repo.
 - The 16 KB check passes on `libsmartnotes.so` + `libonnxruntime.so` in
   the store build and fails on a deliberately 4 KB-aligned library.
-- Signed `.aab` → bundletool universal APK → installed on a Galaxy Tab
-  S8+ (Android 16) headless lane under a test app id: created a note,
+- Signed `.aab` → bundletool universal APK → installed on an Android 16
+  tablet, driven headlessly, under a test app id: created a note,
   typed `2x+6=14` then `2x=8` with the text tool, checker marked the
   second line with a green tick; Back committed the text, second Back
   returned to the library (predictive-back callback path); portrait
   resize (824dp) filled the display with no letterboxing and the note
   persisted; idle logs show `wake=None` with no further frames.
 - Not exercised: real S Pen pressure/latency, the physical display, a
-  live in-place rotation (fixed-size lane display; portrait geometry
+  live in-place rotation (fixed-size test display; portrait geometry
   used instead), and any Play Console upload (owner-only).

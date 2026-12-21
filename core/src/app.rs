@@ -268,13 +268,13 @@ type WrongSpan = Option<(String, (usize, usize))>;
 type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
 
 pub(crate) struct LiveFeedback {
-    message: String,
+    pub(crate) message: String,
     answer: Option<String>,
     pub(crate) wrong_text: Option<String>,
     pub(crate) wrong_span: Option<(usize, usize)>,
-    ghost_text: Option<String>,
+    pub(crate) ghost_text: Option<String>,
     ghost_changed: Option<(usize, usize)>,
-    final_answer: Option<String>,
+    pub(crate) final_answer: Option<String>,
 }
 
 /// Progressive local reveal depth for a wrong-step tip.
@@ -535,6 +535,11 @@ pub enum Hit {
     Question(usize),
     /// The writer's own done mark on question `.0`.
     QuestionDone(usize),
+    /// Open the answer-and-hint panel for a question.
+    QuestionPanel(usize),
+    QuestionPanelClose,
+    /// Show the corrected step past the hint.
+    QuestionPanelShow,
     /// Show question `.0` typeset instead of ink, or the ink again.
     Format(usize),
     /// Export question `.0` as a clean typeset PDF.
@@ -604,6 +609,8 @@ pub enum Hit {
     ReaderDelete,
     Ignore,
     ReadMode,
+    /// Full screen on or off.
+    Full,
     Panel,
     AddPage,
     GoPage(usize),
@@ -729,6 +736,8 @@ pub enum Ask {
     Awake(bool),
     /// The window's own bars should be dark.
     Dark(bool),
+    /// Give the window the whole screen, hiding the system's bars, or not.
+    Full(bool),
     Record(Id),
     StopRecording,
     Play(Id),
@@ -1111,6 +1120,11 @@ pub struct App {
     pub(crate) topic_tall: f32,
     /// The handwritten line whose reading is being typed over.
     pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
+    /// The open answer-and-hint panel, where it was drawn, and how far its
+    /// content can scroll.
+    pub(crate) qpanel: Option<crate::question_panel::QPanel>,
+    pub(crate) qpanel_rect: Rect,
+    pub(crate) qpanel_max: f32,
     /// The note settings were opened from (by stable note ID, never vec index).
     came: Option<Id>,
     /// The last switch flipped, on its way over.
@@ -1126,7 +1140,11 @@ pub struct App {
     pub(crate) room: u64,
     /// The tablet is in dark mode.
     night: bool,
-    told: (bool, bool),
+    told: (bool, bool, bool),
+    /// The shell is new and knows none of dark, awake or full screen yet.
+    retell: bool,
+    /// The page has the whole window: no header, no system bars.
+    pub(crate) full: bool,
     /// The colour being mixed.
     pub(crate) hsv: [f32; 3],
     dropper: bool,
@@ -1533,6 +1551,9 @@ impl App {
             topic_y: 0.0,
             topic_tall: 0.0,
             reading_target: None,
+            qpanel: None,
+            qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
+            qpanel_max: 0.0,
             came: None,
             flip: None,
             side_y: 0.0,
@@ -1543,7 +1564,9 @@ impl App {
             left: None,
             room: 0,
             night: false,
-            told: (false, false),
+            told: (false, false, false),
+            retell: false,
+            full: false,
             hsv: [0.6, 0.8, 1.0],
             dropper: false,
             asks: Vec::new(),
@@ -1781,8 +1804,11 @@ impl App {
     }
 
     fn leave(&mut self) {
+        self.qpanel = None;
         self.cancel();
         self.cancel_aid();
+        // The library and settings keep their header.
+        self.full = false;
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
@@ -1923,12 +1949,16 @@ impl App {
                 self.toast = None;
             }
         }
-        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some());
-        if want.0 != self.told.0 {
+        let want = (self.dark(), self.shelf.prefs.awake && self.note().is_some(), self.full);
+        let retell = std::mem::take(&mut self.retell);
+        if retell || want.0 != self.told.0 {
             self.asks.push(Ask::Dark(want.0));
         }
-        if want.1 != self.told.1 {
+        if retell || want.1 != self.told.1 {
             self.asks.push(Ask::Awake(want.1));
+        }
+        if retell || want.2 != self.told.2 {
+            self.asks.push(Ask::Full(want.2));
         }
         self.told = want;
         if self.playing.is_some() {
@@ -2650,7 +2680,10 @@ impl App {
         match self.screen {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
-            Screen::Note(_) => self.draw_note(),
+            Screen::Note(_) => {
+                self.draw_note();
+                self.draw_question_panel();
+            }
         }
         self.draw_menu();
         self.draw_dialog();
@@ -2679,6 +2712,43 @@ impl App {
             Theme::Dark => true,
             Theme::Tablet => self.night,
         }
+    }
+
+    /// A shell has a new surface or window (an Android activity made again,
+    /// a desktop window opened). It starts out not knowing dark, awake or
+    /// full screen, so the next frame says all three again.
+    pub fn shell_attached(&mut self) {
+        self.retell = true;
+        self.dirty = true;
+    }
+
+    /// The shell's window entered or left full screen by itself (the
+    /// system's own control), so the app follows instead of asking again.
+    pub fn shell_full(&mut self, on: bool) {
+        // An ask still on its way is not a change by the system.
+        if self.retell || self.told.2 != self.full {
+            return;
+        }
+        if on != self.full {
+            self.set_full(on);
+        }
+        self.told.2 = on;
+    }
+
+    /// F11 on a desktop: full screen on or off, in a note.
+    pub fn toggle_full(&mut self) {
+        if self.note().is_some() {
+            self.set_full(!self.full);
+        }
+    }
+
+    /// Gives the page the whole window, or brings the header and the
+    /// system's bars back.
+    pub(crate) fn set_full(&mut self, on: bool) {
+        (self.full, self.panel, self.menu) = (on, false, None);
+        self.chrome.go(1.0, self.now, 0.2);
+        self.ink_stale = true;
+        self.dirty = true;
     }
 
     /// The tablet went into dark mode, or came out of it.
@@ -3379,6 +3449,14 @@ impl App {
             Hit::QuestionRoom(q) => {
                 self.add_room(q, crate::room::ROOM_STEP);
             }
+            Hit::QuestionPanel(q) => self.open_question_panel(q),
+            Hit::QuestionPanelClose => self.close_question_panel(),
+            Hit::QuestionPanelShow => {
+                if let Some(p) = &mut self.qpanel {
+                    p.shown = true;
+                    self.dirty = true;
+                }
+            }
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -3465,6 +3543,7 @@ impl App {
             Hit::ExplainOnline => self.open_explain_consent(),
             Hit::ExplainSend => self.send_explanation(),
             Hit::ExplainCancel => self.cancel_explanation(),
+            Hit::Full => self.set_full(!self.full),
             Hit::ReadMode => {
                 self.reading ^= true;
                 self.selection = None;
@@ -4020,10 +4099,22 @@ impl App {
         self.typing.is_some()
     }
 
+    /// Escape from a hardware keyboard. Returns true when it dismissed something.
+    pub fn escape(&mut self) -> bool {
+        if self.pad.is_none() && self.typing.is_none() && self.qpanel.is_none() {
+            return false;
+        }
+        self.key('\u{1b}');
+        true
+    }
+
     /// A key from any keyboard. Backspace is '\u{8}', Escape '\u{1b}'.
     pub fn key(&mut self, c: char) {
         if self.pad.is_some() {
             return self.pad_key(c);
+        }
+        if c == '\u{1b}' && self.typing.is_none() && self.qpanel.is_some() {
+            return self.close_question_panel();
         }
         let Some(t) = &mut self.typing else { return };
         self.dirty = true;
@@ -4688,6 +4779,8 @@ impl App {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
             self.look_at(None);
+        } else if self.full {
+            self.set_full(false);
         } else if self.screen != Screen::Library {
             self.leave_for_home();
         } else if self.drawer && self.drawer_over() {
@@ -7838,6 +7931,11 @@ impl App {
         let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
+        } else if self.qpanel.is_some() && self.qpanel_rect.has(x, y) {
+            let most = self.qpanel_max;
+            if let Some(p) = &mut self.qpanel {
+                p.y = (p.y - dy).clamp(0.0, most);
+            }
         } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
