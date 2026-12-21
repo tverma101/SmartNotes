@@ -41,9 +41,11 @@ has_wrapper=0
 if [ -n "${RUSTC_WRAPPER:-}" ]; then
     has_wrapper=1
 elif [ "${SMARTNOTES_NO_SCCACHE:-}" != "1" ]; then
-    cargo_cfg="${CARGO_HOME:-$HOME/.cargo}/config.toml"
-    [ -f "$cargo_cfg" ] || cargo_cfg="${CARGO_HOME:-$HOME/.cargo}/config"
-    if grep -Eq '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' "$cargo_cfg" 2>/dev/null; then
+    # Cargo prefers the legacy extensionless file if both exist.
+    cargo_cfg="${CARGO_HOME:-$HOME/.cargo}/config"
+    [ -f "$cargo_cfg" ] || cargo_cfg="$cargo_cfg.toml"
+    if grep -Eq -e '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
+        -e "^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cargo_cfg" 2>/dev/null; then
         has_wrapper=1
     elif command -v sccache >/dev/null 2>&1; then
         export RUSTC_WRAPPER=sccache
