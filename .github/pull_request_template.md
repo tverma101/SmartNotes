@@ -1,44 +1,29 @@
-<!--
-One behavior per PR. The PR size check labels it size:XS to size:XXL.
-Keep every section. Guidance in these comments doesn't show in the PR.
--->
+<!-- Agents: fill every section and delete none. Rules are in AGENTS.md under "Pull requests". -->
 
-Fixes #
+Fixes #<!-- issue number, or "none" and why -->
 
-## Summary
+## Problem
 
-<!--
-Why this change, and what it does. Before: what happened. After: what happens now.
-For anything you can see, add a before/after screenshot or a short recording.
--->
+<!-- One or two sentences: what the user sees go wrong or can't do today. -->
+
+## Change
+
+<!-- One or two sentences: what the app does now instead. One behavior only.
+If the size label is size:XXL, add one line on why it can't be split. -->
+
+## Verification
+
+<!-- A list: each command you ran, then what it printed (pass, fail, or the
+key line). Name the test that covers this change. End with "Not checked:"
+and anything you didn't run or couldn't check, or "none". -->
 
 ## Tablet test
 
-<!--
-Nothing you see, touch, read or export changes? Write "Not needed" and label
-the PR no-device-test.
-Otherwise label it needs-device-test and keep it a draft. Write numbered steps
-for a lane build, each with what the owner should see. Only the owner ticks the box.
--->
+<!-- Write "Not needed" only if nothing drawn, touched, read or exported
+changes; then label the PR no-device-test.
+Otherwise label it needs-device-test, leave it a draft, and write numbered
+steps on a tablet build, each ending with what the owner should see. -->
 
 1.
 
-- [ ] Owner: tried on the tablet, works.
-
-## Test plan
-
-<!--
-The exact commands you ran and what they printed, or the screens you looked at.
-CI runs the tests and lint, so "tests pass" alone isn't enough: name the test
-that fails without this change and passes with it. If you added no test, say why.
-Say plainly what you didn't run or couldn't check.
--->
-
-## Notes for review
-
-<!--
-Anything left out, still grey, or risky. If it's size:XXL, why it can't be split.
-Never paste real notes, handwriting, names, emails or keys.
--->
-
-<!-- If an agent did the work, end with the model and tool that did it. -->
+<!-- Agents: end with "Made with" and the model and tool that did the work. -->
