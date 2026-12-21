@@ -1,4 +1,4 @@
-<!-- Dev / lane variant of the SmartNotes mark: distinct blue badge so test builds cannot be confused with the main app. -->
+<!-- Dev / test variant of the SmartNotes mark: distinct blue badge so test builds cannot be confused with the main app. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
     <!-- Solved-question mark shifted inside the adaptive-icon circle safe zone. -->

@@ -12,11 +12,12 @@
 - Never lose a note. A file that won't open is set aside, not overwritten.
 - Test behaviour in `core/tests/app.rs`. To see a change, run
   `cargo run --release -- out/` and look at the pictures.
-- Tablet test builds use `SMARTNOTES_APP_ID=com.tverma101.smartnotes.laneN`
-  (never the production id). `android/build.sh` automatically labels them
-  `SmartNotes Dev L<N>` (requiring `Dev` in any custom lane label) and swaps in
-  the blue `DEV` icon from `android/dev-res/`. Keep device kits, serials, APKs
-  and screenshots outside the repo, and never touch the real app or display 0.
+- Tablet test builds use a non-production `SMARTNOTES_APP_ID`, never the
+  production id. `android/build.sh` then puts `Dev` in the app's label and
+  uses the blue `DEV` icon from `android/dev-res/`. Keep device details, APKs
+  and screenshots outside the repo, and never touch the real app.
+- Local agent rules may live in `AGENTS.local.md`, which is not committed.
+  Read it first if it exists.
 
 ## Pull requests
 
