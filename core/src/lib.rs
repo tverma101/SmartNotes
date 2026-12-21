@@ -12,6 +12,7 @@ pub mod explainer;
 mod export;
 pub mod find;
 pub mod formula;
+pub mod glyphs;
 pub mod gpu;
 mod graph;
 pub mod hand;
