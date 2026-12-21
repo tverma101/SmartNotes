@@ -15468,8 +15468,8 @@ fn undoing_reading_correction_drops_stale_verdict() {
         d.app.note().unwrap().line_states().get(&0).is_none(),
         "stale verdicts must be dropped on undo of a reading correction"
     );
-    assert!(d.app.note().unwrap().line_texts.get(&0).is_none());
-    assert!(d.app.note().unwrap().line_sigs.get(&0).is_none());
+    assert!(!d.app.note().unwrap().line_texts.contains_key(&0));
+    assert!(!d.app.note().unwrap().line_sigs.contains_key(&0));
     d.wait(0.2);
     assert!(d.app.read_due(&mut reader), "undo must re-queue and re-read the note");
     let after_undo = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
