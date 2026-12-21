@@ -608,6 +608,9 @@ impl App {
     /// a later right line at the same step knows an earlier try failed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_decided(&mut self, note: u64, question: u64, place: u64, finger_text: &str, previous: Option<&str>, line: &str, state: &LineState) {
+        if !self.shelf.prefs.progress {
+            return;
+        }
         let right = match state {
             LineState::Proven
             | LineState::Recovered
@@ -644,9 +647,6 @@ impl App {
         // One event per step and verdict: the same line read again, or
         // lightly rewritten with the same verdict, is not new work.
         if self.progress.events.iter().any(|e| e.key == key || (e.step == step && e.right == right)) {
-            return;
-        }
-        if !self.shelf.prefs.progress {
             return;
         }
         let help = self.progress_help.remove(&step);
@@ -719,6 +719,9 @@ impl App {
 
     /// Marks help as opened on one handwritten step.
     pub(crate) fn note_help_handwritten(&mut self, i: usize, q: usize, l: usize) {
+        if !self.shelf.prefs.progress {
+            return;
+        }
         if let Some(note) = self.notes.get(i) {
             if !note.demo {
                 let step = step_key(note_key(note.id), q as u64, l as u64);
@@ -729,6 +732,9 @@ impl App {
 
     /// Marks help as opened on one typed paragraph.
     pub(crate) fn note_help_typed(&mut self, i: usize, k: usize, para: usize) {
+        if !self.shelf.prefs.progress {
+            return;
+        }
         if let Some(note) = self.notes.get(i) {
             if !note.demo {
                 let step = step_key(note_key(note.id), k as u64 ^ 0x7479_7065, para as u64);
@@ -903,5 +909,20 @@ mod tests {
         assert_eq!(fs::read(dir.join("progress.unreadable")).unwrap(), b"not json");
         assert_eq!(fs::read(dir.join("progress-2.unreadable")).unwrap(), b"also not json");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempts_while_history_is_off_do_not_affect_later_first_try() {
+        let mut app = App::new(800.0, 600.0, 1.0);
+        app.shelf.prefs.progress = false;
+        let wrong = LineState::Wrong { counterexample: crate::math::Counterexample::x(crate::math::Rational::ZERO) };
+        app.record_decided(42, 0, 1, "x=5", Some("x+1=4"), "x=5", &wrong);
+        assert!(app.progress.events.is_empty());
+        assert!(app.progress_attempts.is_empty());
+
+        app.shelf.prefs.progress = true;
+        app.record_decided(42, 0, 1, "x=3", Some("x+1=4"), "x=3", &LineState::Proven);
+        assert_eq!(app.progress.events.len(), 1);
+        assert!(app.progress.events[0].first_try, "OFF-mode attempt must not spoil first_try");
     }
 }
