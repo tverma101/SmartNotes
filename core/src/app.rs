@@ -3957,6 +3957,15 @@ impl App {
         self.typing.is_some()
     }
 
+    /// Escape from a hardware keyboard. Returns true when it dismissed something.
+    pub fn escape(&mut self) -> bool {
+        if self.pad.is_none() && self.typing.is_none() && self.qpanel.is_none() {
+            return false;
+        }
+        self.key('\u{1b}');
+        true
+    }
+
     /// A key from any keyboard. Backspace is '\u{8}', Escape '\u{1b}'.
     pub fn key(&mut self, c: char) {
         if self.pad.is_some() {

@@ -53,6 +53,7 @@ enum Msg {
     },
     Hover,
     Back(SyncSender<bool>),
+    Escape(SyncSender<bool>),
     Save(SyncSender<()>),
     Key(char),
     Done {
@@ -698,6 +699,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 Msg::Back(done) => {
                     let _ = done.send(app.as_mut().is_some_and(|a| a.back()));
                 }
+                Msg::Escape(done) => {
+                    let _ = done.send(app.as_mut().is_some_and(|a| a.escape()));
+                }
             }
             next = rx.try_recv().ok();
         }
@@ -1079,6 +1083,16 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_back(
 ) -> u8 {
     let (tx, rx) = sync_channel(1);
     send(Msg::Back(tx));
+    rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false) as u8
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_escape(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u8 {
+    let (tx, rx) = sync_channel(1);
+    send(Msg::Escape(tx));
     rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false) as u8
 }
 
