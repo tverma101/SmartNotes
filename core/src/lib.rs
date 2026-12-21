@@ -38,6 +38,7 @@ pub mod concepts;
 mod question_panel;
 pub mod read;
 pub mod reader;
+mod reading;
 #[cfg(feature = "onnx-reader")]
 pub mod reader_onnx;
 pub mod room;
