@@ -15436,3 +15436,51 @@ fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
     let _ = std::fs::remove_dir_all(&fresh);
     let _ = std::fs::remove_dir_all(&dirpath);
 }
+
+#[test]
+fn undoing_reading_correction_drops_stale_verdict() {
+    use smartnotes::check::LineState;
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9"), strong_read("x=4")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.2);
+    let before_fix = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert!(!matches!(before_fix.get(1), Some(LineState::Proven)), "precondition: line 1 must not be Proven: {before_fix:?}");
+
+    // Fix line 1 from misread "2x=9" to "2x=8" -> line 1 turns Proven.
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.write("8");
+    d.app.key('\n');
+    d.wait(0.2);
+    let after_fix = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert!(matches!(after_fix.get(1), Some(LineState::Proven)), "expected Proven after correction: {after_fix:?}");
+
+    // Undo must drop the stale Proven verdict immediately and re-read cleanly.
+    d.app.undo();
+    assert!(d.app.note().unwrap().corrections.is_empty());
+    assert!(
+        d.app.note().unwrap().line_states().get(&0).is_none(),
+        "stale verdicts must be dropped on undo of a reading correction"
+    );
+    assert!(d.app.note().unwrap().line_texts.get(&0).is_none());
+    assert!(d.app.note().unwrap().line_sigs.get(&0).is_none());
+    d.wait(0.2);
+    assert!(d.app.read_due(&mut reader), "undo must re-queue and re-read the note");
+    let after_undo = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert_eq!(after_undo, before_fix, "undo re-read must restore the pre-fix verdict");
+
+    // Redo restores the correction, clears cached verdicts, and re-reads back to Proven.
+    d.app.redo();
+    assert_eq!(d.app.note().unwrap().corrections.len(), 1);
+    assert!(d.app.note().unwrap().line_states().get(&0).is_none());
+    d.wait(0.2);
+    assert!(d.app.read_due(&mut reader), "redo must re-queue and re-read the note");
+    let after_redo = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert!(matches!(after_redo.get(1), Some(LineState::Proven)), "expected Proven after redo re-read: {after_redo:?}");
+}

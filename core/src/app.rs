@@ -4596,10 +4596,13 @@ impl App {
         // A completion mark is metadata, not ink: undoing it must not throw
         // away the checker's marks on every other line. The typeset choice
         // is the same kind of mark, and needs the ink redrawn either way.
-        let (mark, frame, touches_typing) = {
+        // Undoing or redoing a reading correction changes what the checker
+        // was told, so old verdicts must be dropped and read again.
+        let (mark, frame, corrections, touches_typing) = {
             let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
             let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
             let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let corrections = matches!(undo, Some(Undo::Corrections(_)));
             let touches_typing = match (&self.typing, undo) {
                 (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
                     Undo::Flip(ids) => ids.contains(k),
@@ -4609,7 +4612,7 @@ impl App {
                 },
                 _ => false,
             };
-            (mark, frame, touches_typing)
+            (mark, frame, corrections, touches_typing)
         };
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
@@ -4633,6 +4636,17 @@ impl App {
             if let Screen::Note(i) = self.screen {
                 self.touch(i);
             }
+        } else if corrections {
+            if let Screen::Note(i) = self.screen {
+                let note_id = self.notes[i].id;
+                let qs: Vec<usize> = (0..self.notes[i].questions.len()).collect();
+                for q in qs {
+                    self.read.invalidate_question(note_id, q);
+                }
+                self.notes[i].forget_verdicts();
+            }
+            self.invalidate_reader(false);
+            self.ink_changed();
         } else if let Some(q) = frame {
             self.question_ink_changed(q);
         } else {
