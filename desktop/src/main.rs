@@ -264,7 +264,9 @@ impl ApplicationHandler<Event> for Shell {
                 let command = self.keys.super_key() || self.keys.control_key();
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => {
-                        self.app.back();
+                        if !event.repeat && !self.app.escape() {
+                            self.app.back();
+                        }
                     }
                     Key::Named(NamedKey::F11) => {
                         if !event.repeat {

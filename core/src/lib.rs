@@ -31,6 +31,7 @@ mod numeric;
 mod paper;
 pub mod pdftext;
 pub mod print;
+mod question_panel;
 pub mod read;
 pub mod reader;
 #[cfg(feature = "onnx-reader")]

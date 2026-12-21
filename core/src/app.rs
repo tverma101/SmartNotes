@@ -268,13 +268,13 @@ type WrongSpan = Option<(String, (usize, usize))>;
 type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
 
 pub(crate) struct LiveFeedback {
-    message: String,
+    pub(crate) message: String,
     answer: Option<String>,
     pub(crate) wrong_text: Option<String>,
     pub(crate) wrong_span: Option<(usize, usize)>,
-    ghost_text: Option<String>,
+    pub(crate) ghost_text: Option<String>,
     ghost_changed: Option<(usize, usize)>,
-    final_answer: Option<String>,
+    pub(crate) final_answer: Option<String>,
 }
 
 /// Progressive local reveal depth for a wrong-step tip.
@@ -535,6 +535,11 @@ pub enum Hit {
     Question(usize),
     /// The writer's own done mark on question `.0`.
     QuestionDone(usize),
+    /// Open the answer-and-hint panel for a question.
+    QuestionPanel(usize),
+    QuestionPanelClose,
+    /// Show the corrected step past the hint.
+    QuestionPanelShow,
     /// Show question `.0` typeset instead of ink, or the ink again.
     Format(usize),
     /// Export question `.0` as a clean typeset PDF.
@@ -1109,6 +1114,11 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
+    /// The open answer-and-hint panel, where it was drawn, and how far its
+    /// content can scroll.
+    pub(crate) qpanel: Option<crate::question_panel::QPanel>,
+    pub(crate) qpanel_rect: Rect,
+    pub(crate) qpanel_max: f32,
     /// The note settings were opened from (by stable note ID, never vec index).
     came: Option<Id>,
     /// The last switch flipped, on its way over.
@@ -1534,6 +1544,9 @@ impl App {
             topic: Topic::Ai,
             topic_y: 0.0,
             topic_tall: 0.0,
+            qpanel: None,
+            qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
+            qpanel_max: 0.0,
             came: None,
             flip: None,
             side_y: 0.0,
@@ -1784,6 +1797,7 @@ impl App {
     }
 
     fn leave(&mut self) {
+        self.qpanel = None;
         self.cancel();
         self.cancel_aid();
         // The library and settings keep their header.
@@ -2657,7 +2671,10 @@ impl App {
         match self.screen {
             Screen::Library => self.draw_library(),
             Screen::Settings => self.draw_settings(),
-            Screen::Note(_) => self.draw_note(),
+            Screen::Note(_) => {
+                self.draw_note();
+                self.draw_question_panel();
+            }
         }
         self.draw_menu();
         self.draw_dialog();
@@ -3411,6 +3428,14 @@ impl App {
             Hit::QuestionRoom(q) => {
                 self.add_room(q, crate::room::ROOM_STEP);
             }
+            Hit::QuestionPanel(q) => self.open_question_panel(q),
+            Hit::QuestionPanelClose => self.close_question_panel(),
+            Hit::QuestionPanelShow => {
+                if let Some(p) = &mut self.qpanel {
+                    p.shown = true;
+                    self.dirty = true;
+                }
+            }
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -4048,10 +4073,22 @@ impl App {
         self.typing.is_some()
     }
 
+    /// Escape from a hardware keyboard. Returns true when it dismissed something.
+    pub fn escape(&mut self) -> bool {
+        if self.pad.is_none() && self.typing.is_none() && self.qpanel.is_none() {
+            return false;
+        }
+        self.key('\u{1b}');
+        true
+    }
+
     /// A key from any keyboard. Backspace is '\u{8}', Escape '\u{1b}'.
     pub fn key(&mut self, c: char) {
         if self.pad.is_some() {
             return self.pad_key(c);
+        }
+        if c == '\u{1b}' && self.typing.is_none() && self.qpanel.is_some() {
+            return self.close_question_panel();
         }
         let Some(t) = &mut self.typing else { return };
         self.dirty = true;
@@ -7853,6 +7890,11 @@ impl App {
         let panel = rect(self.w - PANEL, self.head(), PANEL, self.h - self.head());
         if self.screen == Screen::Settings {
             self.topic_y = (self.topic_y - dy).clamp(0.0, (self.topic_tall - self.h).max(0.0));
+        } else if self.qpanel.is_some() && self.qpanel_rect.has(x, y) {
+            let most = self.qpanel_max;
+            if let Some(p) = &mut self.qpanel {
+                p.y = (p.y - dy).clamp(0.0, most);
+            }
         } else if self.screen == Screen::Library && x < self.side_w {
             self.side_y = (self.side_y - dy).clamp(0.0, self.side_tall.max(0.0));
         } else if self.screen == Screen::Library {
