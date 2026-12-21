@@ -551,6 +551,8 @@ pub enum Hit {
     LiveStep(usize, usize),
     /// The proved corrected equation row inside an open wrong-step tip.
     LiveTipGhost(usize, usize),
+    /// Say what a handwritten line really says: question and line.
+    LiveFix(usize, usize),
     /// The open wrong-step tip card backdrop (captures drag-down/drag-up).
     LiveTipCard(usize, usize),
     /// A printed row on the question's page: `.0` the question, `.1` the
@@ -931,6 +933,8 @@ pub(crate) enum Field {
     ExplainerModelFilter,
     /// AI settings: a new explainer API key being typed (masked).
     ExplainerKey,
+    /// What a misread handwritten line really says.
+    ReadingCorrection,
 }
 
 pub(crate) struct Typing {
@@ -1117,6 +1121,8 @@ pub struct App {
     pub topic: Topic,
     pub(crate) topic_y: f32,
     pub(crate) topic_tall: f32,
+    /// The handwritten line whose reading is being typed over.
+    pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
     /// What handwritten sums ending in '=' come to, per question, with the
     /// transcripts they were worked out from. Drawn only while the note
     /// still holds those same transcripts; never saved.
@@ -1551,6 +1557,7 @@ impl App {
             topic: Topic::Ai,
             topic_y: 0.0,
             topic_tall: 0.0,
+            reading_target: None,
             live_answers: Default::default(),
             qpanel: None,
             qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
@@ -2054,6 +2061,7 @@ impl App {
                 continue;
             };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
+            let outcome = self.corrected_outcome(id, q, outcome);
             let crate::reader::Outcome { states, texts, answers } = outcome;
             if self.apply_read(&job, states) {
                 self.live_answers.insert((self.notes[i].id, q), (texts.clone(), answers));
@@ -2590,6 +2598,7 @@ impl App {
         }
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
+        let outcome = self.corrected_outcome(job.note, job.question, outcome);
         let crate::reader::Outcome { states, texts, answers } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
@@ -2849,7 +2858,7 @@ impl App {
                 // keep its path, so once it moves like a stroke it can begin
                 // where the pointer came down. A tap that stays put still
                 // opens the line's feedback.
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..), ..)) if id == p.id);
+                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..) | Hit::LiveFix(..), ..)) if id == p.id);
                 let on_print =
                     matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
                 let write = self.pointer_writes_ink(p.kind) && (on_line || on_print);
@@ -3018,7 +3027,19 @@ impl App {
         self.fling = None;
         self.pressed_path.clear();
         self.dirty = true;
-        let hit = self.hits.iter().enumerate().rev().find(|(_, (a, _))| a.has(p.x, p.y)).map(|(k, (_, h))| (k, *h));
+        let hit = self
+            .hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (a, _))| a.has(p.x, p.y))
+            .map(|(k, (_, h))| (k, *h))
+            .filter(|(_, h)| {
+                !(matches!(h, Hit::LiveStep(..) | Hit::PrintLine(..))
+                    && !self.reading
+                    && self.selection.is_some()
+                    && self.on_selection(p.x, p.y))
+            });
         if let Some((k, h)) = hit {
             self.menu_at = [p.x, p.y];
             // Two taps on one button can be queued before the next frame.
@@ -3484,6 +3505,11 @@ impl App {
                     if wrong {
                         self.advance_live_tip(q, l);
                     }
+                }
+            }
+            Hit::LiveFix(q, l) => {
+                if let Some(target) = self.tip_target(q, l) {
+                    self.open_reading(target);
                 }
             }
             // A tap shows one more level, the same as a pull down.
@@ -4204,6 +4230,7 @@ impl App {
                 self.explain_key = text;
                 self.explain_key_for = explainer::parse_endpoint(self.explain_shown_base()).ok().map(|e| e.origin());
             }
+            Field::ReadingCorrection => self.finish_reading(keep, &text),
             Field::Search if !keep => self.search.clear(),
             Field::Words(k, was) => {
                 let equation = std::mem::take(&mut self.aid.equation);
@@ -4682,10 +4709,13 @@ impl App {
         // A completion mark is metadata, not ink: undoing it must not throw
         // away the checker's marks on every other line. The typeset choice
         // is the same kind of mark, and needs the ink redrawn either way.
-        let (mark, frame, touches_typing) = {
+        // Undoing or redoing a reading correction changes what the checker
+        // was told, so old verdicts must be dropped and read again.
+        let (mark, frame, corrections, touches_typing) = {
             let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
             let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
             let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let corrections = matches!(undo, Some(Undo::Corrections(_)));
             let touches_typing = match (&self.typing, undo) {
                 (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
                     Undo::Flip(ids) => ids.contains(k),
@@ -4695,7 +4725,7 @@ impl App {
                 },
                 _ => false,
             };
-            (mark, frame, touches_typing)
+            (mark, frame, corrections, touches_typing)
         };
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
@@ -4719,6 +4749,17 @@ impl App {
             if let Screen::Note(i) = self.screen {
                 self.touch(i);
             }
+        } else if corrections {
+            if let Screen::Note(i) = self.screen {
+                let note_id = self.notes[i].id;
+                let qs: Vec<usize> = (0..self.notes[i].questions.len()).collect();
+                for q in qs {
+                    self.read.invalidate_question(note_id, q);
+                }
+                self.notes[i].forget_verdicts();
+            }
+            self.invalidate_reader(false);
+            self.ink_changed();
         } else if let Some(q) = frame {
             self.question_ink_changed(q);
         } else {

@@ -15530,6 +15530,90 @@ fn a_typed_key_is_saved_only_for_the_address_it_was_typed_for() {
 }
 
 #[test]
+fn undoing_reading_correction_drops_stale_verdict() {
+    use smartnotes::check::LineState;
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    d.app.set_read_pause(0.1);
+    draw_line(&mut d, 280.0);
+    let n = d.app.note().unwrap().clone();
+    let mut reader = Fixture::for_lines(&n, 0, &[strong_read("2x+6=14"), strong_read("2x=9"), strong_read("x=4")]);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.2);
+    let before_fix = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert!(!matches!(before_fix.get(1), Some(LineState::Proven)), "precondition: line 1 must not be Proven: {before_fix:?}");
+
+    // Fix line 1 from misread "2x=9" to "2x=8" -> line 1 turns Proven.
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.write("8");
+    d.app.key('\n');
+    d.wait(0.2);
+    let after_fix = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert!(matches!(after_fix.get(1), Some(LineState::Proven)), "expected Proven after correction: {after_fix:?}");
+
+    // Undo must drop the stale Proven verdict immediately and re-read cleanly.
+    d.app.undo();
+    assert!(d.app.note().unwrap().corrections.is_empty());
+    assert!(
+        d.app.note().unwrap().line_states().get(&0).is_none(),
+        "stale verdicts must be dropped on undo of a reading correction"
+    );
+    assert!(!d.app.note().unwrap().line_texts.contains_key(&0));
+    assert!(!d.app.note().unwrap().line_sigs.contains_key(&0));
+    d.wait(0.2);
+    assert!(d.app.read_due(&mut reader), "undo must re-queue and re-read the note");
+    let after_undo = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert_eq!(after_undo, before_fix, "undo re-read must restore the pre-fix verdict");
+
+    // Redo restores the correction, clears cached verdicts, and re-reads back to Proven.
+    d.app.redo();
+    assert_eq!(d.app.note().unwrap().corrections.len(), 1);
+    assert!(d.app.note().unwrap().line_states().get(&0).is_none());
+    d.wait(0.2);
+    assert!(d.app.read_due(&mut reader), "redo must re-queue and re-read the note");
+    let after_redo = d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default();
+    assert!(matches!(after_redo.get(1), Some(LineState::Proven)), "expected Proven after redo re-read: {after_redo:?}");
+}
+
+#[test]
+fn a_moved_reading_correction_can_be_edited_then_cleared() {
+    let mut d = live_desk();
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    d.write("x=4");
+    d.app.key('\n');
+    let original = d.app.note().unwrap().corrections[0].clone();
+
+    // Move the intact second line sideways within its question using the lasso.
+    let c = d.app.scene.camera;
+    let at = |x, y| [c.x + c.zoom * x, c.y + c.zoom * y];
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[at(28.0, 158.0), at(255.0, 158.0), at(255.0, 201.0), at(28.0, 201.0), at(28.0, 160.0)]);
+    d.drag(Kind::Pen, at(145.0, 180.0), at(195.0, 180.0));
+    d.wait(0.3);
+
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    d.app.key('\u{8}');
+    d.write("5");
+    d.app.key('\n');
+    let corrections = &d.app.note().unwrap().corrections;
+    assert_eq!(corrections.len(), 1, "editing the moved line replaces its statement");
+    assert_eq!(corrections[0].text, "x=5", "the moved line opens with its previous correction");
+    assert_eq!(corrections[0].key, original.key);
+    assert!(corrections[0].anchor[0] - original.anchor[0] > 1.0);
+
+    d.app.tap(Hit::LiveFix(0, 1));
+    for _ in "x=5".chars() {
+        d.app.key('\u{8}');
+    }
+    d.app.key('\n');
+    assert!(d.app.note().unwrap().corrections.is_empty(), "Clear cannot revive the old statement");
+}
+
+#[test]
 fn full_screen_hides_the_header_and_back_brings_it_back() {
     let mut d = Desk::demo();
     assert!(d.app.place(Hit::Home).is_some(), "the header is there to begin with");
@@ -15556,4 +15640,56 @@ fn full_screen_hides_the_header_and_back_brings_it_back() {
     d.app.shell_attached();
     d.wait(0.1);
     assert!(d.app.asks.iter().any(|a| matches!(a, Ask::Full(false))), "a new window hears full screen again");
+}
+
+#[test]
+fn reading_correction_refreshes_visible_live_answer_without_waiting_for_reader() {
+    use smartnotes::reader::{Fixture, Read};
+    let mut d = live_desk();
+    d.app.shelf.prefs.live_sums = true;
+    draw_line(&mut d, 280.0);
+    let note = d.app.note().unwrap().clone();
+    let reads = [
+        Read::sure_with_alternatives("24+5=", vec!["24+6=".into()]).with_min_prob(1.0),
+        strong_read("12+3="),
+        strong_read("x=4"),
+    ];
+    let mut reader = Fixture::for_lines(&note, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s == "15"));
+
+    assert!(!d.app.scene.text.drawn_text().iter().any(|s| s == "29"));
+
+    tap_live_line(&mut d, 0, 1);
+    d.wait(0.4);
+    d.press(Hit::LiveFix(0, 1));
+    assert!(d.app.is_typing());
+    for _ in "12+3=".chars() {
+        d.app.key('\u{8}');
+    }
+    d.write("12+7=");
+    d.app.key('\n');
+    assert_eq!(d.app.note().unwrap().line_texts[&0][1], "12+7=");
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(!drawn.iter().any(|s| s == "15"), "don't show the stale answer: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "29"), "do not turn an untouched ambiguous reading into an answer: {drawn:?}");
+    assert!(drawn.iter().any(|s| s == "19"), "expected the corrected answer immediately: {drawn:?}");
+
+    // New ink queues another read. The reader still disagrees with the
+    // typed line, and its alternatives still govern the untouched line.
+    draw_line(&mut d, 380.0);
+    let note = d.app.note().unwrap().clone();
+    let mut reads = reads.to_vec();
+    reads.push(strong_read("x=4"));
+    let mut reader = Fixture::for_lines(&note, 0, &reads);
+    assert!(d.app.read_due(&mut reader));
+    d.app.scene.text.record_text(true);
+    d.wait(0.2);
+    let drawn = d.app.scene.text.drawn_text();
+    assert!(drawn.iter().any(|s| s == "19"), "the reader cannot overwrite the correction: {drawn:?}");
+    assert!(!drawn.iter().any(|s| s == "29"), "the untouched reading remains ambiguous: {drawn:?}");
 }

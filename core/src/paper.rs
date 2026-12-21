@@ -1525,6 +1525,23 @@ impl App {
         if let Some(ref al) = answer_lay {
             row(self, al, answer_a, None, &mut yy);
         }
+        // The way to say what the line really says, when the reader got it
+        // wrong or could not read it. An underlined text button. A quiet
+        // tip says nothing at rest, so there it waits until the tip opens.
+        let mut fix_hit: Option<Rect> = None;
+        if !self.reading && (revealed || !quiet) && self.tip_target(h.q, h.line).is_some() {
+            let label = match h.wrong_text.as_deref() {
+                Some(t) if !t.trim().is_empty() => "Fix reading",
+                _ => "Type this line",
+            };
+            let baseline = yy + 30.0;
+            let t = &mut self.scene.text;
+            let l = &mut self.scene.over;
+            let end = l.text(t, Face::Regular, 17.0, x, baseline, alpha(ink, k), label);
+            l.fill(rect(x, baseline + 4.0, end - x, 1.0), alpha(muted, k));
+            fix_hit = Some(self.camera.to_screen(rect(x - 6.0, baseline - 18.0, end - x + 12.0, 28.0)));
+            yy = baseline + 10.0;
+        }
         // The whole tip is the handle: a tap or pull anywhere on it moves it
         // on. Only wrong steps take it, so other tips stay out of the way of
         // two-finger pinch and zoom.
@@ -1537,6 +1554,10 @@ impl App {
         }
         if let Some(gr) = ghost_hit {
             self.hit(gr, Hit::LiveTipGhost(hq, hline));
+        }
+        // Registered after the card so a tap on it is never a drag.
+        if let Some(r) = fix_hit {
+            self.hit(r, Hit::LiveFix(hq, hline));
         }
         let mut tip_bottom = yy + 8.0;
         if can_explain {
