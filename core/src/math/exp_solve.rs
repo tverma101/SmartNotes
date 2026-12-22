@@ -459,6 +459,15 @@ struct WithRoot {
     d: Polynomial,
 }
 
+/// `expr` as `(a + b sqrt(u))/d`, written `(a, b, d, u)` in lowest terms, when it
+/// has at most one square root. With none, `u` is zero.
+pub(crate) fn one_root(expr: &Expr) -> Option<(Polynomial, Polynomial, Polynomial, Polynomial)> {
+    let mut under = None;
+    let WithRoot { a, b, d } = with_root(expr, &mut under)?;
+    let shared = a.gcd_poly(&b).ok()?.gcd_poly(&d).ok()?;
+    Some((a.div_exact(&shared).ok()?, b.div_exact(&shared).ok()?, d.div_exact(&shared).ok()?, under.unwrap_or_else(|| Polynomial::constant(Rational::ZERO))))
+}
+
 /// Reads `expr` over `s = sqrt(u)`, finding `u` on the way.
 fn with_root(expr: &Expr, under: &mut Option<Polynomial>) -> Option<WithRoot> {
     let zero = || Polynomial::constant(Rational::ZERO);
