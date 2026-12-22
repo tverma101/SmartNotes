@@ -1,4 +1,4 @@
-//! The v2.1 line reader bundle, behind the reader seam.
+//! The pinned line reader bundle, behind the reader seam.
 //!
 //! Core verifies a local bundle against compiled-in SHA-256 pins, turns the
 //! grouped line ink from `line_input` into the bundle's 512x256 tensor,
@@ -49,8 +49,9 @@ pub const ALT_RUNNER_MIN: f64 = 0.03;
 /// three seeds (the most plausible positions) are continued.
 pub const CONTINUATION_RUNNER_MIN: f64 = 0.04;
 const MAX_CONTINUATION_SEEDS: usize = 3;
-/// Platt calibration fitted for this bundle on held-out generated rows.
-/// It only reports a calibrated correctness probability; the gate below
+/// Platt calibration fitted on held-out generated rows for the previous
+/// bundle (same architecture and tokenizer); not refitted. It only
+/// reports a calibrated correctness probability; the gate below
 /// compares the raw minimum with the verified calibration bound, or with
 /// [`READABLE_BOUND`] when no calibration is supplied.
 pub const PLATT_SLOPE: f64 = 0.913646;
@@ -70,8 +71,8 @@ pub const SELF_LEN: usize = 8 * 16 * 24;
 /// so a foreign or altered bundle simply leaves every line grey.
 pub const PINNED: [(&str, &str); 4] = [
     ("config.json", "52579f0f77838a20f0b33c51993cb3019ab50333271c01d9bad59dd665a27213"),
-    ("decoder_step_int8.onnx", "b23d573fe128d8c3b664c3f73a8f795be505fe55a7c44bfb8c875719834bf204"),
-    ("encoder_int8.onnx", "97527f167b8197e0ec261f9c0c48de7dee58a5240e2178bc35934f0873652f46"),
+    ("decoder_step_int8.onnx", "29396d2ebd6b5c42fc03d04aef71cde1079c0ce6b425a8237b8a27200986c6df"),
+    ("encoder_int8.onnx", "a323e9f5ceeb68d4602cf11605a42a4abd31331dd6bcd7a23a12885513410aaf"),
     ("tokenizer.json", "3218172b62f33d8e13d115c31f3aaea7d1df9eaf660d073cf2244c8efb0d4669"),
 ];
 pub const ENCODER_FILE: &str = "encoder_int8.onnx";
@@ -80,11 +81,18 @@ pub const TOKENIZER_FILE: &str = "tokenizer.json";
 pub const CONFIG_FILE: &str = "config.json";
 pub const MANIFEST_FILE: &str = "MANIFEST.json";
 pub const CALIBRATION_FILE: &str = "tablet-reading-calibration.json";
-/// Compiled pin for the one supported calibration file. A bundle that
-/// carries a calibration file must match this digest and list it in its
-/// manifest; a modified file refuses to load. Bundles without the file
+/// Compiled pin for the one supported calibration file, if any. A bundle
+/// that carries a calibration file must match this digest and list it in
+/// its manifest; a modified file refuses to load. Bundles without the file
 /// fall back to [`READABLE_BOUND`].
-pub const CALIBRATION_SHA256: &str = "cc33ddf19fa4d1aec38b0123fc0e3e5e90c09298d3420160f386ea400f14c005";
+///
+/// No calibration has been fitted for the pinned bundle yet. The previous
+/// bundle's file (sha256 `cc33ddf1…`) is stamped for digest `3200bce7…`,
+/// so it could only ever refuse every line here; with no pin, a bundle
+/// that still carries it fails to load with a calibration mismatch
+/// instead of loading and leaving every line grey. Refit a calibration
+/// for this digest, then pin its file here.
+pub const CALIBRATION_SHA256: Option<&str> = None;
 /// Hard floor for any file-supplied confidence gate. The pinned
 /// calibration file's own threshold equals [`READABLE_BOUND`], so this
 /// floor never weakens the genuine calibration; it only stops a crafted
@@ -743,8 +751,8 @@ fn install_bundle_with(
 fn calibration_coverage(file_sha: Option<&str>, manifest_sha: Option<&str>) -> Result<(), BundleError> {
     match (file_sha, manifest_sha) {
         (None, None) => Ok(()),
-        (Some(sha), Some(listed)) if sha == CALIBRATION_SHA256 && listed == CALIBRATION_SHA256 => Ok(()),
-        (Some(sha), _) if sha != CALIBRATION_SHA256 => Err(BundleError::Mismatch(CALIBRATION_FILE)),
+        (Some(sha), Some(listed)) if Some(sha) == CALIBRATION_SHA256 && Some(listed) == CALIBRATION_SHA256 => Ok(()),
+        (Some(sha), _) if Some(sha) != CALIBRATION_SHA256 => Err(BundleError::Mismatch(CALIBRATION_FILE)),
         _ => Err(BundleError::BadManifest),
     }
 }
@@ -2095,7 +2103,7 @@ mod tests {
 
     #[test]
     fn bundle_digest_is_the_pinned_one() {
-        assert_eq!(bundle_digest(), "3200bce7230ae56e4c7b5489ba5896258d71dc69ac46efd06914d6561f732e2f");
+        assert_eq!(bundle_digest(), "67e3920a0fa4fa4c4d7c87f397eb743e75a2cf0086a28d3759dfc9077d27e5c2");
     }
 
     #[test]
@@ -2272,8 +2280,11 @@ mod tests {
         let mut r = reader(vec![(18, 0.99), (2, 0.99)]);
         r.calibration = Some(Calibration { threshold: 0.9, recognizer: "checkpoint=sha256-0000000000000000".into() });
         assert_eq!(r.read_detailed(&ink_input()).why, Some(Why::UnverifiedCalibration));
-        let parsed = Calibration::parse("{\"doubtfulThreshold\":0.9,\"recognizer\":\"checkpoint=sha256-3200bce7230ae56e\"}").unwrap();
+        let parsed = Calibration::parse("{\"doubtfulThreshold\":0.9,\"recognizer\":\"checkpoint=sha256-67e3920a0fa4fa4c\"}").unwrap();
         assert!(parsed.verified_for(&bundle()));
+        // The Platt constants were fitted for the previous bundle and are not
+        // refitted; this checks the mapping's formula, not this bundle's
+        // calibrated correctness.
         assert!((calibrated(0.9).unwrap() - 0.752).abs() < 0.01);
         assert!(calibrated(2.0).is_none());
     }
@@ -2334,12 +2345,27 @@ mod tests {
     #[test]
     fn calibration_coverage_requires_pin_and_manifest_entry() {
         let zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+        // The previous bundle's calibration file, stamped for another digest.
+        let previous = "cc33ddf19fa4d1aec38b0123fc0e3e5e90c09298d3420160f386ea400f14c005";
         assert_eq!(calibration_coverage(None, None), Ok(()));
-        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), Some(CALIBRATION_SHA256)), Ok(()));
-        assert_eq!(calibration_coverage(Some(zeros), Some(CALIBRATION_SHA256)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
-        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), None), Err(BundleError::BadManifest));
-        assert_eq!(calibration_coverage(Some(CALIBRATION_SHA256), Some(zeros)), Err(BundleError::BadManifest));
-        assert_eq!(calibration_coverage(None, Some(CALIBRATION_SHA256)), Err(BundleError::BadManifest));
+        assert_eq!(calibration_coverage(Some(zeros), Some(zeros)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+        assert_eq!(calibration_coverage(None, Some(zeros)), Err(BundleError::BadManifest));
+        match CALIBRATION_SHA256 {
+            Some(pin) => {
+                assert_eq!(calibration_coverage(Some(pin), Some(pin)), Ok(()));
+                assert_eq!(calibration_coverage(Some(zeros), Some(pin)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+                assert_eq!(calibration_coverage(Some(pin), None), Err(BundleError::BadManifest));
+                assert_eq!(calibration_coverage(Some(pin), Some(zeros)), Err(BundleError::BadManifest));
+                assert_eq!(calibration_coverage(None, Some(pin)), Err(BundleError::BadManifest));
+            }
+            None => {
+                // No calibration is fitted for this bundle, so the previous
+                // bundle's file must refuse to load rather than load and
+                // refuse every line.
+                assert_eq!(calibration_coverage(Some(previous), Some(previous)), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+                assert_eq!(calibration_coverage(Some(previous), None), Err(BundleError::Mismatch(CALIBRATION_FILE)));
+            }
+        }
     }
 
     #[test]
