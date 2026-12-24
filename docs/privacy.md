@@ -33,6 +33,8 @@ print a PDF or picture, or export a backup file to a place you choose.
 - **Microphone:** used only to record a sound clip when you press record.
   The recording is saved on the tablet and never uploaded.
 - **Internet:** used only for the two optional features below.
+- **Biometrics:** used only when you forget your PIN. Android asks for your
+  fingerprint or screen lock and tells SmartNotes only that it worked.
 
 SmartNotes does not ask for the camera permission. When you take a photo of
 a worksheet, Android's camera app takes it and hands the picture to

@@ -483,17 +483,22 @@ public final class Main extends Activity {
             toast("Set a screen lock on your tablet first");
             return;
         }
-        new BiometricPrompt.Builder(this)
-                .setTitle("Forgot your PIN?")
-                .setSubtitle("Unlock with your tablet's own lock to choose a new one")
-                .setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK | Authenticators.DEVICE_CREDENTIAL)
-                .build()
-                .authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
-                    @Override
-                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
-                        Pad.done(Pad.OWNER, 0, 0);
-                    }
-                });
+        try {
+            new BiometricPrompt.Builder(this)
+                    .setTitle("Forgot your PIN?")
+                    .setSubtitle("Unlock with your tablet's own lock to choose a new one")
+                    .setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK | Authenticators.DEVICE_CREDENTIAL)
+                    .build()
+                    .authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                            Pad.done(Pad.OWNER, 0, 0);
+                        }
+                    });
+        } catch (RuntimeException e) {
+            // Refused by the system. The PIN stays as it was.
+            toast("Couldn't open your tablet's lock");
+        }
     }
 
     private void toast(String s) {
