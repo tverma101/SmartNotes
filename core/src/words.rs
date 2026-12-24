@@ -893,6 +893,8 @@ pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret:
     let face = face(look);
     let mut last = None;
     let mut remaining = local;
+    // Rows are drawn evenly spaced, however tall their maths would be set.
+    let top = |n: usize| b.y + n as f32 * size * LEAD + size * 0.15;
     for (n, r) in runs.iter().enumerate() {
         if r.para != para {
             continue;
@@ -901,13 +903,13 @@ pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret:
         let len = r.text.chars().count();
         if remaining <= len {
             let prefix: String = r.text.chars().take(remaining).collect();
-            return (b.x + r.x + t.width(face, size, &prefix), b.y + r.y + r.base - size * 0.85);
+            return (b.x + r.x + t.width(face, size, &prefix), top(n));
         }
         remaining -= len;
     }
     if let Some(n) = last {
         let r = &runs[n];
-        return (b.x + r.x + t.width(face, size, &r.text), b.y + r.y + r.base - size * 0.85);
+        return (b.x + r.x + t.width(face, size, &r.text), top(n));
     }
     (b.x, b.y + size * 0.15)
 }
@@ -918,8 +920,8 @@ pub fn check_at(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, x: f32, 
         return None;
     }
     let runs = runs(t, text, size, look, 0, b.w, false);
-    let at = runs.iter().position(|r| (r.y..r.y + r.h).contains(&(y - b.y)))?;
-    if !matches!(runs[at].mark, Mark::Check(_)) {
+    let at = (y >= b.y).then(|| ((y - b.y) / (size * LEAD)) as usize)?;
+    if !matches!(runs.get(at)?.mark, Mark::Check(_)) {
         return None;
     }
     Some(runs[..at].iter().filter(|r| r.mark != Mark::None).count()).filter(|k| *k < 64)
@@ -1090,7 +1092,21 @@ pub(crate) fn fraction_after_gap(s: &[char], at: usize) -> Option<(u32, u32, usi
 
 /// What "12 × 4 =" comes to. None if it isn't all numbers.
 pub fn answer(s: &str) -> Option<String> {
-    let s = s.trim_end().strip_suffix('=')?;
+    // "1. 5+5 =" is item 1, not a sum starting with 1.5. Anywhere else, a
+    // point with a blank after it could end one number or be inside one.
+    let s = s.trim();
+    let number = crate::live::number_prefix(s).unwrap_or(0);
+    // Nobody numbers an item 0, and "5. - 3 =" may be an item or 5 - 3.
+    let lone = |c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace();
+    let signed = s[number..].trim_end_matches('=').trim_start_matches(['-', '−', '+']);
+    if number > 0 && (s.starts_with('0') || signed.chars().all(lone)) {
+        return None;
+    }
+    let s = &s[number..];
+    if s.rsplit('=').nth(1)?.trim_end().contains(". ") {
+        return None;
+    }
+    let s = s.strip_suffix('=')?;
     let s = s.rsplit('=').next()?;
     let s = unspaced(s);
     if s.iter().all(|c| c.is_ascii_digit() || *c == '.') {
@@ -1103,8 +1119,8 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key, height, laid_out_bytes, only_maths, runs, MAX_LAID_BYTES};
-    use crate::draw::Text;
+    use super::{answer, caret_spot, checks, context, equation, ignore_key, height, laid_out_bytes, only_maths, runs, LEAD, MAX_LAID_BYTES};
+    use crate::draw::{rect, Text};
     use crate::model::Look;
     use crate::check::LineState;
     use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict, StepError};
@@ -1808,6 +1824,36 @@ mod tests {
             let (a, b) = (height(&t, text, 20.0, look, room), laid.last().map_or(0.0, |r| r.y + r.h));
             assert!((a - b).abs() < 0.01, "{text:?} room {room}: {a} against {b}");
             assert!(laid.windows(2).all(|w| w[0].y + w[0].h == w[1].y), "rows meet");
+        }
+    }
+
+    #[test]
+    fn the_caret_stands_on_the_line_as_drawn() {
+        let (t, look, b) = (Text::default(), Look::default(), rect(30.0, 100.0, 560.0, 200.0));
+        for text in ["1/2x+3=4\n1/3x=1/2\nx^2=9\nend", "one\ntwo\nthree\nend"] {
+            for (row, _) in text.split('\n').enumerate() {
+                let end = text.split('\n').take(row + 1).map(|p| p.chars().count() + 1).sum::<usize>() - 1;
+                let (_, y) = caret_spot(&t, text, 20.0, &look, &b, end);
+                assert!((y - (100.0 + row as f32 * 20.0 * LEAD + 3.0)).abs() < 0.01, "{text:?} row {row}: {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_number_is_not_part_of_its_sum() {
+        for (sum, comes_to) in [
+            ("1. 5+5=", "10"),
+            ("2. 12 × 4 =", "48"),
+            ("3)  7-2 =", "5"),
+            ("4. -5+3=", "−2"),
+            ("5. 1.5+5=", "6.5"),
+            // No blank, no item number.
+            ("1.5+5=", "6.5"),
+        ] {
+            assert_eq!(answer(sum).as_deref(), Some(comes_to), "{sum}");
+        }
+        for unsure in ["1. 5=", "104. 5+5=", "2+3. 5=", "1. 2. 5+5=", "5. - 3 =", "0. 5+1="] {
+            assert_eq!(answer(unsure), None, "{unsure}");
         }
     }
 
