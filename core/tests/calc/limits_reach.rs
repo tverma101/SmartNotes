@@ -4,7 +4,7 @@
 //! standard special limits. Every true line is green and its false
 //! twin is red; nothing here is decided by a float.
 
-use smartnotes::check::{check, LineState};
+use smartnotes::check::{check, check_with_deps, LineState};
 
 fn state(line: &str) -> Option<LineState> {
     check(&[line]).lines.into_iter().next()
@@ -352,4 +352,40 @@ fn cotangent_and_the_root_of_a_square_keep_their_sides() {
     ] {
         assert!(is_wrong(line), "false limit must be red: {line}");
     }
+}
+
+/// A page's steps are held against the last line that is right, so a slip is
+/// not carried on in green, and the line that puts it right is not red.
+#[test]
+fn limit_pages_go_on_from_the_last_right_line() {
+    let marks = |lines: &[&str]| -> String {
+        states(lines)
+            .iter()
+            .map(|state| match state {
+                LineState::Premise => 'P',
+                LineState::Proven | LineState::Recovered | LineState::Limit { .. } => 'G',
+                LineState::Wrong { .. } => 'R',
+                LineState::Carried { .. } => 'C',
+                _ => '-',
+            })
+            .collect()
+    };
+    for (lines, want) in [
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} (x-2)(x-2)/(x-2)", "= lim_{x->2} (x-2)", "= 0"][..], "PRCC"),
+        (&["lim_{x->1} (x^2-1)/(x-1)", "= lim_{x->1} (x-1)", "= lim_{x->1} (x+1)", "= 2"], "PRGG"),
+        (&["lim_{h->0} ((x+h)^2-x^2)/h", "= lim_{h->0} (x^2+xh+h^2-x^2)/h", "= lim_{h->0} (x+h)", "= x"], "PRCC"),
+        // L'Hôpital's rule and leading terms change the body, not the limit.
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} 2x/1", "= 4"], "PGG"),
+        (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} (6x)/(2x)", "= 3"], "PGG"),
+        (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} x^2/(3x^2)", "= 3"], "PRG"),
+        (&["lim_{x->inf} 1/x", "= lim_{t->0+} t", "= 0"], "PGG"),
+        // The next exercise starts clean: its own slip is its own.
+        (&["lim_{x->1} (x^2-1)/(x-1) = 3", "lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} (x+2)", "= 5"], "RPGR"),
+    ] {
+        assert_eq!(marks(lines), want, "{lines:?}");
+    }
+    // A wrong line names what it was judged against, so a sure reading of
+    // both can show it.
+    let (_, deps) = check_with_deps(&["lim_{x->2} (x^2-4)/(x-2)", "= 5", "= 6"]);
+    assert_eq!(deps[1..], [Some(vec![0]), Some(vec![0, 1])]);
 }

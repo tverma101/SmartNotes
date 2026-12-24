@@ -2033,8 +2033,9 @@ fn oscillation_limit(
 
 /// One step of a limit page: a continuation line after a limit line.
 /// The step holds when the bodies are the same rational function of
-/// the approach letter (for a following limit) or when the following
-/// value is the body's limit (for a following plain answer).
+/// the approach letter, or without a free letter have the same limit (for
+/// a following limit), or when the following value is the body's limit
+/// (for a following plain answer).
 pub(crate) struct LimitPageStep {
     pub holds: bool,
     pub counterexample: Option<Counterexample>,
@@ -2109,20 +2110,12 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
     let (_, prev_point, prev_side) = parse_limit_target(&prev_target).ok()?;
     let rest = rest.trim();
     if limit_rest(rest).is_some() {
-        // A following limit: same target, and the same body as a
-        // rational function of the approach and free letters.
-        let (rest_target, _, rest_body, rest_claimed) = split_limit_line(rest)?;
+        // A following limit: the same body as a rational function of the
+        // approach and free letters, or else the same limit.
+        let (rest_target, rest_variable, rest_body, rest_claimed) = split_limit_line(rest)?;
         let (_, rest_point, rest_side) = parse_limit_target(&rest_target).ok()?;
-        if rest_point != prev_point || rest_side != prev_side {
-            return Some(LimitPageStep {
-                holds: false,
-                counterexample: Some(symbolic_counterexample(
-                    &prev_body,
-                    rest.trim(),
-                    prev_point,
-                )),
-            });
-        }
+        let same_target =
+            rest_variable == variable && rest_point == prev_point && rest_side == prev_side;
         // Free letter from either body.
         let mut free: Option<char> = None;
         for candidate in std::iter::once('x').chain('a'..='z') {
@@ -2136,7 +2129,10 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
                 break;
             }
         }
-        let bodies_equal = match free {
+        let holds = match free {
+            _ if !same_target => {
+                limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?
+            }
             Some(free) => {
                 let park = |body: &str| -> Option<BiRat> {
                     let parked = park_letter(body.trim(), free);
@@ -2147,24 +2143,28 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
             }
             None => {
                 // No free letter: the bodies must agree as rational
-                // functions in the approach letter alone.
+                // functions in the approach letter alone, or have the same
+                // limit, as a L'Hôpital step or the leading terms do.
                 let a = parse_var(prev_body.trim(), variable).ok()?;
                 let b = parse_var(rest_body.trim(), variable).ok()?;
                 match (
                     RationalFunction::from_expr(&a),
                     RationalFunction::from_expr(&b),
                 ) {
-                    (Ok(fa), Ok(fb)) => rational_functions_equal_pub(&fa, &fb),
+                    (Ok(fa), Ok(fb)) => {
+                        rational_functions_equal_pub(&fa, &fb)
+                            || limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?
+                    }
                     _ => return None,
                 }
             }
         };
-        if !bodies_equal {
+        if !holds {
             return Some(LimitPageStep {
                 holds: false,
                 counterexample: Some(symbolic_counterexample(
                     &prev_body,
-                    &rest_body,
+                    if same_target { &rest_body } else { rest },
                     prev_point,
                 )),
             });
@@ -2200,6 +2200,20 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
             Counterexample::limit(claim.actual, claim.claimed, claim.continuity)
         }),
     })
+}
+
+/// Whether two limits, each written as its target and body, have the same
+/// value. `None` when either one is unknown or does not exist: two limits
+/// that do not exist are not the same step.
+fn limits_agree(left: (&str, &str), right: (&str, &str)) -> Option<bool> {
+    let limit = |(target, body): (&str, &str)| {
+        limit_claim(&format!("lim_{{{target}}} {body} = 0")).ok().map(|claim| claim.actual)
+    };
+    let (left, right) = (limit(left)?, limit(right)?);
+    if matches!((&left, &right), (LimitValue::DoesNotExist, LimitValue::DoesNotExist)) {
+        return None;
+    }
+    Some(left == right)
 }
 
 fn rational_functions_equal_pub(left: &RationalFunction, right: &RationalFunction) -> bool {
