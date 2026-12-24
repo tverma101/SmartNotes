@@ -537,7 +537,8 @@ impl App {
         let [x, y] = z.to_world(60.0, self.head() + 40.0);
         let [x, y] = [x.max(60.0), y.clamp(60.0, n.bottom())];
         let spot = self.free_spot(n, rect(x, y, 0.0, 0.0), 300.0, 70.0);
-        self.words_at(spot.x + 1.0, spot.y + 30.0);
+        // A box of its own: a short title's box reaches across the page.
+        self.edit_words(None, spot.x + 1.0, spot.y + 30.0, None);
         if let Some(Typing { field: Field::Words(k, _), text, caret }) = &mut self.typing {
             *text = "y = ".into();
             *caret = 4;

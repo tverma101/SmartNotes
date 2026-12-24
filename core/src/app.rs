@@ -1195,7 +1195,7 @@ pub struct App {
     /// How tall the library's list and the page panel are.
     pub(crate) tall: f32,
     pub(crate) panel_tall: f32,
-    travel: Option<(Camera, Camera, f64)>,
+    pub(crate) travel: Option<(Camera, Camera, f64)>,
     pub(crate) chrome: Ease,
     pub(crate) chrome_at: Option<f64>,
     pub(crate) dock: Dock,
@@ -3160,6 +3160,7 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
+        self.settle();
         if self.pad.is_some() {
             return self.tap_pad(h);
         }

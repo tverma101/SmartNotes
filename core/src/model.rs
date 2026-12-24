@@ -1323,7 +1323,7 @@ impl Note {
     }
 
     /// Enough pages for everything on them.
-    fn cover(&mut self) {
+    pub(crate) fn cover(&mut self) {
         let items = self.live_items().map(|i| i.middle()[1]);
         let low = self
             .alive()
@@ -1952,6 +1952,9 @@ impl Note {
         let mut origin: Vec<usize> = Vec::new();
         let mut moved_by_to: Vec<Vec<Option<usize>>> = Vec::with_capacity(order.len());
         let mut question_moves: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); old.questions.len()];
+        // What hangs below the last page goes where that page goes.
+        let last = old.pages.len().saturating_sub(1);
+        let home = |y: f32| page_at(y).min(last);
         for (to, from) in order.iter().enumerate() {
             let mut moved = vec![None; old.questions.len()];
             let Some(from) = *from else {
@@ -1961,7 +1964,7 @@ impl Note {
             };
             self.pages.push(old.pages[from].clone());
             let dy = (to as f32 - from as f32) * STRIDE;
-            for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && page_at(q.frame.y) == from) {
+            for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && home(q.frame.y) == from) {
                 let mut q = q.clone();
                 q.frame.y += dy;
                 // A premise follows its page and print: it stays bound
@@ -1990,7 +1993,7 @@ impl Note {
             let dy = (to as f32 - from as f32) * STRIDE;
             let shift = to as isize - from as isize;
             let moved = &moved_by_to[to];
-            for i in old.items.iter().filter(|i| i.alive && page_at(i.middle()[1]) == from) {
+            for i in old.items.iter().filter(|i| i.alive && home(i.middle()[1]) == from) {
                 let mut i = i.clone();
                 i.shift(0.0, dy);
                 i.question = i.question.and_then(|q| {

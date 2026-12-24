@@ -2941,6 +2941,141 @@ fn an_import_settles_a_text_edit_before_items_are_renumbered() {
     let Body::Words { text, .. } = &d.app.notes[i].items()[0].body else { panic!("the text box survives") };
     assert_eq!(text, "hello!", "the edit lands before the text box moves");
 }
+/// Scrolls to the foot of the last page and says where it is on screen.
+fn page_foot(d: &mut Desk) -> f32 {
+    for _ in 0..40 {
+        d.app.scroll(600.0, 400.0, 0.0, -100.0);
+    }
+    d.wait(0.5);
+    screen(d, 0.0, d.app.note().unwrap().bottom())[1]
+}
+
+/// Lassoes everything around a rectangle on screen.
+fn lasso_round(d: &mut Desk, [x, y]: [f32; 2], [r, b]: [f32; 2]) {
+    d.app.tool = Tool::Lasso;
+    d.path(Kind::Pen, &[[x, y], [r, y], [r, b], [x, b], [x, y]]);
+    d.wait(0.3);
+}
+
+#[test]
+fn ink_dragged_below_the_last_page_survives_a_page_change() {
+    let mut d = Desk::new();
+    let foot = page_foot(&mut d);
+    d.drag(Kind::Pen, [300.0, foot - 60.0], [500.0, foot - 55.0]);
+    lasso_round(&mut d, [250.0, foot - 100.0], [550.0, foot - 30.0]);
+    d.drag(Kind::Pen, [400.0, foot - 58.0], [400.0, foot + 50.0]);
+    assert!(page_at(d.app.note().unwrap().items()[0].middle()[1]) == 1);
+    assert_eq!(d.app.note().unwrap().pages.len(), 2, "a page grows under it, as it does under a stroke");
+    d.app.tap(Hit::AddPage);
+    assert_eq!(d.ink(), 1);
+    d.app.tap(Hit::PageGone(0));
+    assert_eq!(d.ink(), 1, "it went with the page it is on");
+}
+
+#[test]
+fn a_text_box_that_outgrows_the_last_page_survives_a_page_change() {
+    let mut d = Desk::new();
+    let foot = page_foot(&mut d);
+    d.app.tool = Tool::Words;
+    d.tap(400.0, foot - 40.0);
+    d.write("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten");
+    d.app.tap(Hit::AddPage);
+    assert_eq!(d.words().len(), 1);
+}
+
+#[test]
+fn what_an_older_note_left_below_its_last_page_stays_with_that_page() {
+    use smartnotes::model::{Item, Note, Point, STRIDE};
+    let mut n = Note::blank(903, "old", smartnotes::theme::INK);
+    let y = STRIDE + 40.0;
+    n.items_mut().push(Item::ink(vec![Point { x: 40.0, y, r: 2.0 }, Point { x: 90.0, y, r: 2.0 }], Nib::Ball, smartnotes::theme::INK));
+    n.arrange(&[None, Some(0)]);
+    assert_eq!(n.live_items().map(|i| i.middle()[1]).collect::<Vec<_>>(), [y + STRIDE]);
+}
+
+#[test]
+fn insert_equation_leaves_the_title_beside_it_alone() {
+    for (typed, left) in [("2x+1", vec!["Homework 3 due Friday", "y = 2x+1"]), ("", vec!["Homework 3 due Friday"])] {
+        let mut d = Desk::new();
+        d.app.tool = Tool::Words;
+        let [x, y] = screen(&d, 60.0, 90.0);
+        d.tap(x, y);
+        d.write("Homework 3 due Friday");
+        d.app.tap(Hit::Equation);
+        assert_eq!(d.words(), ["Homework 3 due Friday", "y = "]);
+        d.write(typed);
+        d.app.back();
+        assert_eq!(d.words(), left);
+    }
+}
+
+#[test]
+fn a_pen_landing_while_a_finger_rubs_out_brings_the_ink_back() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [300.0, 300.0], [600.0, 300.0]);
+    d.wait(1.0);
+    d.app.shelf.kit.finger = true;
+    d.app.tool = Tool::Eraser;
+    d.send(5, Kind::Finger, Phase::Down, 400.0, 280.0);
+    d.send(5, Kind::Finger, Phase::Move, 400.0, 310.0);
+    assert_eq!(d.ink(), 0);
+    d.send(1, Kind::Pen, Phase::Down, 800.0, 600.0);
+    assert_eq!(d.ink(), 1, "the pen takes over from the palm");
+    d.send(1, Kind::Pen, Phase::Up, 800.0, 600.0);
+    d.send(5, Kind::Finger, Phase::Up, 400.0, 310.0);
+    assert_eq!(d.ink(), 1);
+    // A button pressed meanwhile keeps the rubbing out, as one undo step.
+    d.wait(1.0);
+    d.send(5, Kind::Finger, Phase::Down, 400.0, 280.0);
+    d.send(5, Kind::Finger, Phase::Move, 400.0, 310.0);
+    d.app.tap(Hit::AddPage);
+    d.send(5, Kind::Finger, Phase::Up, 400.0, 310.0);
+    assert_eq!(d.ink(), 0);
+    d.app.undo();
+    d.app.undo();
+    assert_eq!(d.ink(), 1);
+}
+
+#[test]
+fn a_pen_landing_while_a_finger_drags_the_selection_can_still_be_undone() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [300.0, 300.0], [600.0, 310.0]);
+    lasso_round(&mut d, [250.0, 250.0], [650.0, 360.0]);
+    d.wait(1.0);
+    let bounds = |d: &Desk| d.app.note().unwrap().items()[0].bounds;
+    let start = bounds(&d);
+    d.send(5, Kind::Finger, Phase::Down, 450.0, 305.0);
+    d.send(5, Kind::Finger, Phase::Move, 640.0, 305.0);
+    assert_ne!(bounds(&d), start);
+    // The pen takes hold of the same selection and moves it for good.
+    d.send(1, Kind::Pen, Phase::Down, 450.0, 305.0);
+    d.send(1, Kind::Pen, Phase::Move, 450.0, 405.0);
+    d.send(5, Kind::Finger, Phase::Up, 640.0, 305.0);
+    d.send(1, Kind::Pen, Phase::Up, 450.0, 405.0);
+    assert_eq!(bounds(&d).x, start.x);
+    assert!(bounds(&d).y > start.y);
+    d.app.undo();
+    assert_eq!(bounds(&d), start);
+    assert_eq!(d.ink(), 1);
+}
+
+#[test]
+fn a_stroke_started_during_a_page_jump_stays_where_it_is_drawn() {
+    let mut d = Desk::new();
+    d.app.tap(Hit::AddPage);
+    d.wait(1.0);
+    d.app.tap(Hit::GoPage(0));
+    d.t += 0.1;
+    d.app.frame(d.t);
+    d.send(1, Kind::Pen, Phase::Down, 400.0, 400.0);
+    for i in 1..=20 {
+        d.send(1, Kind::Pen, Phase::Move, 400.0 + i as f32 * 10.0, 400.0);
+        d.app.frame(d.t);
+    }
+    d.send(1, Kind::Pen, Phase::Up, 600.0, 400.0);
+    assert!(d.app.note().unwrap().items()[0].bounds.h < 10.0, "a level stroke is level");
+}
+
 // ---- library ----
 
 #[test]
