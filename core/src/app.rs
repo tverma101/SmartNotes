@@ -1371,7 +1371,7 @@ struct ReaderFlight {
     premise: Option<String>,
     scaffold: Option<crate::reader::ScaffoldBatch>,
     freeform: bool,
-    freeform_blocks: Option<Vec<usize>>,
+    freeform_blocks: Option<crate::lines::Layout>,
     stated: Vec<Option<String>>,
     deadline: f64,
 }
@@ -2586,7 +2586,7 @@ impl App {
                 &mut crate::check::CheckCache::new(),
                 premise.as_deref(),
                 freeform,
-                freeform_blocks.as_deref(),
+                freeform_blocks.as_ref(),
             ),
         };
         self.apply_checked_batch(id, outcome)
@@ -7153,6 +7153,7 @@ impl App {
                     crate::math::StepError::Rounded => "Grey: right to the places written, but not equal. Write ≈ for a rounded value.",
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
+                    crate::math::StepError::TornRow => "Grey: this looks like a piece of its row, so it is not checked alone.",
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
                     crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::IncompleteSolutions => "Grey: those solutions are correct, but the full set is not there yet.",
