@@ -14,7 +14,7 @@
 
 use crate::check::{check_with_cache, check_with_cache_and_deps, CheckCache, LineState};
 use crate::line_input::{build, Input};
-use crate::lines::Group;
+use crate::lines::{Group, Layout};
 use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
 use crate::reading::typed;
@@ -242,8 +242,9 @@ pub struct Batch {
     pub freeform: bool,
     /// Optional spatial block id per grouped line for freeform blank pages,
     /// computed from page-space line geometry so separate columns or problems
-    /// separated by a blank gap are checked independently.
-    pub freeform_blocks: Option<Vec<usize>>,
+    /// separated by a blank gap are checked independently, and each line's
+    /// neighbour on its row, so a row cut in two is not judged in pieces.
+    pub freeform_blocks: Option<Layout>,
     /// What the writer typed each line says, in line order; empty when
     /// nothing was typed. Travels with the batch like the premise does.
     pub stated: Vec<Option<String>>,
@@ -636,7 +637,7 @@ impl Cache {
                 }
                 _ => raw_alternatives.clone(),
             };
-            let blocks = freeform.then(|| crate::lines::freeform_blocks(&groups));
+            let blocks = freeform.then(|| layout(note, q));
             let key = proof_key(
                 version,
                 format,
@@ -645,7 +646,7 @@ impl Cache {
                 &full_probs,
                 count,
                 freeform,
-                blocks.clone(),
+                blocks.as_ref().map(Layout::key),
             );
             let states = if let Some(states) = entry.proofs.get(&key) {
                 states.clone()
@@ -656,7 +657,7 @@ impl Cache {
                         &full_texts,
                         &full_alts,
                         &full_probs,
-                        blocks.as_deref(),
+                        blocks.as_ref(),
                         &mut entry.steps,
                     )
                 } else {
@@ -676,6 +677,9 @@ impl Cache {
             // exact evaluation per line, from alternatives the proof cache
             // does not keep.
             let mut answers = crate::live::answers(&full_texts, &full_alts, &vec![freeform; full_texts.len()]);
+            if freeform {
+                hush_torn(&mut answers, &full_texts, blocks.as_ref());
+            }
             match premise {
                 Some(_) if !texts.is_empty() => {
                     answers.drain(..1);
@@ -1096,7 +1100,7 @@ pub fn outcome_with_options_and_blocks_cached(
     cache: &mut CheckCache,
     premise: Option<&str>,
     freeform: bool,
-    freeform_blocks: Option<&[usize]>,
+    freeform_blocks: Option<&Layout>,
 ) -> Outcome {
     let premise = premise
         .and_then(|t| canonical(TextFormat::Exact, t))
@@ -1139,7 +1143,7 @@ fn outcome_inner(
     format: TextFormat,
     cache: &mut CheckCache,
     freeform: bool,
-    freeform_blocks: Option<&[usize]>,
+    freeform_blocks: Option<&Layout>,
 ) -> Outcome {
     if freeform {
         return outcome_freeform(reads, format, cache, freeform_blocks);
@@ -1168,7 +1172,7 @@ fn outcome_freeform(
     reads: &[Read],
     format: TextFormat,
     cache: &mut CheckCache,
-    freeform_blocks: Option<&[usize]>,
+    freeform_blocks: Option<&Layout>,
 ) -> Outcome {
     let n = reads.len();
     let mut texts = Vec::with_capacity(n);
@@ -1186,12 +1190,13 @@ fn outcome_freeform(
         }
     }
     let states = states_for_freeform_blocks(&texts, &alternatives, &min_probs, freeform_blocks, cache);
-    let answers = crate::live::answers(&texts, &alternatives, &vec![true; texts.len()]);
+    let mut answers = crate::live::answers(&texts, &alternatives, &vec![true; texts.len()]);
+    hush_torn(&mut answers, &texts, freeform_blocks);
     let reads = reads.iter().map(|read| exact_read(read, format)).collect();
     Outcome { states, texts, answers, reads }
 }
 
-fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
+fn block_index_lists(len: usize, blocks: Option<&Layout>) -> Vec<Vec<usize>> {
     let Some(blocks) = blocks.filter(|b| b.len() == len) else {
         return if len == 0 { Vec::new() } else { vec![(0..len).collect()] };
     };
@@ -1208,20 +1213,100 @@ fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
     groups
 }
 
+/// The lines of a blank page that are only pieces of a row its grouping cut
+/// at a wide gap: `5 +` and `1 = 6` from `5 + 1 = 6`. Two whole equations
+/// side by side leave no operator hanging between them, so they stay lines.
+/// So does a line the writer typed the rest of its row into: the pieces
+/// beside it are then said already.
+fn torn_pieces(texts: &[String], layout: Option<&Layout>) -> Vec<usize> {
+    let relation = |c: char| "=<>≤≥≠≈→".contains(c);
+    let operator = |c: char| "+*×·/÷^".contains(c);
+    let minus = |c: char| "-−±".contains(c);
+    let n = texts.len();
+    let layout = layout.filter(|layout| layout.len() == n && layout.typed.len() == n);
+    let texts: Vec<String> = texts.iter().map(|text| text.split_whitespace().collect()).collect();
+    let left = |i: usize| layout.and_then(|layout| layout.left[i]);
+    let typed = |i: usize| layout.is_some_and(|layout| layout.typed[i]);
+    // Unread, and narrow enough to be the sign between its neighbours.
+    let sign = |i: usize| texts[i].is_empty() && layout.is_some_and(|layout| layout.small[i]);
+    // A typed line that also says this part of its row.
+    let says = |i: usize, part: &str| typed(i) && !part.is_empty() && part.len() < texts[i].len();
+    let mut torn = vec![false; n];
+    let (mut says_left, mut says_right) = (vec![false; n], vec![false; n]);
+    for i in 0..n {
+        // What the row says from each line further left up to this one, but
+        // for this one and but for that one.
+        let (mut before, mut after) = (String::new(), texts[i].clone());
+        let mut row = vec![i];
+        while let Some(l) = left(row[row.len() - 1]) {
+            before.insert_str(0, &texts[l]);
+            row.push(l);
+            if says(i, &before) && texts[i].starts_with(&before) {
+                says_left[i] = true;
+                row[1..].iter().for_each(|&piece| torn[piece] = true);
+            }
+            if says(l, &after) && texts[l].ends_with(&after) {
+                says_right[l] = true;
+                row[..row.len() - 1].iter().for_each(|&piece| torn[piece] = true);
+            }
+            after.insert_str(0, &texts[l]);
+        }
+    }
+    for (i, text) in texts.iter().enumerate() {
+        let beside = left(i);
+        let before = beside.map_or("", |l| texts[l].as_str());
+        // A minus may also open an equation of its own (`-x = 3`), but
+        // beside other work nothing tells the two apart.
+        let hangs = text.starts_with(operator)
+            || before.ends_with(|c| operator(c) || minus(c))
+            || text.starts_with(minus) && !before.is_empty() && !is_label(before);
+        // `=` beside a whole equation goes on from the line above it.
+        let goes_on = text.starts_with(relation) && !before.is_empty() && !before.contains(relation);
+        // Beside a typed line, an unread one is a sign only between two.
+        let after_sign = beside.is_some_and(|l| sign(l) && (!typed(i) || left(l).is_some()));
+        torn[i] |= (hangs || goes_on || after_sign) && !says_left[i];
+        if let Some(l) = beside {
+            let before_sign = sign(i) && (!typed(l) || (0..n).any(|r| left(r) == Some(i)));
+            torn[l] |= (hangs || before_sign) && !says_right[l];
+        }
+    }
+    (0..n).filter(|&i| torn[i] && !texts[i].is_empty()).collect()
+}
+
+/// Whether text beside an equation numbers it, as `(a)`, `2)` or `1.` does.
+fn is_label(text: &str) -> bool {
+    let name = text.trim_start_matches('(').trim_end_matches([')', '.']);
+    name.len() < text.len() && name.len() <= 2 && name.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Takes back the live answers of [`torn_pieces`]: `1 =` after `10 -` is not 1.
+fn hush_torn(answers: &mut [Option<String>], texts: &[String], layout: Option<&Layout>) {
+    for torn in torn_pieces(texts, layout) {
+        answers[torn] = None;
+    }
+}
+
 fn states_for_freeform_blocks(
     texts: &[String],
     alternatives: &[Vec<Option<String>>],
     min_probs: &[Option<f64>],
-    blocks: Option<&[usize]>,
+    blocks: Option<&Layout>,
     cache: &mut CheckCache,
 ) -> Vec<LineState> {
     let n = texts.len();
     let mut states = vec![LineState::Unsupported(StepError::Unreadable); n];
+    // A piece of a row says nothing on its own, so it is neither judged nor
+    // the line before another.
+    let mut whole: Vec<bool> = texts.iter().map(|text| !text.is_empty()).collect();
+    for torn in torn_pieces(texts, blocks) {
+        whole[torn] = false;
+        states[torn] = LineState::Unsupported(StepError::TornRow);
+    }
     for group in block_index_lists(n, blocks) {
         let mut pos = 0;
         while pos < group.len() {
             let first_idx = group[pos];
-            if texts[first_idx].is_empty() {
+            if !whole[first_idx] {
                 pos += 1;
                 continue;
             }
@@ -1232,7 +1317,7 @@ fn states_for_freeform_blocks(
             let mut end = pos + 1;
             while end < group.len() {
                 let idx = group[end];
-                if texts[idx].is_empty() {
+                if !whole[idx] {
                     break;
                 }
                 seg_indices.push(idx);
@@ -1290,7 +1375,7 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
     outcome_from_reads_cached(reads, format, &mut CheckCache::new())
 }
 
-pub(crate) type LineBatchInputs = (Vec<Option<Input>>, Option<Vec<usize>>);
+pub(crate) type LineBatchInputs = (Vec<Option<Input>>, Option<Layout>);
 
 /// Returns a question's reader inputs and, for blank freeform (`auto`) pages,
 /// the spatial block id per grouped line.
@@ -1302,8 +1387,15 @@ pub(crate) fn inputs_and_blocks(note: &Note, q: usize) -> Option<LineBatchInputs
     if groups.is_empty() {
         return None;
     }
-    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| crate::lines::freeform_blocks(&groups));
+    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| layout(note, q));
     Some((groups.iter().map(|g| build(&strokes, g).ok()).collect(), blocks))
+}
+
+/// How the lines of a blank page's question sit, and which were typed over.
+pub(crate) fn layout(note: &Note, q: usize) -> Layout {
+    let mut layout = crate::lines::freeform_blocks(&note.rows(q).groups);
+    layout.typed = note.stated(q).iter().map(Option::is_some).collect();
+    layout
 }
 
 /// The per-cell reader inputs for a question's long-division scaffold,
@@ -1599,7 +1691,7 @@ pub fn outcome_from_batch_cached(
             cache,
             batch.premise.as_deref(),
             batch.freeform,
-            batch.freeform_blocks.as_deref(),
+            batch.freeform_blocks.as_ref(),
         ),
     }
 }
