@@ -970,10 +970,9 @@ fn trig_deriv_factor(head: TrigHead, arg: &Expr) -> Expr {
             Box::new(trig_expr(TrigHead::Csc, a.clone())),
             Box::new(trig_expr(TrigHead::Cot, a)),
         ))),
-        TrigHead::Cot => Expr::Div(
-            Box::new(Expr::Number(Rational::ONE)),
-            Box::new(Expr::Pow(Box::new(trig_expr(TrigHead::Csc, a)), 2)),
-        ),
+        TrigHead::Cot => {
+            Expr::Neg(Box::new(Expr::Pow(Box::new(trig_expr(TrigHead::Csc, a)), 2)))
+        }
     }
 }
 
@@ -1162,6 +1161,19 @@ fn factor_forms_equal(left: &FactorForm, right: &FactorForm) -> bool {
     left.sin_pow == right.sin_pow
         && left.cos_pow == right.cos_pow
         && ratfunc_eq(&left.rational, &right.rational)
+        && same_trig_argument(left, right)
+}
+
+/// Whether the powers of sine and cosine stand on one argument: `cos(x)` is
+/// not `cos(x^2)`. Powers that cancelled leave nothing to compare.
+fn same_trig_argument(left: &FactorForm, right: &FactorForm) -> bool {
+    if left.sin_pow == 0 && left.cos_pow == 0 {
+        return true;
+    }
+    match (&left.arg, &right.arg) {
+        (Some(a), Some(b)) => a == b || calc_exprs_equal(a, b),
+        _ => false,
+    }
 }
 
 /// Replaces every variable node by `replacement`. The tree is already
@@ -1476,26 +1488,30 @@ fn composite_trig_derivative(
     let rational_prime = body.rational.derivative().ok()?;
     let power_value = Rational::new(body.power as i128, 1)?;
     // Expected derivative, built term by term:
-    // R' * T(g)^k + R * k * T'(g) * g'.
+    // R' * T(g)^k + R * k * T(g)^(k-1) * T'(g) * g'.
     let coeff = body
         .rational
         .mul(&RationalFunction::constant(power_value))
         .ok()?;
     let coeff = coeff.mul(&arg_prime).ok()?;
-    let chain_term = Expr::Mul(
-        Box::new(rf_to_expr(&coeff)),
-        Box::new(trig_deriv_factor(body.head, &body.arg)),
-    );
+    let head_power = |by: i64| {
+        let head = Box::new(trig_expr(body.head, body.arg.clone()));
+        i32::try_from(by).ok().map(|by| Expr::Pow(head, by))
+    };
+    let slope = trig_deriv_factor(body.head, &body.arg);
+    let slope = if body.power == 1 {
+        slope
+    } else {
+        Expr::Mul(Box::new(head_power(body.power.checked_sub(1)?)?), Box::new(slope))
+    };
+    let chain_term = Expr::Mul(Box::new(rf_to_expr(&coeff)), Box::new(slope));
     let expected = if rational_prime.numerator.is_zero() {
         chain_term
     } else {
         let head_part = if body.power == 1 {
             trig_expr(body.head, body.arg.clone())
         } else {
-            Expr::Pow(
-                Box::new(trig_expr(body.head, body.arg.clone())),
-                i32::try_from(body.power).ok()?,
-            )
+            head_power(body.power)?
         };
         Expr::Add(
             Box::new(Expr::Mul(
