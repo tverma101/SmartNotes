@@ -741,6 +741,7 @@ impl App {
             *ticks &= u64::MAX.checked_shr(64u32.saturating_sub(lines)).unwrap_or(0);
             item.bounds.h = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false).len() as f32 * *size * LEAD;
         }
+        self.notes[i].cover();
         self.touch(i);
     }
 

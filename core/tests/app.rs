@@ -620,6 +620,51 @@ fn copied_ink_pastes_into_another_note() {
 
 // ---- text ----
 
+/// The note's only text box.
+fn typed_box(d: &Desk) -> smartnotes::model::Item {
+    d.app.note().unwrap().live_items().find(|i| matches!(i.body, Body::Words { .. })).unwrap().clone()
+}
+
+#[test]
+fn typed_lines_past_the_last_page_get_one_of_their_own() {
+    let dir = folder("long-words");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.tool = Tool::Words;
+    (0..60).for_each(|_| d.app.scroll(600.0, 400.0, 0.0, -20.0));
+    d.tap(400.0, 300.0);
+    let lines = |n: usize| (1..=n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let fits = ((d.app.note().unwrap().bottom() - typed_box(&d).bounds.y) / typed_box(&d).bounds.h) as usize;
+    d.write(&lines(fits));
+    assert_eq!(d.app.note().unwrap().pages.len(), 1);
+    // Most of it is still on the first page.
+    d.write("\nand\nthree\nmore");
+    d.app.key('\u{1b}');
+    let n = d.app.note().unwrap();
+    assert_eq!((n.pages.len(), page_at(typed_box(&d).middle()[1])), (2, 0));
+    // The last line can be scrolled to, and is on a page that's exported.
+    (0..200).for_each(|_| d.app.scroll(600.0, 400.0, 0.0, -100.0));
+    d.wait(0.5);
+    assert!(screen(&d, 0.0, typed_box(&d).bounds.bottom())[1] < 600.0);
+    d.app.tap(Hit::Export);
+    let Some(Ask::Export(path, _)) = d.app.asks.last().cloned() else { panic!("nothing to save") };
+    assert!(String::from_utf8_lossy(&std::fs::read(path).unwrap()).contains("/Count 2"));
+    // Its page can't be taken from under it.
+    d.app.tap(Hit::PageGone(1));
+    assert_eq!((d.words().len(), d.app.note().unwrap().pages.len()), (1, 2));
+    d.app.undo();
+    d.app.undo();
+    assert!(d.words().is_empty());
+    d.app.redo();
+    // A note saved without that page has it when it opens again.
+    let mut n = d.app.note().unwrap().clone();
+    n.pages.truncate(1);
+    smartnotes::store::save_note(&dir, &n).unwrap();
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    let back = app.notes.iter().find(|b| b.id == n.id).unwrap();
+    assert_eq!((back.pages.len(), back.items() == n.items()), (2, true));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn typing_makes_a_text_box_that_can_be_edited_again() {
     let mut d = Desk::new();
