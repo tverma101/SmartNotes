@@ -78,7 +78,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     private static final int BACKSPACE = 8;
 
     private float density;
-    private boolean typing, keyboard, literal;
+    private boolean typing, keyboard, literal, address;
     /** What has been typed since the keyboard opened, so it can guess the next word. */
     private final StringBuilder typed = new StringBuilder();
 
@@ -98,12 +98,13 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
 
     // ---- typing ----
 
-    /** 0 off, 1 words, 2 taken literally (an equation). lib.rs has the same numbers. */
+    /** 0 off, 1 words, 2 taken literally (an equation), 3 an address or a key. lib.rs has the same numbers. */
     void type(int keys) {
         InputMethodManager m = getContext().getSystemService(InputMethodManager.class);
         boolean on = keys != 0;
         typing = on;
         literal = keys == 2;
+        address = keys == 3;
         typed.setLength(0);
         if (on) {
             requestFocus();
@@ -139,12 +140,19 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
             e.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             e.initialCapsMode = 0;
+        } else if (address) {
+            // Not a password variation: keyboards may put their clipboard
+            // away for those, and it is the only way to paste a key here.
+            e.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            e.initialCapsMode = 0;
         } else {
             e.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                     | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
             e.initialCapsMode = TextUtils.CAP_MODE_SENTENCES;
         }
         e.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        if (address) e.imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         return new BaseInputConnection(this, false) {
             /** The word still being guessed at. */
             private String word = "";
