@@ -2618,8 +2618,12 @@ fn abs_argument_sign(inner: &Expr, at: Rational, from_right: bool) -> Option<i32
         }
         return Some(sign);
     }
-    let value = eval_at_point(inner, at)?;
-    value.sign()
+    match eval_at_point(inner, at)?.sign()? {
+        // Zero at the point alone: `|sin(x)|` at `0` is not zero beside it,
+        // so the sign is the one the argument has on this side.
+        0 => fin_kind_sign(&fin_classify(inner, at, from_right)?),
+        sign => Some(sign),
+    }
 }
 
 fn radical_linear(expression: &Expr) -> Option<Polynomial> {
@@ -3631,33 +3635,34 @@ fn inf_classify(expr: &Expr, positive_end: bool) -> Option<InfKind> {
         Expr::Asin(arg) => inf_asin_factor(arg, positive_end, true),
         Expr::Acos(arg) => inf_asin_factor(arg, positive_end, false),
         _ => {
-            if let Ok(function) = RationalFunction::from_expr(expr) {
-                if function.numerator.is_zero() {
-                    return Some(InfKind::Zero);
-                }
-                let num_deg = function.numerator.degree().unwrap_or(0);
-                let den_deg = function.denominator.degree().unwrap_or(0);
-                let diff = i64::try_from(num_deg).ok()? - i64::try_from(den_deg).ok()?;
-                let ratio = function
-                    .numerator
-                    .leading()
-                    .over(function.denominator.leading())?;
-                let mut sign = if ratio.numer() < 0 { -1 } else { 1 };
-                if !positive_end && diff % 2 != 0 {
-                    sign = -sign;
-                }
-                // Against `|x|`, not `x`: a root further out is a power of
-                // `|x|`, and the two have to cancel with the right sign.
-                let size = if ratio.numer() < 0 { ratio.negated()? } else { ratio };
-                return Some(InfKind::Power {
-                    exp: Rational::from_int(diff as i128),
-                    coeff: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
-                    sign,
-                });
-            }
-            None
+            inf_rational(&RationalFunction::from_expr(expr).ok()?, positive_end)
         }
     }
+}
+
+fn inf_rational(function: &RationalFunction, positive_end: bool) -> Option<InfKind> {
+    if function.numerator.is_zero() {
+        return Some(InfKind::Zero);
+    }
+    let num_deg = function.numerator.degree().unwrap_or(0);
+    let den_deg = function.denominator.degree().unwrap_or(0);
+    let diff = i64::try_from(num_deg).ok()? - i64::try_from(den_deg).ok()?;
+    let ratio = function
+        .numerator
+        .leading()
+        .over(function.denominator.leading())?;
+    let mut sign = if ratio.numer() < 0 { -1 } else { 1 };
+    if !positive_end && diff % 2 != 0 {
+        sign = -sign;
+    }
+    // Against `|x|`, not `x`: a root further out is a power of
+    // `|x|`, and the two have to cancel with the right sign.
+    let size = if ratio.numer() < 0 { ratio.negated()? } else { ratio };
+    Some(InfKind::Power {
+        exp: Rational::from_int(diff as i128),
+        coeff: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
+        sign,
+    })
 }
 
 fn inf_scale_power(kind: InfKind, by: i32) -> Option<InfKind> {
@@ -3705,6 +3710,12 @@ fn inf_log_factor(arg: &Expr, positive_end: bool) -> Option<InfKind> {
                 let q = coeff.as_rational()?;
                 if q.numer() <= 0 {
                     return None;
+                }
+                if q == Rational::ONE {
+                    // `ln g ~ g - 1` as `g` tends to one, for rational `g`.
+                    let function = RationalFunction::from_expr(arg).ok()?;
+                    let one = RationalFunction::constant(Rational::ONE);
+                    return inf_rational(&function.add(&one, true).ok()?, positive_end);
                 }
                 Some(InfKind::Const(const_value(&Expr::Log {
                     base: Box::new(Expr::E),
@@ -3901,6 +3912,21 @@ fn inf_atan_factor(arg: &Expr, positive_end: bool) -> Option<InfKind> {
     }
 }
 
+/// Whether an inverse sine or cosine is defined on the way to `arg = q`.
+/// Its domain ends at `1` and `-1`, so there the argument has to come from
+/// inside: `1 - q*arg` positive by `sign_near`, or an argument that never
+/// leaves, as a sine or cosine.
+fn within_unit(arg: &Expr, q: Rational, sign_near: impl Fn(&Expr) -> Option<i32>) -> bool {
+    if q.numer().abs() != q.denom() {
+        return q.numer().abs() < q.denom();
+    }
+    let gap = Expr::Sub(
+        Box::new(Expr::Number(Rational::ONE)),
+        Box::new(Expr::Mul(Box::new(Expr::Number(q)), Box::new(arg.clone()))),
+    );
+    unit_bounded_factor(arg) || sign_near(&gap).is_some_and(|sign| sign >= 0)
+}
+
 fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind> {
     match inf_classify(arg, positive_end)? {
         InfKind::Power { exp: d, coeff, sign } if d.numer() < 0 => {
@@ -3917,6 +3943,9 @@ fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind
         }
         InfKind::Power { coeff, .. } => {
             let q = coeff.as_rational()?;
+            if !within_unit(arg, q, |gap| inf_kind_sign(&inf_classify(gap, positive_end)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -3926,6 +3955,9 @@ fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind
         }
         InfKind::Const(value) => {
             let q = value.as_rational()?;
+            if !within_unit(arg, q, |gap| inf_kind_sign(&inf_classify(gap, positive_end)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -4048,13 +4080,18 @@ fn infinity_limit_value(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
     if numerator_zero {
         return Some(LimitValue::Finite(Rational::ZERO));
     }
-    // A constant factor that is exactly zero makes the whole product
-    // identically zero, whatever the other factors do.
-    if kinds
-        .iter()
-        .any(|k| matches!(k, InfKind::Const(value) if value.is_zero()))
-    {
-        return Some(LimitValue::Finite(Rational::ZERO));
+    // A constant zero is only the value a factor tends to (`acos(1 - 1/x)`),
+    // at a rate nobody worked out: it settles the product against bounded
+    // factors, and nothing against a growing one.
+    if kinds.iter().any(|k| matches!(k, InfKind::Const(value) if value.is_zero())) {
+        let bounded = kinds.iter().all(|k| match k {
+            InfKind::Const(_) | InfKind::Zero => true,
+            InfKind::Power { exp, .. } => exp.numer() <= 0,
+            InfKind::Log { m, .. } => *m <= 0,
+            InfKind::Osc { bounded } => *bounded,
+            InfKind::Exp { .. } => false,
+        });
+        return bounded.then_some(LimitValue::Finite(Rational::ZERO));
     }
     let has_unbounded_osc = kinds
         .iter()
@@ -4363,17 +4400,25 @@ fn fin_classify(expr: &Expr, at: Rational, from_right: bool) -> Option<FinKind> 
                 if function.numerator.is_zero() {
                     return Some(FinKind::ZeroConst);
                 }
-                let (order, reduced, _) = rf_order_at(&function, at)?;
-                let sign = side_sign_of(&order, reduced, from_right);
-                return Some(FinKind::Power {
-                    order,
-                    reduced: ExactConst::rational(reduced),
-                    sign,
-                });
+                return fin_rational(&function, at, from_right);
             }
             None
         }
     }
+}
+
+/// The order of a nonzero rational function against `|x - a|`, not `x - a`,
+/// as at infinity: `sqrt(x^2)` is a power of `|x|`, and to the left of `0`
+/// it has to cancel with `x` to `-1`.
+fn fin_rational(function: &RationalFunction, at: Rational, from_right: bool) -> Option<FinKind> {
+    let (order, reduced, _) = rf_order_at(function, at)?;
+    let sign = side_sign_of(&order, reduced, from_right);
+    let size = if reduced.numer() < 0 { reduced.negated()? } else { reduced };
+    Some(FinKind::Power {
+        order,
+        reduced: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
+        sign,
+    })
 }
 
 fn fin_scale_power(kind: FinKind, by: i32) -> Option<FinKind> {
@@ -4447,13 +4492,7 @@ fn fin_log_factor(arg: &Expr, at: Rational, from_right: bool) -> Option<FinKind>
                 if minus_one.numerator.is_zero() {
                     return Some(FinKind::ZeroConst);
                 }
-                let (order, reduced_value, _) = rf_order_at(&minus_one, at)?;
-                let sign = side_sign_of(&order, reduced_value, from_right);
-                Some(FinKind::Power {
-                    order,
-                    reduced: ExactConst::rational(reduced_value),
-                    sign,
-                })
+                fin_rational(&minus_one, at, from_right)
             } else {
                 match reduced.as_rational() {
                     Some(q) if q.numer() > 0 => Some(FinKind::Const(const_value(&Expr::Log {
@@ -4538,13 +4577,12 @@ fn fin_fractional_power(
                 return None;
             }
             let q = reduced.as_rational()?;
-            let magnitude = if q.numer() < 0 { q.negated()? } else { q };
-            if magnitude.numer() <= 0 {
+            if q.numer() <= 0 {
                 return None;
             }
             Some(FinKind::Power {
                 order: order.times(power)?,
-                reduced: ExactConst::pow_of(magnitude, power)?,
+                reduced: ExactConst::pow_of(q, power)?,
                 sign: 1,
             })
         }
@@ -4678,6 +4716,9 @@ fn fin_asin_factor(
                 return None;
             }
             let q = reduced.as_rational()?;
+            if !within_unit(arg, q, |gap| fin_kind_sign(&fin_classify(gap, at, from_right)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -4687,6 +4728,9 @@ fn fin_asin_factor(
         }
         FinKind::Const(value) => {
             let q = value.as_rational()?;
+            if !within_unit(arg, q, |gap| fin_kind_sign(&fin_classify(gap, at, from_right)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -4734,13 +4778,16 @@ fn finite_side(expr: &Expr, at: Rational, from_right: bool) -> Option<SideVal> {
     if kinds.iter().any(|k| matches!(k, FinKind::ZeroConst)) {
         return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
     }
-    // A constant factor that is exactly zero makes the whole product
-    // identically zero on this side, whatever the other factors do.
-    if kinds
-        .iter()
-        .any(|k| matches!(k, FinKind::Const(value) if value.is_zero()))
-    {
-        return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+    // As at infinity: `ln(cos(x))` tends to zero at `0`, and is not zero.
+    if kinds.iter().any(|k| matches!(k, FinKind::Const(value) if value.is_zero())) {
+        let bounded = kinds.iter().all(|k| match k {
+            FinKind::Const(_) | FinKind::ZeroConst => true,
+            FinKind::Power { order, .. } => order.numer() >= 0,
+            FinKind::LogInf { m, .. } => *m <= 0,
+            FinKind::Osc { bounded } => *bounded,
+            FinKind::ExpInf { .. } => false,
+        });
+        return bounded.then_some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
     }
     let has_unbounded_osc = kinds
         .iter()
@@ -7568,6 +7615,10 @@ fn growth_of_product(term: &Expr, positive_end: bool) -> Option<Growth> {
         });
     }
     let coeff = coeff.unwrap_or_else(|| ExactConst::rational(Rational::ONE));
+    // A factor that tends to zero against a power: which wins is not known.
+    if coeff.is_zero() && total_exp.numer() > 0 {
+        return None;
+    }
     if has_zero {
         if any_pow || osc {
             return None;

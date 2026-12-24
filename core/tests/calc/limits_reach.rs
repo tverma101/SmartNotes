@@ -294,3 +294,62 @@ fn difference_quotient_steps_refuse_dropped_terms() {
     ];
     assert!(matches!(states(&twin)[1], LineState::Wrong { .. }), "{twin:?}");
 }
+
+/// A factor that only tends to zero is not zero: against one that grows the
+/// product can come to anything, and it is grey unless the rate is known.
+#[test]
+fn a_factor_tending_to_zero_is_not_zero() {
+    for line in [
+        "lim_{x->inf} x ln(1+1/x) = 1",
+        "lim_{x->-inf} x ln(1+1/x) = 1",
+        "lim_{x->inf} x^2 ln(1+1/x^2) = 1",
+        "lim_{x->0} |sin(x)|/x = DNE",
+        "lim_{x->0+} |sin(x)|/x = 1",
+        "lim_{x->0-} |sin(x)|/x = -1",
+        // Against a bounded factor it still settles the product.
+        "lim_{x->0} x ln(cos(x)) = 0",
+        "lim_{x->inf} arctan(x) arccos(1-1/x) = 0",
+    ] {
+        assert!(is_green(line), "true limit must be green: {line}");
+    }
+    for line in [
+        "lim_{x->inf} x ln(1+1/x) = 0",
+        "lim_{x->0} |sin(x)|/x = 0",
+        "lim_{x->0} |ln(1+x)|/x = 0",
+    ] {
+        assert!(is_wrong(line), "false limit must be red: {line}");
+    }
+    for line in [
+        "lim_{x->0} ln(cos(x))/x^2 = -1/2",
+        "lim_{x->0} ln(cos(x))/x^2 = 0",
+        "lim_{x->0+} arccos(1-x)/x = inf",
+        "lim_{x->inf} x arccos(1-1/x) = 0",
+        // Past the end of the arcsine there is nothing to approach through.
+        "lim_{x->1+} arcsin(x) = pi/2",
+        "lim_{x->inf} arcsin(1+1/x) = pi/2",
+    ] {
+        assert!(matches!(state(line), Some(LineState::Unsupported(_))), "unproved limit must stay grey: {line}");
+    }
+    assert!(is_green("lim_{x->1-} arcsin(x) = pi/2"));
+}
+
+#[test]
+fn cotangent_and_the_root_of_a_square_keep_their_sides() {
+    for line in [
+        "lim_{x->0} cot(x) = DNE",
+        "lim_{x->0+} cot(x) = inf",
+        "lim_{x->0} x cot(x) = 1",
+        "lim_{x->0} sqrt(x^2)/x = DNE",
+        "lim_{x->0-} sqrt(x^2)/x = -1",
+        "lim_{x->0-} sqrt(-x) ln(-x) = 0",
+    ] {
+        assert!(is_green(line), "true limit must be green: {line}");
+    }
+    for line in [
+        "lim_{x->0} cot(x) = 0",
+        "lim_{x->0} sqrt(x^2)/x = 1",
+        "lim_{x->0-} sqrt(x^2)/x = 1",
+    ] {
+        assert!(is_wrong(line), "false limit must be red: {line}");
+    }
+}
