@@ -342,6 +342,12 @@ fn fit(p: &[P], t: &[f64], w: &[f64], d: usize) -> Option<impl Fn(f64) -> P> {
 /// What each tick might be worth.
 pub const WORTHS: [f32; 7] = [1.0, 2.0, 5.0, 10.0, 0.5, FRAC_PI_2, PI];
 
+/// What each tick up the y axis might be worth when it isn't what they're
+/// worth along the x axis: 1, 2 or 5 of anything from tenths to thousands.
+fn worths_up() -> impl Iterator<Item = f32> {
+    [1.0, 10.0, 100.0, 1000.0, 0.1].into_iter().flat_map(|ten| [ten, 2.0 * ten, 5.0 * ten])
+}
+
 pub fn worth_name(w: f32) -> String {
     match w {
         _ if w == FRAC_PI_2 => "π/2".into(),
@@ -386,24 +392,27 @@ fn ticks(all: &[Stroke], s: &Sketch, level: bool) -> Option<f32> {
 }
 
 /// The curve nearest to `drop`, with whatever carries on from it.
-fn curve_at<'a>(all: &[Stroke<'a>], s: &Sketch, drop: P) -> Vec<&'a [Point]> {
+fn curve_at<'a>(all: &[Stroke<'a>], s: &Sketch, drop: P) -> Vec<Stroke<'a>> {
     let near = |p: &[Point], to: P| p.iter().map(|p| dist(at(p), to)).fold(f32::MAX, f32::min);
     let inside = s.area.grow(12.0);
     let Some(first) = all.iter().filter(|o| s.curves.contains(&o.0)).min_by(|a, b| near(a.1, drop).total_cmp(&near(b.1, drop))) else { return Vec::new() };
-    let mut ids = vec![first.0];
-    let mut out = vec![first.1];
+    let mut out = vec![*first];
     loop {
-        let ends: Vec<P> = out.iter().flat_map(|p| [at(&p[0]), at(&p[p.len() - 1])]).collect();
+        let ends: Vec<P> = out.iter().flat_map(|(_, p)| [at(&p[0]), at(&p[p.len() - 1])]).collect();
         let more = all.iter().find(|(id, p)| {
             let joins = p.len() > 2 && [p[0], p[p.len() - 1]].iter().any(|q| ends.iter().any(|e| dist(*e, at(q)) < 24.0));
             let b = around(p);
             // Ticks and letters can end near a curve too.
-            joins && !ids.contains(id) && *id != s.across && *id != s.up && share(p, &inside) > 0.6 && b.w.max(b.h) > 24.0 && is_curve(p, b.w.max(b.h))
+            joins && out.iter().all(|o| o.0 != *id) && *id != s.across && *id != s.up && share(p, &inside) > 0.6 && b.w.max(b.h) > 24.0 && is_curve(p, b.w.max(b.h))
         });
         let Some(m) = more else { return out };
-        ids.push(m.0);
-        out.push(m.1);
+        out.push(*m);
     }
+}
+
+/// How far a stroke goes from left to right.
+fn span(p: &[P]) -> P {
+    p.iter().fold([f32::MAX, f32::MIN], |s, p| [s[0].min(p[0]), s[1].max(p[0])])
 }
 
 /// Compares the curve drawn at `drop` with its equation. `square` is how big
@@ -419,42 +428,75 @@ pub fn check(all: &[Stroke], s: &Sketch, f: &Formula, drop: P, worth: f32, squar
         let up = if w == PI || w == FRAC_PI_2 { 1.0 } else { w };
         View { at: s.origin, one: [gap[0] / w, gap[1] / up] }
     };
-    let drawn: Vec<Vec<P>> = curve_at(all, s, drop).iter().map(|p| even(&p.iter().map(at).collect::<Vec<_>>(), 4.0)).collect();
+    let points = |p: &[Point]| even(&p.iter().map(at).collect::<Vec<_>>(), 4.0);
+    let found = curve_at(all, s, drop);
+    let drawn: Vec<Vec<P>> = found.iter().map(|o| points(o.1)).collect();
     let tick = gap[0].min(gap[1]);
     let (bad, good) = ((tick * 0.4).max(14.0), (tick * 0.25).max(9.0));
-    let offs = |w: f32| -> Vec<Vec<f32>> {
+    let truth = |drawn: &[Vec<P>], v: View| {
         let wide = drawn.iter().flatten().fold(s.area, |b, p| b.union(&rect(p[0], p[1], 0.0, 0.0))).grow(2.0 * tick);
-        let true_: Vec<Vec<P>> = f.curve(view(w), wide);
-        let off = |p: &P| {
-            let mut best = f32::MAX;
-            for l in &true_ {
-                for s in l.windows(2) {
-                    let (dx, dy) = (s[1][0] - s[0][0], s[1][1] - s[0][1]);
-                    let t = (((p[0] - s[0][0]) * dx + (p[1] - s[0][1]) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
-                    best = best.min(dist(*p, [s[0][0] + dx * t, s[0][1] + dy * t]));
-                }
-            }
-            best
-        };
-        drawn.iter().map(|l| l.iter().map(off).collect()).collect()
+        f.curve(v, wide)
     };
-    let fits = |o: &[Vec<f32>]| o.iter().flatten().all(|d| *d < good);
-    let o = offs(worth);
+    let off = |p: &P, true_: &[Vec<P>]| {
+        let mut best = f32::MAX;
+        for l in true_ {
+            for s in l.windows(2) {
+                let (dx, dy) = (s[1][0] - s[0][0], s[1][1] - s[0][1]);
+                let t = (((p[0] - s[0][0]) * dx + (p[1] - s[0][1]) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+                best = best.min(dist(*p, [s[0][0] + dx * t, s[0][1] + dy * t]));
+            }
+        }
+        best
+    };
+    let fits = |drawn: &[Vec<P>], v: View| {
+        let true_ = truth(drawn, v);
+        drawn.iter().flatten().all(|p| off(p, &true_) < good)
+    };
     c.right = f.curve(view(worth), s.area);
     let long = 4 * drawn.iter().map(|l| l.len()).sum::<usize>();
     if (long as f32) < 2.0 * tick {
         return c;
     }
-    if fits(&o) {
+    if fits(&drawn, view(worth)) {
+        // Off to one side of it, another curve ought to be more of the same
+        // graph, like the other half of 1/x. Over or under it is some other
+        // graph, and an upright line is an asymptote.
+        let beside = |p: &[P]| {
+            let [a, b] = span(p);
+            drawn.iter().map(|d| span(d)).all(|[from, to]| b.min(to) - a.max(from) < 0.2 * (b - a).min(to - from))
+        };
+        let others = all.iter().filter(|o| s.curves.contains(&o.0) && found.iter().all(|f| f.0 != o.0) && way(o.1) != Some(Way::Upright));
+        let mut others = others.map(|o| points(o.1));
+        if others.any(|p| beside(&p) && !fits(&[p], view(worth))) {
+            c.said = "Only part of it matches".into();
+            return c;
+        }
         (c.state, c.said) = (State::Right, "Matches".into());
         return c;
     }
     // Perhaps it's only the scale that's been misread.
-    if let Some(w) = WORTHS.into_iter().find(|w| *w != worth && fits(&offs(*w))) {
+    if let Some(w) = WORTHS.into_iter().find(|w| *w != worth && fits(&drawn, view(*w))) {
         c.said = format!("Right if it's {} per tick", worth_name(w));
         return c;
     }
-    for (l, o) in drawn.iter().zip(&o) {
+    // Or the y axis has a scale of its own. Squashed flat enough, anything
+    // looks right along the x axis, so that doesn't count.
+    let clear = drawn.iter().flatten().any(|p| (p[1] - s.origin[1]).abs() > 2.0 * good);
+    // The x axis counts as it's set to, or else as people do: waves in
+    // radians, and the rest in whole numbers with bigger ones up the side.
+    let round = |x: f32| x == PI || x == FRAC_PI_2;
+    let likely = |x: f32, y: f32| x == worth || if f.waves() { x == 1.0 || round(x) } else { x >= 1.0 && !round(x) && y > x };
+    let along = std::iter::once(worth).chain(WORTHS.into_iter().filter(|w| *w != worth));
+    let mut pairs = along.flat_map(|x| worths_up().map(move |y| (x, y))).filter(|(x, y)| likely(*x, *y));
+    let own = |(x, y): &(f32, f32)| clear && fits(&drawn, View { at: s.origin, one: [gap[0] / x, gap[1] / y] });
+    if let Some((x, y)) = pairs.find(own) {
+        let x = if x == worth { String::new() } else { format!("x is {} and ", worth_name(x)) };
+        c.said = format!("Right if {x}y is {} per tick", worth_name(y));
+        return c;
+    }
+    let true_ = truth(&drawn, view(worth));
+    for l in &drawn {
+        let o: Vec<f32> = l.iter().map(|p| off(p, &true_)).collect();
         let mut i = 0;
         while i < l.len() {
             let mut j = i;
@@ -526,6 +568,43 @@ mod tests {
         assert!(find(&of(&boxed)).is_empty());
         let plus = [line([0.0, 100.0], [200.0, 100.0]), line([100.0, 0.0], [100.0, 200.0])];
         assert!(find(&of(&plus)).is_empty());
+    }
+
+    #[test]
+    fn the_y_axis_may_have_its_own_scale() {
+        let see = |f: &str, drawn: &dyn Fn(f32) -> f32, to: f32| {
+            let v = graph(drawn, -to, to);
+            let all = of(&v);
+            let c = check(&all, &find(&all)[0], &Formula::read(f).unwrap(), [200.0, 200.0], 1.0, None);
+            (c.state, c.said)
+        };
+        let unread = |said: &str| (State::Unread, said.to_string());
+        assert_eq!(see("y = 10x", &|x| x, 3.5), unread("Right if y is 10 per tick"));
+        assert_eq!(see("y = x^2", &|x| x * x / 5.0, 4.0), unread("Right if y is 5 per tick"));
+        // Twos along, tens up.
+        assert_eq!(see("y = x^2 - 5", &|x| (4.0 * x * x - 5.0) / 10.0, 3.0), unread("Right if x is 2 and y is 10 per tick"));
+        // No scale makes these right.
+        assert_eq!(see("y = 10x", &|x| 1.0 - x, 3.0).0, State::Wrong);
+        assert_eq!(see("y = x^2 - 5", &|x| (5.0 - x * x) / 5.0, 4.0).0, State::Wrong);
+        assert_eq!(see("y = 2x + 1", &|x| x + 1.0, 3.0).0, State::Wrong);
+        assert_eq!(see("y = sin(x)", &f32::cos, 4.0).0, State::Wrong);
+        assert_eq!(see("y = x^2", &|_| 0.15, 4.0).0, State::Wrong);
+    }
+
+    #[test]
+    fn half_a_graph_that_is_wrong_is_no_match() {
+        let see = |more: Vec<Point>| {
+            let mut v = graph(&|x| 1.0 / x, 0.25, 4.5);
+            v.push(more);
+            let all = of(&v);
+            check(&all, &find(&all)[0], &Formula::read("y = 1/x").unwrap(), [240.0, 160.0], 1.0, None).state
+        };
+        let curve = |f: &dyn Fn(f32) -> f32, from: f32, to: f32| graph(f, from, to).swap_remove(2);
+        assert_eq!(see(curve(&|x| 1.0 / x, -4.5, -0.5)), State::Right);
+        assert_eq!(see(curve(&|x| -1.0 / x, -4.5, -0.5)), State::Unread);
+        // Another equation's graph and an asymptote are no part of it.
+        assert_eq!(see(curve(&|x| x - 3.0, -1.5, 4.5)), State::Right);
+        assert_eq!(see(line([120.0, 30.0], [120.0, 370.0])), State::Right);
     }
 
     #[test]
