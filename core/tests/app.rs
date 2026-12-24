@@ -16738,3 +16738,162 @@ fn reading_correction_refreshes_visible_live_answer_without_waiting_for_reader()
     assert!(drawn.iter().any(|s| s == "19"), "the reader cannot overwrite the correction: {drawn:?}");
     assert!(!drawn.iter().any(|s| s == "29"), "the untouched reading remains ambiguous: {drawn:?}");
 }
+
+/// Types over what line `l` of the first question is read as, and saves.
+fn fix_reading(d: &mut Desk, l: usize, was: &str, says: &str) {
+    d.app.tap(Hit::LiveFix(0, l));
+    assert!(d.app.is_typing());
+    was.chars().for_each(|_| d.app.key('\u{8}'));
+    d.write(says);
+    d.app.key('\n');
+}
+
+fn first_states(d: &Desk) -> Vec<smartnotes::check::LineState> {
+    d.app.note().unwrap().line_states().get(&0).cloned().unwrap_or_default()
+}
+
+/// A live note with three lines read as given, and the reader that did.
+fn three_lines_read(reads: &[smartnotes::reader::Read]) -> (Desk, smartnotes::reader::Fixture) {
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let mut reader = smartnotes::reader::Fixture::for_lines(d.app.note().unwrap(), 0, reads);
+    assert!(d.app.read_due(&mut reader));
+    d.wait(0.2);
+    (d, reader)
+}
+
+#[test]
+fn fixing_one_line_makes_no_other_reading_more_certain() {
+    use smartnotes::reader::Read;
+    // The first line is misread. The last one may be too: the reader is
+    // unsure of it, so it stays grey whatever is typed over the first.
+    let weak = LineState::Unsupported(StepError::WeakReading);
+    let torn = LineState::Unsupported(StepError::AmbiguousReading);
+    for (last, expected) in [
+        (Read::sure("2x=3").with_min_prob(0.91), &weak),
+        (Read::sure("2x=3"), &weak),
+        (Read::sure_with_alternatives("2x=3", vec!["2x=8".into()]).with_min_prob(0.99), &torn),
+        (Read::sure_with_alternatives("2x=8", vec!["2x=3".into()]).with_min_prob(0.99), &torn),
+    ] {
+        let (mut d, mut reader) = three_lines_read(&[strong_read("2x+6=1"), strong_read("x+3=7"), last.clone()]);
+        fix_reading(&mut d, 0, "2x+6=1", "2x+6=14");
+        let states = first_states(&d);
+        assert_eq!(states[1], LineState::Proven, "{last:?}");
+        assert_eq!(&states[2], expected, "on the spot: {last:?}");
+        // The reader says the first line wrong again, and is still unsure.
+        draw_line(&mut d, 380.0);
+        assert!(d.app.read_due(&mut reader));
+        let states = first_states(&d);
+        assert_eq!(states[1], LineState::Proven, "{last:?}");
+        assert_eq!(&states[2], expected, "read again: {last:?}");
+        // Fixing a second line starts from the same readings.
+        fix_reading(&mut d, 1, "x+3=7", "x+3 = 7");
+        assert_eq!(&first_states(&d)[2], expected, "fixed again: {last:?}");
+    }
+    // A last line the reader is sure of is still marked wrong at once.
+    let (mut d, _) = three_lines_read(&[strong_read("2x+6=1"), strong_read("x+3=7"), strong_read("2x=3")]);
+    fix_reading(&mut d, 0, "2x+6=1", "2x+6=14");
+    assert!(matches!(first_states(&d)[2], LineState::Wrong { .. }), "{:?}", first_states(&d));
+}
+
+#[test]
+fn clearing_a_reading_correction_asks_the_reader_again() {
+    let (mut d, mut reader) = three_lines_read(&[strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=4")]);
+    let good = [LineState::Premise, LineState::Proven, LineState::Proven];
+    assert_eq!(first_states(&d), good);
+    fix_reading(&mut d, 1, "2x=8", "2x=9");
+    fix_reading(&mut d, 1, "2x=9", "");
+    d.wait(0.3);
+    assert!(d.app.read_due(&mut reader), "the cleared line is read again");
+    assert_eq!(first_states(&d), good);
+    d.wait(3.0);
+    assert_eq!(d.app.wake(), None, "and then nothing more is due");
+}
+
+#[test]
+fn leaving_the_note_never_saves_a_reading_nobody_typed() {
+    let mut d = three_lines_read(&[strong_read("2x+6=14"), strong_read("2x=9"), strong_read("x=4")]).0;
+    d.app.tap(Hit::LiveFix(0, 1));
+    d.app.go_home();
+    let i = d.app.notes.len() - 1;
+    assert_eq!(d.app.notes[i].corrections, [], "the line was only looked at");
+    // What was typed is kept, as leaving any other field keeps it.
+    let mut d = three_lines_read(&[strong_read("2x+6=14"), strong_read("2x=9"), strong_read("x=4")]).0;
+    d.app.tap(Hit::LiveFix(0, 1));
+    d.app.key('\u{8}');
+    d.write("8");
+    d.app.go_home();
+    assert_eq!(d.app.notes[i].corrections[0].text, "2x=8");
+}
+
+#[test]
+fn a_reading_correction_stays_on_its_ink_wherever_the_ink_goes() {
+    use smartnotes::draw::rect;
+    use smartnotes::model::{Item, Note, Question};
+    use smartnotes::theme::INK;
+    let dir = folder("correction-moves");
+    for seed in 0..12u32 {
+        let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+            let id = 7000 + seed as u64;
+            let mut n = Note::blank(id, "moves", INK);
+            n.questions.push(Question { frame: rect(20.0, 20.0, 700.0, 500.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
+            for (_, strokes) in smartnotes::hand::write("2x+6=14", 40.37, 120.0 + seed as f32 * 7.123, 48.0, seed) {
+                for points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                    let mut item = Item::ink(points, Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+            a.reader_available();
+            a.notes.push(n);
+            a.open(a.notes.len() - 1);
+        });
+        fix_reading(&mut d, 0, "", "2x+6=14");
+        let said = |d: &Desk| {
+            let n = d.app.note().unwrap();
+            n.alive().filter(|&q| !n.questions[q].auto).map(|q| n.stated(q)).collect::<Vec<_>>()
+        };
+        let on = |pages: usize| vec![vec![Some("2x+6=14".to_owned())]; pages];
+        // Pages put in front move the ink down by sums that round.
+        for step in 0..3 {
+            d.app.tap(Hit::PageBefore(0));
+            assert_eq!(said(&d), on(1), "seed {seed}, {step} pages before");
+        }
+        // A copied page keeps it on both.
+        d.app.tap(Hit::PageCopy(3));
+        assert_eq!(said(&d), on(2), "seed {seed}, copied");
+        // And the file holds what the page shows, twice over.
+        for _ in 0..2 {
+            d.app.save();
+            let id = d.app.note().unwrap().id;
+            d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| {
+                let i = a.notes.iter().position(|n| n.id == id).unwrap();
+                a.open(i);
+            });
+            assert_eq!(said(&d), on(2), "seed {seed}, reopened");
+            assert_eq!(d.app.note().unwrap().corrections.len(), 1, "seed {seed}: one statement, not one per copy");
+            d.app.tap(Hit::PageBefore(0));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_reading_correction_opens_and_closes_the_green_frame() {
+    // Green shapes on screen once the box has settled: the reader's third
+    // line, then what is typed over it.
+    let green = |read: &str, typed: Option<&str>| {
+        let (mut d, _) = three_lines_read(&[strong_read("d/dx(x^2)=2x"), strong_read("d/dx(x^3)=3x^2"), strong_read(read)]);
+        d.wait(3.0);
+        if let Some(typed) = typed {
+            fix_reading(&mut d, 2, read, typed);
+            d.wait(3.0);
+        }
+        d.app.scene.mid.shapes.iter().filter(|s| s.fill == smartnotes::theme::OK).count()
+    };
+    let (right, wrong) = ("d/dx(x^4)=4x^3", "d/dx(x^4)=4x^2");
+    let (closed, open) = (green(right, None), green(wrong, None));
+    assert!(closed > open, "a solved box is framed in green");
+    assert_eq!(green(right, Some(wrong)), open, "a wrong step opens it");
+    assert_eq!(green(wrong, Some(right)), closed, "a right one closes it");
+}

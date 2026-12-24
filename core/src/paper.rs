@@ -1973,11 +1973,11 @@ impl App {
     /// and the note still holds the transcripts the answer came from.
     fn live_answer(&self, id: usize, q: usize, l: usize) -> Option<String> {
         let note = self.notes.get(id)?;
-        let (texts, answers) = self.live_answers.get(&(note.id, q))?;
-        if note.line_texts.get(&q) != Some(texts) {
+        let heard = self.heard.get(&(note.id, q))?;
+        if note.line_texts.get(&q) != Some(&heard.texts) {
             return None;
         }
-        answers.get(l).cloned().flatten()
+        heard.answers.get(l).cloned().flatten()
     }
 
     /// A live answer after a bare '=': soft grey text just past the ink,

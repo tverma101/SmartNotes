@@ -206,7 +206,7 @@ pub struct Stats {
 
 /// The checker states and the confident transcript lines they came from.
 /// Transcripts stay with the open note for feedback and are never saved.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
     pub states: Vec<LineState>,
     pub texts: Vec<String>,
@@ -214,6 +214,11 @@ pub struct Outcome {
     /// every reading agrees on it, else None. A hint for drawing, never a
     /// verdict, and never saved.
     pub answers: Vec<Option<String>>,
+    /// One per line: its read as the checker took it, strength and
+    /// alternatives included, in the exact notation. When the writer types
+    /// one line, the others are checked again from these, never made any
+    /// surer by it. Empty for long-division cells.
+    pub reads: Vec<Read>,
 }
 
 /// One settled question handed to a reader outside core. A missing input is
@@ -510,18 +515,20 @@ impl Cache {
         let format = reader.format();
         let freeform = note.questions.get(q).is_some_and(|qq| qq.auto);
         let (mut reads, mut proofs) = (0, 0);
-        let (states, texts, answers) = {
+        let (states, texts, answers, heard) = {
             let entry = self.entry((note.id, q));
             entry.ready(version, format);
             let mut texts = Vec::new();
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
             let mut min_probs: Vec<Option<f64>> = Vec::new();
+            let mut heard: Vec<Read> = Vec::new();
             if freeform {
                 for input in inputs.iter() {
                     let read = match input {
                         Ok(input) => entry.read(input, reader, &mut reads),
                         Err(_) => Read::unsure(),
                     };
+                    heard.push(exact_read(&read, format));
                     if let Some(text) = transcript(&read, format) {
                         texts.push(text);
                         raw_alternatives.push(read.alternatives.clone());
@@ -537,11 +544,13 @@ impl Cache {
                     let Ok(input) = input else { break };
                     let read = entry.read(input, reader, &mut reads);
                     let Some(text) = transcript(&read, format) else { break };
+                    heard.push(exact_read(&read, format));
                     texts.push(text);
                     raw_alternatives.push(read.alternatives.clone());
                     min_probs.push(read.min_prob);
                 }
             }
+            heard.resize(groups.len(), Read::unsure());
             // An accepted printed premise is the previous line the ink is
             // judged against: exact text-layer text (never the handwriting
             // reader's LaTeX format), with no alternatives. It takes part only
@@ -642,14 +651,14 @@ impl Cache {
             match premise {
                 Some(_) if !texts.is_empty() => {
                     answers.drain(..1);
-                    (strip_premise(states), texts, answers)
+                    (strip_premise(states), texts, answers, heard)
                 }
-                _ => (states, texts, answers),
+                _ => (states, texts, answers, heard),
             }
         };
         self.stats.reads += reads;
         self.stats.proofs += proofs;
-        Outcome { states, texts, answers }
+        Outcome { states, texts, answers, reads: heard }
     }
 
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
@@ -980,6 +989,16 @@ fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Ve
     kept
 }
 
+/// A read as the checker takes it: its transcript and alternatives in the
+/// exact notation, its strength unchanged, and unsure when it has no
+/// transcript. An alternative with no translation stays as an empty one,
+/// which has none in the exact notation either.
+fn exact_read(read: &Read, format: TextFormat) -> Read {
+    let Some(text) = transcript(read, format) else { return Read::unsure() };
+    let alternatives = translated_alternatives(&read.alternatives, format, &text).into_iter().map(Option::unwrap_or_default).collect();
+    Read { alternatives, min_prob: read.min_prob, ..Read::sure(text) }
+}
+
 /// The outcome for reads returned from outside core. Only confident
 /// transcripts reach the checker; the first unsure row ends the prefix and
 /// every row after it stays grey. Alternatives on the confident prefix
@@ -1070,6 +1089,7 @@ pub fn outcome_with_options_and_blocks_cached(
         states: strip_premise(states),
         texts: ink_texts,
         answers,
+        reads: reads.iter().map(|read| exact_read(read, format)).collect(),
     }
 }
 
@@ -1095,7 +1115,8 @@ fn outcome_inner(
     }
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache, false);
     let answers = crate::live::answers(&texts, &alternatives, &[]);
-    Outcome { states, texts, answers }
+    let reads = reads.iter().map(|read| exact_read(read, format)).collect();
+    Outcome { states, texts, answers, reads }
 }
 
 /// Checks a blank freeform page partitioned by spatial block ids (when given)
@@ -1125,7 +1146,8 @@ fn outcome_freeform(
     }
     let states = states_for_freeform_blocks(&texts, &alternatives, &min_probs, freeform_blocks, cache);
     let answers = crate::live::answers(&texts, &alternatives, &vec![true; texts.len()]);
-    Outcome { states, texts, answers }
+    let reads = reads.iter().map(|read| exact_read(read, format)).collect();
+    Outcome { states, texts, answers, reads }
 }
 
 fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
@@ -1348,6 +1370,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             states: vec![LineState::Unsupported(StepError::LongDivisionForm); batch.lines],
             texts: vec![String::new(); batch.lines],
             answers: vec![None; batch.lines],
+            reads: Vec::new(),
         };
     }
     let transcripts: Vec<Option<String>> = reads.iter().map(|r| transcript(r, format)).collect();
@@ -1513,7 +1536,7 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         }
     }
     let answers = vec![None; texts.len()];
-    Outcome { states, texts, answers }
+    Outcome { states, texts, answers, reads: Vec::new() }
 }
 
 /// The checked outcome for one shell batch: a scaffold batch assembles

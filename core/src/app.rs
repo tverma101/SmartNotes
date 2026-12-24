@@ -691,8 +691,14 @@ impl Area {
     }
 }
 
-/// A question's transcripts and the answers worked out from them.
-pub(crate) type LiveAnswers = (Vec<String>, Vec<Option<String>>);
+/// What a question's lines were last checked from: the exact ink, the
+/// transcripts, the answers worked out from them and the reads behind them.
+pub(crate) struct Heard {
+    pub stamp: u64,
+    pub texts: Vec<String>,
+    pub answers: Vec<Option<String>>,
+    pub reads: Vec<crate::reader::Read>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screen {
@@ -1128,9 +1134,9 @@ pub struct App {
     /// The handwritten line whose reading is being typed over.
     pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
     /// What handwritten sums ending in '=' come to, per question, with the
-    /// transcripts they were worked out from. Drawn only while the note
+    /// transcripts they were worked out from. Used only while the note
     /// still holds those same transcripts; never saved.
-    pub(crate) live_answers: std::collections::HashMap<(Id, usize), LiveAnswers>,
+    pub(crate) heard: HashMap<(Id, usize), Heard>,
     /// The open answer-and-hint panel, where it was drawn, and how far its
     /// content can scroll.
     pub(crate) qpanel: Option<crate::question_panel::QPanel>,
@@ -1302,7 +1308,7 @@ pub struct App {
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
     export_rx: Option<std::sync::mpsc::Receiver<ExportDone>>,
-    read: crate::read::Scheduler,
+    pub(crate) read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
@@ -1564,7 +1570,7 @@ impl App {
             topic_y: 0.0,
             topic_tall: 0.0,
             reading_target: None,
-            live_answers: Default::default(),
+            heard: HashMap::new(),
             qpanel: None,
             qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
             qpanel_max: 0.0,
@@ -1846,10 +1852,11 @@ impl App {
         self.cancel_aid();
         // The library and settings keep their header.
         self.full = false;
+        // Before the readings go: a line being typed over is compared to them.
+        self.stop_typing(true);
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
-        self.stop_typing(true);
         self.stop_recording();
         self.stop_playing();
         self.focus = None;
@@ -2099,10 +2106,9 @@ impl App {
             };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
             let outcome = self.corrected_outcome(id, q, outcome);
-            let crate::reader::Outcome { states, texts, answers } = outcome;
+            let crate::reader::Outcome { states, texts, answers, reads } = outcome;
             if self.apply_read(&job, states) {
-                self.live_answers.insert((self.notes[i].id, q), (texts.clone(), answers));
-                self.notes[i].line_texts.insert(q, texts);
+                self.hear(i, q, texts, answers, reads);
                 self.maybe_auto_open_live_tip(q);
                 read = true;
             }
@@ -2127,21 +2133,29 @@ impl App {
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
         self.notes[i].set_line_states(job.question, states);
-        // A verdict can settle a question just as ink does, so the closing
-        // animation follows it too.
-        let settled = {
-            let n = &self.notes[i];
-            n.questions[job.question].alive && n.solved(job.question)
-        };
-        if settled {
-            self.solved.entry(job.question).or_insert(self.now);
+        self.verdicts_changed(i, job.question);
+        true
+    }
+
+    /// Question `q` was just judged. A verdict can settle a question just as
+    /// ink does, so the closing animation follows it too.
+    pub(crate) fn verdicts_changed(&mut self, i: usize, q: usize) {
+        if self.notes[i].questions[q].alive && self.notes[i].solved(q) {
+            self.solved.entry(q).or_insert(self.now);
         } else {
-            self.solved.remove(&job.question);
+            self.solved.remove(&q);
         }
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
-        true
+    }
+
+    /// Keeps the transcripts behind the verdicts question `q` now shows.
+    pub(crate) fn hear(&mut self, i: usize, q: usize, texts: Vec<String>, answers: Vec<Option<String>>, reads: Vec<crate::reader::Read>) {
+        let note = &mut self.notes[i];
+        let stamp = crate::read::stamp(note, q);
+        note.line_texts.insert(q, texts.clone());
+        self.heard.insert((note.id, q), Heard { stamp, texts, answers, reads });
     }
 
     /// Drops waiting reader work whose ink is no longer on screen. A batch
@@ -2636,11 +2650,10 @@ impl App {
         let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
         let outcome = self.corrected_outcome(job.note, job.question, outcome);
-        let crate::reader::Outcome { states, texts, answers } = outcome;
+        let crate::reader::Outcome { states, texts, answers, reads } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
-                self.live_answers.insert((self.notes[i].id, job.question), (texts.clone(), answers));
-                self.notes[i].line_texts.insert(job.question, texts);
+                self.hear(i, job.question, texts, answers, reads);
                 self.maybe_auto_open_live_tip(job.question);
             }
             true
