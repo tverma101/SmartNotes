@@ -210,7 +210,8 @@ enum Token {
     Plus,
     Minus,
     Times,
-    Divide,
+    /// A bar, and whether it has a space beside it, as in `10 / 2 s`.
+    Divide { spaced: bool },
     Caret,
     Open,
     Close,
@@ -304,7 +305,10 @@ fn lex(text: &str) -> Result<Vec<Token>, Fault> {
             '+' => Token::Plus,
             '-' | '−' | '–' => Token::Minus,
             '*' | '×' | '·' => Token::Times,
-            '/' | '÷' => Token::Divide,
+            '/' | '÷' => {
+                let spaced = [at.checked_sub(1), Some(at + 1)].into_iter().flatten().any(|at| chars.get(at).is_some_and(|c| c.is_whitespace()));
+                Token::Divide { spaced: spaced || c == '÷' }
+            }
             '^' => Token::Caret,
             '(' => Token::Open,
             ')' => Token::Close,
@@ -358,11 +362,20 @@ struct Parser {
     tokens: Vec<Token>,
     at: usize,
     deep: u8,
+    /// Which fractions before a unit, one bit each, are read as a number over
+    /// a quantity: `10 / 2 s` as ten over two seconds. The rest are read
+    /// whole, so that `1/2 h` is half an hour.
+    over: usize,
+    /// Whether each such fraction so far has a space beside its bar.
+    fractions: Vec<bool>,
+    /// Whether one with a space stands beside another unit, as in
+    /// `10 m * 6 / 2 s`. Its bar may go under all that is before it.
+    long: bool,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, at: 0, deep: 0 }
+    fn new(tokens: Vec<Token>, over: usize) -> Self {
+        Parser { tokens, at: 0, deep: 0, over, fractions: Vec::new(), long: false }
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -375,7 +388,7 @@ impl Parser {
         Some(token)
     }
 
-    fn parse(mut self) -> Result<Quantity, Fault> {
+    fn parse(&mut self) -> Result<Quantity, Fault> {
         let value = self.expr()?;
         if self.peek().is_some() {
             return Err(form());
@@ -401,23 +414,54 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<Quantity, Fault> {
+        let words = |tokens: &[Token]| tokens.iter().filter(|token| matches!(token, Token::Word(_))).count();
+        let start = self.at;
+        let mut last = start;
         let mut left = self.factor()?;
+        let mut spaced = Vec::new();
         loop {
-            match self.peek() {
+            let from = std::mem::replace(&mut last, self.at + 1);
+            match self.peek().cloned() {
                 Some(Token::Times) => {
                     self.at += 1;
                     left = mul(left, self.factor()?)?;
                 }
-                Some(Token::Divide) => {
+                Some(Token::Divide { spaced: wide }) => {
+                    let fraction = words(&self.tokens[from..self.at]) == 0
+                        && matches!(self.tokens[self.at + 1..], [Token::Number(_), Token::Word(_), ..]);
                     self.at += 1;
-                    left = div(left, self.factor()?)?;
+                    if !fraction {
+                        left = div(left, self.factor()?)?;
+                        continue;
+                    }
+                    // `60 km / 1/2 h` can be over one or over a half.
+                    if from > start && matches!(self.tokens[from - 1], Token::Divide { .. }) {
+                        return Err(form());
+                    }
+                    let over = (self.over >> self.fractions.len()) & 1 == 1;
+                    self.fractions.push(wide);
+                    let unit = self.at + 1;
+                    left = if over {
+                        div(left, self.factor()?)?
+                    } else {
+                        let Some(Token::Number(below)) = self.take() else { return Err(form()) };
+                        mul(div(left, Quantity::scalar(below))?, self.unit_expr()?)?
+                    };
+                    if wide {
+                        spaced.push(words(&self.tokens[unit..self.at]));
+                    }
                 }
                 // A unit after a parenthesized quantity is implicit
                 // multiplication: `2(3 m)` and `2^2 m` both stay readable.
                 Some(Token::Word(_) | Token::Open) => {
+                    last = self.at;
                     left = mul(left, self.factor()?)?;
                 }
-                _ => return Ok(left),
+                _ => {
+                    let all = words(&self.tokens[start..self.at]);
+                    self.long |= spaced.iter().any(|own| all > *own);
+                    return Ok(left);
+                }
             }
         }
     }
@@ -516,7 +560,7 @@ impl Parser {
                     self.at += 1;
                     value = mul(value, self.unit_factor()?)?;
                 }
-                Some(Token::Divide) if self.next_starts_unit() => {
+                Some(Token::Divide { .. }) if self.next_starts_unit() => {
                     self.at += 1;
                     value = div(value, self.unit_factor()?)?;
                 }
@@ -608,8 +652,48 @@ fn power(value: Quantity, exponent: i32) -> Result<Quantity, Fault> {
     })
 }
 
+/// Whether every unit in a claim is one letter that may name an unknown, so
+/// that `3 m + 6 = 5 m` can be an equation for `m`.
+fn one_letter(input: &str) -> bool {
+    let words = unit_words(input);
+    words.iter().all(|(word, _)| word.len() == 1 && *word == words[0].0)
+}
+
 fn eval(text: &str) -> Result<Quantity, Fault> {
-    Parser::new(lex(text)?).parse()
+    Parser::new(lex(text)?, 0).parse()
+}
+
+/// Every reading of one side, whose fractions before a unit can each be read
+/// two ways.
+struct Readings {
+    /// The first reads every fraction whole.
+    all: Vec<Result<Quantity, Fault>>,
+    /// The one its spaces suggest: `1/2 h` whole, `10 / 2 s` over a quantity.
+    spaced: usize,
+    long: bool,
+}
+
+fn readings(text: &str) -> Result<Readings, StepError> {
+    let tokens = match lex(text) {
+        Ok(tokens) => tokens,
+        Err(Fault::Step(error)) => return Err(error),
+        Err(Fault::Mismatch(..)) => return Err(StepError::UnitForm),
+    };
+    let mut out = Readings { all: Vec::new(), spaced: 0, long: false };
+    let mut fractions = 0;
+    while out.all.len() < 1 << fractions {
+        let mut parser = Parser::new(tokens.clone(), out.all.len());
+        out.all.push(parser.parse());
+        out.long |= parser.long;
+        if parser.fractions.len() > fractions {
+            fractions = parser.fractions.len();
+            out.spaced = parser.fractions.iter().enumerate().map(|(at, spaced)| usize::from(*spaced) << at).sum();
+        }
+        if fractions > 6 {
+            return Err(StepError::UnitForm);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a typed paragraph belongs to the unit lane. Both sides need a
@@ -877,20 +961,29 @@ pub fn unit_claim(input: &str) -> Result<UnitCheck, StepError> {
     if has_temperature(left_text) || has_temperature(right_text) {
         return temperature_claim(left_text, right_text);
     }
-    let left = match eval(left_text) {
-        Ok(value) => value,
-        Err(Fault::Mismatch(left, right)) => {
-            return Ok(UnitCheck::Wrong {
-                evidence: UnitEvidence::Expression {
-                    left: left.display(),
-                    right: right.display(),
-                },
-            })
-        }
-        Err(Fault::Step(error)) => return Err(error),
+    let (left, right) = (readings(left_text)?, readings(right_text)?);
+    let read = |a: usize, b: usize| compare(&left.all[a], &right.all[b], input);
+    let spaced = read(left.spaced, right.spaced);
+    if !left.long && !right.long && matches!(read(0, 0), Ok(UnitCheck::Right)) {
+        return Ok(UnitCheck::Right);
+    }
+    // Wrong one way is wrong only when it is so every way.
+    let wrong = (0..left.all.len()).all(|a| (0..right.all.len()).all(|b| matches!(read(a, b), Ok(UnitCheck::Wrong { .. }))));
+    match spaced {
+        Ok(UnitCheck::Wrong { .. }) if !wrong => Err(StepError::UnitForm),
+        spaced => spaced,
+    }
+}
+
+/// Compares one reading of each side of the claim `input`.
+fn compare(left: &Result<Quantity, Fault>, right: &Result<Quantity, Fault>, input: &str) -> Result<UnitCheck, StepError> {
+    // An unknown may be added to a number. A unit may not.
+    let unknown = |fault: &Fault| {
+        matches!(fault, Fault::Mismatch(a, b) if a.dimensions == Dimensions::NONE || b.dimensions == Dimensions::NONE) && one_letter(input)
     };
-    let right = match eval(right_text) {
+    let left = match left {
         Ok(value) => value,
+        Err(fault) if unknown(fault) => return Err(StepError::UnsupportedQuantity),
         Err(Fault::Mismatch(left, right)) => {
             return Ok(UnitCheck::Wrong {
                 evidence: UnitEvidence::Expression {
@@ -899,7 +992,20 @@ pub fn unit_claim(input: &str) -> Result<UnitCheck, StepError> {
                 },
             })
         }
-        Err(Fault::Step(error)) => return Err(error),
+        Err(Fault::Step(error)) => return Err(*error),
+    };
+    let right = match right {
+        Ok(value) => value,
+        Err(fault) if unknown(fault) => return Err(StepError::UnsupportedQuantity),
+        Err(Fault::Mismatch(left, right)) => {
+            return Ok(UnitCheck::Wrong {
+                evidence: UnitEvidence::Expression {
+                    left: left.display(),
+                    right: right.display(),
+                },
+            })
+        }
+        Err(Fault::Step(error)) => return Err(*error),
     };
     if left.dimensions != right.dimensions {
         // Mass and volume differ by a density, which this claim does not

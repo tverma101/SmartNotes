@@ -206,6 +206,7 @@ pub use self::functions::{FunctionScope, FunctionVerdict};
 pub use self::subscripts::{SubscriptScope, SubscriptVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;
+pub(crate) use self::givens::unknown_values;
 pub use self::probability::{
     is_claim as is_probability_claim, is_model_line as is_probability_model_line, ProbabilityScope,
 };
