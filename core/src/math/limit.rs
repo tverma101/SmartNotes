@@ -1062,6 +1062,12 @@ fn park_letter(text: &str, letter: char) -> String {
     exponent_star_fix(&out)
 }
 
+/// Whether parking the letter changes the text. Parking also spells out the
+/// product in `t^2h`, whichever letter it looks for.
+fn names_letter(text: &str, letter: char) -> bool {
+    park_letter(text, letter) != exponent_star_fix(text)
+}
+
 /// Insert `*` after a simple exponent when a letter follows it: the
 /// exponent reader would otherwise swallow that letter into the
 /// exponent (`x^2h` for `x^2 * h`). A bracketed exponent is measured
@@ -1613,6 +1619,26 @@ impl BiRat {
         Some((bi_eval_parked(&num), den_at))
     }
 
+    /// The limit at a finite point, or at either infinity by the leading
+    /// terms. `None` when there is no finite one.
+    fn limit_toward(&self, point: LimitPoint) -> Option<(PiCoeffs, PiCoeffs)> {
+        if let LimitPoint::Finite(at) = point {
+            return self.limit_at(at);
+        }
+        let top = self.den.len() - 1;
+        (self.num.len() <= self.den.len())
+            .then(|| (self.num.get(top).cloned().unwrap_or_default(), self.den[top].clone()))
+    }
+
+    /// The slope of the numerator over the slope of the denominator, in the
+    /// approach letter.
+    fn quotient_of_slopes(&self) -> Option<BiRat> {
+        let slope = |poly: &BiPoly| -> Option<BiPoly> {
+            (1..poly.len()).map(|by| pi_scale(&poly[by], Rational::from_int(by as i128))).collect()
+        };
+        BiRat { num: slope(&self.num)?, den: slope(&self.den)? }.normalized()
+    }
+
     /// This rational function as parked-letter coefficients, when it
     /// does not use the approach letter.
     fn as_parked(&self) -> Option<(PiCoeffs, PiCoeffs)> {
@@ -2033,9 +2059,9 @@ fn oscillation_limit(
 
 /// One step of a limit page: a continuation line after a limit line.
 /// The step holds when the bodies are the same rational function of
-/// the approach letter, or without a free letter have the same limit (for
-/// a following limit), or when the following value is the body's limit
-/// (for a following plain answer).
+/// the approach letter or have the same limit (for a following limit),
+/// or when the following value is the body's limit (for a following
+/// plain answer).
 pub(crate) struct LimitPageStep {
     pub holds: bool,
     pub counterexample: Option<Counterexample>,
@@ -2114,32 +2140,48 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
         // approach and free letters, or else the same limit.
         let (rest_target, rest_variable, rest_body, rest_claimed) = split_limit_line(rest)?;
         let (_, rest_point, rest_side) = parse_limit_target(&rest_target).ok()?;
-        let same_target =
-            rest_variable == variable && rest_point == prev_point && rest_side == prev_side;
+        let same_point = rest_point == prev_point && rest_side == prev_side;
         // Free letter from either body.
         let mut free: Option<char> = None;
         for candidate in std::iter::once('x').chain('a'..='z') {
-            if candidate == variable {
+            if candidate == variable || candidate == rest_variable {
                 continue;
             }
-            if park_letter(prev_body.trim(), candidate) != prev_body.trim()
-                || park_letter(rest_body.trim(), candidate) != rest_body.trim()
-            {
+            if names_letter(&prev_body, candidate) || names_letter(&rest_body, candidate) {
                 free = Some(candidate);
                 break;
             }
         }
-        let holds = match free {
-            _ if !same_target => {
-                limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?
-            }
+        let bodies = || {
+            symbolic_counterexample(
+                &prev_body,
+                if same_point && rest_variable == variable { &rest_body } else { rest },
+                prev_point,
+            )
+        };
+        let wrong = match free {
             Some(free) => {
-                let park = |body: &str| -> Option<BiRat> {
+                let park = |body: &str, variable: char| -> Option<BiRat> {
                     let parked = park_letter(body.trim(), free);
                     let expr = parse_var(&parked, variable).ok()?;
                     BiRat::from_expr(&expr)
                 };
-                park(&prev_body)?.equal(&park(&rest_body)?)?
+                let (left, right) = (park(&prev_body, variable)?, park(&rest_body, rest_variable)?);
+                match free_letter_step((&left, prev_point), (&right, rest_point), same_point)? {
+                    FreeStep::SameBody => None,
+                    // A written `pi` is read as the parked letter too, so with
+                    // one in it only the same body is sure.
+                    FreeStep::SameLimit if prev_body.contains("pi") || rest_body.contains("pi") => return None,
+                    FreeStep::SameLimit => None,
+                    FreeStep::OtherBody => Some(bodies()),
+                    FreeStep::OtherLimit(left, right) => {
+                        let shown = |(num, den)| render_pi_rational(&num, &den, free);
+                        Some(symbolic_counterexample(&shown(left), &shown(right), prev_point))
+                    }
+                }
+            }
+            None if !same_point || rest_variable != variable => {
+                (!limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?).then(bodies)
             }
             None => {
                 // No free letter: the bodies must agree as rational
@@ -2152,21 +2194,18 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
                     RationalFunction::from_expr(&b),
                 ) {
                     (Ok(fa), Ok(fb)) => {
-                        rational_functions_equal_pub(&fa, &fb)
-                            || limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?
+                        let holds = rational_functions_equal_pub(&fa, &fb)
+                            || limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?;
+                        (!holds).then(bodies)
                     }
                     _ => return None,
                 }
             }
         };
-        if !holds {
+        if wrong.is_some() {
             return Some(LimitPageStep {
                 holds: false,
-                counterexample: Some(symbolic_counterexample(
-                    &prev_body,
-                    if same_target { &rest_body } else { rest },
-                    prev_point,
-                )),
+                counterexample: wrong,
             });
         }
         if rest_claimed.is_some() {
@@ -2202,18 +2241,56 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
     })
 }
 
+/// How a limit with a free letter goes on in the next one.
+enum FreeStep {
+    SameBody,
+    SameLimit,
+    /// Not the body above, and no limit to excuse it.
+    OtherBody,
+    OtherLimit((PiCoeffs, PiCoeffs), (PiCoeffs, PiCoeffs)),
+}
+
+/// Judges a step between two bodies with a free letter. While the body above is
+/// zero over zero the only ways on are the same body, its limit (`2x`) and
+/// L'Hôpital's rule: another body is a slip even where the limit survives it.
+/// Past that, or towards another point or side, equal limits are enough.
+fn free_letter_step(
+    (prev, from): (&BiRat, LimitPoint),
+    (rest, to): (&BiRat, LimitPoint),
+    same_point: bool,
+) -> Option<FreeStep> {
+    if same_point && prev.equal(rest)? {
+        return Some(FreeStep::SameBody);
+    }
+    let (left, right) = match (prev.limit_toward(from), rest.limit_toward(to)) {
+        (Some(left), Some(right)) => (left, right),
+        (None, None) => return None,
+        _ => return Some(FreeStep::OtherBody),
+    };
+    if pi_mul(&left.0, &right.1)? != pi_mul(&right.0, &left.1)? {
+        return Some(FreeStep::OtherLimit(left, right));
+    }
+    let slip = same_point
+        && matches!(from, LimitPoint::Finite(at) if pi_is_zero(&bi_eval(&prev.den, at)))
+        && rest.as_parked().is_none()
+        && prev.quotient_of_slopes().and_then(|slopes| slopes.equal(rest)) != Some(true);
+    Some(if slip { FreeStep::OtherBody } else { FreeStep::SameLimit })
+}
+
 /// Whether two limits, each written as its target and body, have the same
-/// value. `None` when either one is unknown or does not exist: two limits
-/// that do not exist are not the same step.
+/// value. `None` when either one is unknown or does not exist (two limits
+/// that do not exist are not the same step), or is a differently spelled
+/// expression in a free letter.
 fn limits_agree(left: (&str, &str), right: (&str, &str)) -> Option<bool> {
     let limit = |(target, body): (&str, &str)| {
         limit_claim(&format!("lim_{{{target}}} {body} = 0")).ok().map(|claim| claim.actual)
     };
     let (left, right) = (limit(left)?, limit(right)?);
-    if matches!((&left, &right), (LimitValue::DoesNotExist, LimitValue::DoesNotExist)) {
-        return None;
+    match (&left, &right) {
+        (LimitValue::DoesNotExist, LimitValue::DoesNotExist) => None,
+        (LimitValue::Symbolic(_), _) | (_, LimitValue::Symbolic(_)) if left != right => None,
+        _ => Some(left == right),
     }
-    Some(left == right)
 }
 
 fn rational_functions_equal_pub(left: &RationalFunction, right: &RationalFunction) -> bool {

@@ -295,6 +295,56 @@ fn difference_quotient_steps_refuse_dropped_terms() {
     assert!(matches!(states(&twin)[1], LineState::Wrong { .. }), "{twin:?}");
 }
 
+/// Letting the letter of the limit go to its value, or going on in another
+/// letter, changes the body and not the limit.
+#[test]
+fn difference_quotient_steps_may_change_the_body_and_keep_the_limit() {
+    let question = "lim_{h->0} ((x+h)^2-x^2)/h";
+    for steps in [
+        &["= lim_{h->0} (2x+h)", "= lim_{h->0} 2x", "= 2x"][..],
+        &["= lim_{t->0} (2x+t)", "= 2x"],
+        &["= lim_{h->0} 2(x+h)/1", "= 2x"],
+        &["= lim_{h->0} (2x+h)(x+h)/(x+h)", "= lim_{h->0} 2x(x+h)/(x+h)", "= 2x"],
+    ] {
+        let page: Vec<&str> = std::iter::once(question).chain(steps.iter().copied()).collect();
+        for line in states(&page).iter().skip(1) {
+            assert!(matches!(line, LineState::Proven | LineState::Limit { .. }), "{page:?}: {line:?}");
+        }
+    }
+    for step in ["= lim_{h->0} (x+h)", "= lim_{h->0} (2x-h)", "= lim_{h->0} x", "= lim_{t->0} (3x+t)", "= lim_{h->1} (2x+h)"] {
+        assert!(matches!(states(&[question, step])[1], LineState::Wrong { .. }), "{step}");
+    }
+}
+
+#[test]
+fn difference_quotients_worked_in_one_line() {
+    for line in [
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2x+h)",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2xh+h^2)/h = lim_{h->0} (2x+h) = 2x",
+        "lim_{h->0} ((x+h)^2+3(x+h)-x^2-3x)/h = lim_{h->0} (2x+h+3) = 2x+3",
+        "lim_{h->0} ((x+h)^3-x^3)/h = lim_{h->0} (3x^2+3xh+h^2) = 3x^2",
+        "lim_{h->0} (1/(x+h)-1/x)/h = lim_{h->0} -1/(x(x+h)) = -1/x^2",
+        "lim_{h->0} ((t+h)^2-t^2)/h = lim_{h->0} (2t+h) = 2t",
+        "lim_{h->0} (3t^2h+3th^2+h^3)/h = lim_{h->0} (3t^2+3th+h^2) = 3t^2",
+        "lim_{t->0} ((a+t)^2-a^2)/t = lim_{t->0} (2a+t) = 2a",
+    ] {
+        assert!(matches!(state(line), Some(LineState::Proven)), "true chain must be green: {line}");
+    }
+    for line in [
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (x+h) = x",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2x+h) = x",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (-2x+h) = -2x",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (x^2+2xh+h^2+x^2)/h",
+        "lim_{h->0} ((x+h)^3-x^3)/h = lim_{h->0} (x^2+3xh+h^2) = x^2",
+        "lim_{h->0} (1/(x+h)-1/x)/h = lim_{h->0} 1/(x(x+h)) = 1/x^2",
+        // A slip that leaves the limit alone is still a slip.
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2x-h)",
+        "lim_{h->0} ((x+h)^3-x^3)/h = lim_{h->0} (3x^2+h^2) = 3x^2",
+    ] {
+        assert!(is_wrong(line), "false chain must be red: {line}");
+    }
+}
+
 /// A factor that only tends to zero is not zero: against one that grows the
 /// product can come to anything, and it is grey unless the rate is known.
 #[test]
