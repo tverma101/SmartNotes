@@ -1907,6 +1907,14 @@ impl App {
         }
     }
 
+    /// Saves now what a later frame would have saved. For a shell with
+    /// nothing on screen: no frame will come.
+    pub fn save_pending(&mut self) {
+        if self.save_at.is_some() {
+            self.save();
+        }
+    }
+
     /// Note `i` changed.
     pub(crate) fn touch(&mut self, i: usize) {
         self.notes[i].unsaved = true;
@@ -4502,6 +4510,11 @@ impl App {
                 k => self.say(&format!("Boxed {k} questions")),
             }
         }
+        // Out of view no frame comes to save these pages, and the next start
+        // deletes pictures no saved note names.
+        if self.left.is_some() {
+            self.save();
+        }
         true
     }
 
@@ -4647,11 +4660,14 @@ impl App {
 
     /// The shell stopped an active recording itself (for example when the
     /// Android activity went into `onStop`), finalizing the clip on disk.
+    /// Saved at once: out of view no frame comes, and the next start deletes
+    /// the sound of a clip no saved note names.
     pub fn recording_stopped(&mut self) {
         let Some((id, since)) = self.recording.take() else { return };
         if let (Screen::Note(i), Some(since)) = (self.screen, since) {
             self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
             self.touch(i);
+            self.save();
         }
         self.dirty = true;
     }
