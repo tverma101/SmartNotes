@@ -716,17 +716,26 @@ impl App {
             }
         };
         let Body::Words { text, .. } = &n.items()[k].body else { return };
-        let (text, top) = (text.clone(), n.items()[k].bounds.y);
+        let text = text.clone();
         let caret = caret.unwrap_or_else(|| text.chars().count());
         self.type_into_at(Field::Words(k, was), text, caret);
-        // Keep it clear of the on-screen keyboard.
-        let at = top * self.camera.zoom + self.camera.y;
-        if at > self.h * 0.42 {
-            self.camera.y -= at - self.h * 0.3;
-        }
-        // And of the tools, which go to the top to get out of its way.
+        self.show_caret(0.12);
+    }
+
+    /// Keeps the line being typed clear of the on-screen keyboard, moving it
+    /// up with `room` below it, in window heights, and of the tools, which go
+    /// to the top to get out of its way. Nothing moves under a writing pen.
+    fn show_caret(&mut self, room: f32) {
+        let Some(Typing { field: Field::Words(k, _), caret, .. }) = &self.typing else { return };
+        let Some(item) = self.note().and_then(|n| n.items().get(*k)).filter(|_| self.live.is_none()) else { return };
+        let Body::Words { text, size, look, .. } = &item.body else { return };
+        let (_, y) = words::caret_spot(&self.scene.text, text, *size, look, &item.bounds, *caret);
+        let at = y * self.camera.zoom + self.camera.y;
+        let low = self.h * 0.46 - size * LEAD * self.camera.zoom;
         let clear = self.head() + self.foot() + 24.0;
-        if at < clear {
+        if at > low {
+            self.camera.y -= at - (low - self.h * room).max(clear);
+        } else if at < clear {
             self.camera.y += clear - at;
         }
     }
@@ -743,6 +752,7 @@ impl App {
         }
         self.notes[i].cover();
         self.touch(i);
+        self.show_caret(0.0);
     }
 
     /// What was made from an equation changes when it does.

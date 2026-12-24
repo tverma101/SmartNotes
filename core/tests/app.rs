@@ -666,6 +666,44 @@ fn typed_lines_past_the_last_page_get_one_of_their_own() {
 }
 
 #[test]
+fn the_view_follows_the_line_being_typed() {
+    let caret = |d: &Desk| screen(d, 0.0, typed_box(d).bounds.bottom())[1];
+    let write = |d: &mut Desk, s: &str| {
+        d.write(s);
+        d.wait(0.1);
+    };
+    let mut d = Desk::new();
+    d.app.tool = Tool::Words;
+    d.tap(400.0, 200.0);
+    let start = d.app.scene.camera;
+    write(&mut d, "one\ntwo");
+    assert_eq!(d.app.scene.camera, start, "there is room for these");
+    for _ in 0..40 {
+        write(&mut d, "\nmore");
+        assert!((200.0..360.0).contains(&caret(&d)), "{}", caret(&d));
+    }
+    // The pen takes over from the keyboard, and the page holds still for it.
+    let held = d.app.scene.camera;
+    d.app.tool = Tool::Pen;
+    d.send(1, Kind::Pen, Phase::Down, 300.0, 500.0);
+    write(&mut d, "\nmore");
+    d.send(1, Kind::Pen, Phase::Move, 350.0, 500.0);
+    d.send(1, Kind::Pen, Phase::Up, 350.0, 500.0);
+    d.wait(0.1);
+    assert_eq!((d.ink(), d.app.is_typing(), d.app.scene.camera), (2, false, held));
+    // A tall box opens at its last line, wherever it was tapped, and typing
+    // brings that line back after a scroll.
+    let up = |d: &mut Desk| (0..40).for_each(|_| d.app.scroll(600.0, 400.0, 0.0, 100.0));
+    up(&mut d);
+    d.app.tool = Tool::Words;
+    d.tap(410.0, 300.0);
+    assert!(d.app.is_typing() && (200.0..360.0).contains(&caret(&d)), "{}", caret(&d));
+    up(&mut d);
+    write(&mut d, "!");
+    assert!(d.words()[0].ends_with("more!") && (200.0..360.0).contains(&caret(&d)), "{}", caret(&d));
+}
+
+#[test]
 fn typing_makes_a_text_box_that_can_be_edited_again() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;
