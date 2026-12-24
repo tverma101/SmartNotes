@@ -401,6 +401,7 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<Quantity, Fault> {
+        let start = self.at;
         let mut left = self.factor()?;
         loop {
             match self.peek() {
@@ -410,6 +411,19 @@ impl Parser {
                 }
                 Some(Token::Divide) => {
                     self.at += 1;
+                    // With no unit before the bar, `1/2 h` is half an hour: the
+                    // unit follows the whole fraction. In `60 km / 1/2 h` it
+                    // could be read either way.
+                    if let [Token::Number(below), Token::Word(_), ..] = self.tokens[self.at..] {
+                        if !self.tokens[start..self.at].iter().any(|token| matches!(token, Token::Word(_))) {
+                            self.at += 1;
+                            left = mul(div(left, Quantity::scalar(below))?, self.unit_expr()?)?;
+                            continue;
+                        }
+                        if self.at >= start + 3 && matches!(self.tokens[self.at - 3], Token::Divide) {
+                            return Err(form());
+                        }
+                    }
                     left = div(left, self.factor()?)?;
                 }
                 // A unit after a parenthesized quantity is implicit
@@ -606,6 +620,13 @@ fn power(value: Quantity, exponent: i32) -> Result<Quantity, Fault> {
         value: value.value.pow(exponent).ok_or_else(overflow)?,
         dimensions: value.dimensions.scale(exponent).ok_or_else(overflow)?,
     })
+}
+
+/// Whether every unit in a claim is one letter that may name an unknown, so
+/// that `3 m + 6 = 5 m` can be an equation for `m`.
+fn one_letter(input: &str) -> bool {
+    let words = unit_words(input);
+    words.iter().all(|(word, _)| word.len() == 1 && *word == words[0].0)
 }
 
 fn eval(text: &str) -> Result<Quantity, Fault> {
@@ -877,8 +898,13 @@ pub fn unit_claim(input: &str) -> Result<UnitCheck, StepError> {
     if has_temperature(left_text) || has_temperature(right_text) {
         return temperature_claim(left_text, right_text);
     }
+    // An unknown may be added to a number. A unit may not.
+    let unknown = |fault: &Fault| {
+        matches!(fault, Fault::Mismatch(a, b) if a.dimensions == Dimensions::NONE || b.dimensions == Dimensions::NONE) && one_letter(input)
+    };
     let left = match eval(left_text) {
         Ok(value) => value,
+        Err(fault) if unknown(&fault) => return Err(StepError::UnsupportedQuantity),
         Err(Fault::Mismatch(left, right)) => {
             return Ok(UnitCheck::Wrong {
                 evidence: UnitEvidence::Expression {
@@ -891,6 +917,7 @@ pub fn unit_claim(input: &str) -> Result<UnitCheck, StepError> {
     };
     let right = match eval(right_text) {
         Ok(value) => value,
+        Err(fault) if unknown(&fault) => return Err(StepError::UnsupportedQuantity),
         Err(Fault::Mismatch(left, right)) => {
             return Ok(UnitCheck::Wrong {
                 evidence: UnitEvidence::Expression {

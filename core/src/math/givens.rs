@@ -829,6 +829,76 @@ pub fn is_claim(line: &str) -> bool {
     false
 }
 
+/// The lines that state a value of a function the page does not define, such
+/// as `f(0) = 3`, or `n(S) = 36` and then `n(E) = 6`. No line is wrong against
+/// another there. A letter that also stands alone multiplies instead, as in
+/// `n(n+1) = 12`, but nothing times zero is worth stating.
+pub(crate) fn unknown_values(lines: &[&str]) -> Vec<bool> {
+    let calls: Vec<Option<(char, String)>> = lines.iter().map(|line| stated_call(line)).collect();
+    let zero = |argument: &str| parse(argument).is_ok_and(|e| !e.names_x() && e.constant().is_some_and(Rational::is_zero));
+    calls
+        .iter()
+        .map(|call| call.as_ref().is_some_and(|(name, argument)| zero(argument) || *name != 'x' && only_called(lines, &calls, *name)))
+        .collect()
+}
+
+/// The function and argument of a line with one bare call as a side.
+fn stated_call(line: &str) -> Option<(char, String)> {
+    if line.trim().len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let (left, right) = split_exact_equality(line)?;
+    let side = [left, right].into_iter().map(str::trim).find(|side| is_single_call(side) || side.starts_with("x("))?;
+    let (name, argument) = side.strip_suffix(')')?.split_once('(')?;
+    let argument = argument.trim();
+    let own = !argument.is_empty() && !argument.contains(',') && !names_var(argument, 'x');
+    own.then(|| Some((name.trim().chars().next().filter(|name| *name != 'e')?, argument.to_string())))?
+}
+
+/// Whether a page only ever calls this name, at more than one argument, and
+/// never says what the function is.
+fn only_called(lines: &[&str], calls: &[Option<(char, String)>], name: char) -> bool {
+    let defines = |line: &&str, call: &Option<(char, String)>| {
+        let Some((_, letter)) = call.as_ref().filter(|(own, _)| *own == name) else { return false };
+        // `n(S) = 36` gives no rule in `S`.
+        let mut letters = letter.chars();
+        let (Some(letter), None) = (letters.next().filter(char::is_ascii_alphabetic), letters.next()) else { return false };
+        split_exact_equality(line).is_some_and(|(left, right)| names_var(left, letter) && right.contains(letter))
+    };
+    if lines.iter().zip(calls).any(|(line, call)| defines(line, call)) {
+        return false;
+    }
+    let mut arguments = HashSet::new();
+    for line in lines {
+        let chars: Vec<char> = line.chars().collect();
+        let mut at = 0;
+        while at < chars.len() {
+            let start = at;
+            while at < chars.len() && chars[at].is_ascii_alphabetic() {
+                at += 1;
+            }
+            let word = &chars[start..at];
+            if word == ['d', name] {
+                return false;
+            }
+            if word == [name] {
+                let open = at + chars[at..].iter().take_while(|c| c.is_whitespace()).count();
+                let Some(close) = (chars.get(open) == Some(&'(')).then(|| matching_close(&chars, open)).flatten() else {
+                    return false;
+                };
+                let argument: String = chars[open + 1..close].iter().filter(|c| !c.is_whitespace()).collect();
+                if names_var(&argument, 'x') {
+                    return false;
+                }
+                arguments.insert(argument);
+            }
+            at = at.max(start + 1);
+        }
+    }
+    // At one letter alone, `v(t) = 3` can still be a constant function.
+    arguments.len() > 1 || arguments.iter().all(|argument| parse(argument).is_ok())
+}
+
 /// Whether a side is arithmetic in given calls, as in `f(x) + g(x)`,
 /// `f(x)/g(x)` or `2*f(x)`. Such a side makes an identity claim beside a
 /// nested call. A bare single call is an equation to solve and stays grey,

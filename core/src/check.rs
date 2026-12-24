@@ -398,7 +398,10 @@ fn check_inner_with_deps(
     quantities: Option<QuantityScope>,
     freeform: bool,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    let Some(unknown) = crate::math::one_unknown(lines) else {
+    // The `f` of `f(1) = 2` is a function's name, not the unknown.
+    let values = crate::math::unknown_values(lines);
+    let rest: Vec<&str> = lines.iter().zip(&values).filter(|(_, value)| !**value).map(|(line, _)| *line).collect();
+    let Some(unknown) = crate::math::one_unknown(&rest) else {
         return check_named_with_deps(lines, cache, quantities, freeform);
     };
     let quantities = quantities.unwrap_or_else(|| quantity_scope(lines));
@@ -411,11 +414,12 @@ fn check_inner_with_deps(
         .iter()
         .enumerate()
         .map(|(at, line)| {
-            // A one-sided unit line is not an algebra equation. A quantity
+            // A one-sided unit line is not an algebra equation, and nor is a
+            // value of a function. A quantity
             // or trig line is judged by its own lane, and so is a polar line
             // in `theta`. Keep them written so the lane sees the student's
             // name instead of a rewritten `x`.
-            if is_one_sided_unit_line(line) || quantities.owns(at) || (!trig_page && crate::math::is_polar_relation_line(line)) {
+            if values[at] || is_one_sided_unit_line(line) || quantities.owns(at) || (!trig_page && crate::math::is_polar_relation_line(line)) {
                 line.to_string()
             } else {
                 crate::math::rewrite(line, unknown)
@@ -594,6 +598,7 @@ fn check_exact_with_deps(
     // Bare function statements scope every claim that names them in this
     // box, exactly as a `given` does in a typed box.
     let function_scope = FunctionScope::new(&implicit_scope.function_view(lines));
+    let values = crate::math::unknown_values(lines);
     for (i, line) in lines.iter().enumerate() {
         if opens[i] {
             (last_proven, root, broken, claimed, squared, mean_value) = (None, None, false, false, None, None);
@@ -1782,6 +1787,15 @@ fn check_exact_with_deps(
             states.push(state);
             continue;
         }
+        // A value of a function that nothing on the page defines is given, as
+        // in a typed box. It leaves the algebra around it alone.
+        if partial_ctx.is_none() && values[i] {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::UnknownGiven));
+            arith_flags[i] = true;
+            continue;
+        }
         // The first supported algebra line is the premise, wherever it
         // sits: valid definitions and data declarations before it are
         // context lines and do not take its place. After a self-contained
@@ -2441,6 +2455,58 @@ mod tests {
             check(&["x=1", "sqrt(2) < 3/2", "2x=2"]).lines,
             vec![LineState::Premise, LineState::Proven, LineState::Proven]
         );
+    }
+
+    #[test]
+    fn a_fraction_before_a_unit_is_read_whole() {
+        for line in ["30 min = 1/2 h", "1/4 mi = 1320 ft", "10 m / 4 s = 5/2 m/s", "1/2 h * 60 km/h = 30 km", "2*3/4 m = 150 cm"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
+        }
+        assert_eq!(check(&["100 km / 2 h = 50 km/h"]).lines, [LineState::Unit]);
+        assert!(matches!(check(&["30 min = 1/3 h"]).lines[0], LineState::Wrong { .. }));
+        // Half an hour, or a rate divided by two hours.
+        assert_eq!(check(&["60 km / 1/2 h = 120 km/h"]).lines, [LineState::Unsupported(StepError::UnitForm)]);
+    }
+
+    #[test]
+    fn a_unit_letter_beside_a_bare_number_can_be_an_unknown() {
+        for line in ["3 m + 6 = 5 m", "12 m = 4 m + 24", "2 g + 4 = 6 g"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unsupported(StepError::UnsupportedQuantity)], "{line}");
+        }
+        for line in ["3 cm + 6 = 9 cm", "1 m + 1 s = 2 m", "3 m + 6 m = 8 m"] {
+            assert!(matches!(check(&[line]).lines[0], LineState::Wrong { .. }), "{line}");
+        }
+    }
+
+    #[test]
+    fn values_of_a_function_the_page_does_not_define_are_never_wrong() {
+        let unknown = LineState::Unsupported(StepError::UnknownGiven);
+        for page in [
+            &["n(S) = 36", "n(E) = 6"][..],
+            &["n(A) = 5", "n(A and B) = 2"],
+            &["f(c) = 0", "f(0) = -1", "f(1) = 2"],
+            &["f(1) = 2", "f(2) = 5"],
+            &["T(0) = 70"],
+            &["x(0) = 2"],
+        ] {
+            let mut cache = CheckCache::new();
+            for lines in [check(page).lines, check_freeform_with_cache_and_deps(page, &mut cache).0.lines] {
+                assert!(lines.iter().all(|state| *state == unknown), "{page:?}: {lines:?}");
+            }
+            let typed = crate::words::checks(&page.join("\n"));
+            assert!(typed.iter().flatten().all(|state| *state == unknown), "{page:?}: {typed:?}");
+        }
+        // The algebra around them carries on.
+        assert_eq!(
+            check(&["2x+6=14", "f(1) = 2", "x=4", "x=5"]).lines,
+            [LineState::Premise, unknown, LineState::Proven, wrong(5)]
+        );
+        // A rule on the page still judges its values, a constant one too.
+        for page in [&["h(t) = 5t", "h(2) = 11"][..], &["f(x) = 5", "f(2) = 6"]] {
+            assert!(matches!(check(page).lines[1], LineState::Wrong { .. }), "{page:?}");
+        }
+        // A letter that stands alone multiplies.
+        assert_eq!(check(&["n(n+1) = 12", "n = 3 or n = -4"]).lines, [LineState::Premise, LineState::Proven]);
     }
 
     #[test]
