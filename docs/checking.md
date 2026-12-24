@@ -1545,7 +1545,10 @@ instead of wrapping, so `34!` is grey while `C(5,2) = 10` is green and
 `C(5,2) = 12` is red with both exact values. A second consecutive postfix
 `!`, as in `3!!`, stays grey rather than claiming either the double-factorial
 or the iterated reading; write `(3!)!` for the iteration, and `0^0` stays
-grey here as everywhere else in the checker.
+grey here as everywhere else in the checker. Typed with no space, as in
+`4!=24`, a line of numbers is green when it is right as a factorial and
+otherwise grey, since `!=` also spells not equal; handwriting always means
+the factorial.
 
 Big-O claims are written `f ∈ O(g)` or `f in O(g)` where both sides are
 polynomials or rational functions in one variable, written `n` or `x` and

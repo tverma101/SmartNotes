@@ -59,7 +59,7 @@ pub enum TextFormat {
 
 /// Bumped when translation changes what a line means. Cached proofs include
 /// it, together with the reader and checker versions and the exact text.
-pub(crate) const VERSION: u64 = 6;
+pub(crate) const VERSION: u64 = 7;
 
 /// The longest declared-`Latex` line core will translate, in bytes.
 /// Longer lines refuse at once instead of being walked.
@@ -136,6 +136,10 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 }
                 let boundary = array_boundary(chars, at);
                 let (piece, next) = command(chars, at, depth)?;
+                if fraction && is_rate(&piece) && out.ends_with(char::is_alphabetic) {
+                    // `2y\frac{dy}{dx}` is a product, never the call `y(dy)`.
+                    out.push(' ');
+                }
                 match boundary {
                     Some(true) => array_depth += 1,
                     Some(false) => {
@@ -230,6 +234,12 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 }
                 return Some((out, at));
             }
+            // Not equal is `\ne`, so a `!` tight against a value is a
+            // factorial, and `4!=24` says what it equals.
+            '!' if chars.get(at + 1) == Some(&'=') && out.ends_with(|c: char| c.is_alphanumeric() || matches!(c, ')' | '}')) => {
+                out.push_str("! ");
+                at += 1;
+            }
             _ => {
                 out.push(c);
                 at += 1;
@@ -260,6 +270,11 @@ fn integer_whole_before_frac(out: &str) -> bool {
         at -= 1;
     }
     !(at > 0 && matches!(chars[at - 1], '_' | '^'))
+}
+
+/// Whether a spelled fraction is a rate such as `(dy)/(dx)`.
+fn is_rate(piece: &str) -> bool {
+    piece.trim_start_matches('(').starts_with('d') && piece.contains(")/(d")
 }
 
 /// Whether a stacked `\frac` needs outer parentheses because it is the
@@ -1011,8 +1026,7 @@ fn frac_command(chars: &[char], end: usize, depth: usize) -> Option<(String, usi
 fn fraction_postfixed(chars: &[char], at: usize) -> bool {
     let at = spaces(chars, at);
     match chars.get(at) {
-        Some('^' | '_' | '\'' | '%') => true,
-        Some('!') => chars.get(at + 1) != Some(&'='),
+        Some('^' | '_' | '\'' | '%' | '!') => true,
         Some(c) if "⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉′".contains(*c) => true,
         Some('\\') => command_token(chars, at).is_some_and(|(name, _)| name == "prime"),
         _ => false,
@@ -1494,6 +1508,27 @@ mod tests {
         for refused in ["\\begin{matrix}x\\end{matrix}", "\\mathrm{}", "\\text{}"] {
             assert_eq!(line(refused), None, "{refused}");
         }
+    }
+
+    #[test]
+    fn a_factorial_before_an_equals_sign_is_not_a_not_equal() {
+        assert_eq!(canon("4!=24"), "4! =24");
+        assert_eq!(canon("(n-1)!=n!"), "(n-1)! =n!");
+        assert_eq!(canon("\\frac{4}{2}!=2"), "((4)/(2))! =2");
+        verdict("0!=1", "0! =1", "4!=24", "4! =24", "right");
+        verdict("0!=1", "0! =1", "4!=16", "4! =16", "wrong");
+        // Not equal keeps its own sign.
+        assert_eq!(canon("x\\ne2"), "x≠2");
+        assert_eq!(canon("3!\\neq9"), "3!≠9");
+        assert_eq!(canon("x != 2"), "x != 2");
+    }
+
+    #[test]
+    fn a_rate_after_a_letter_is_a_factor() {
+        assert_eq!(canon("2x+2y\\frac{dy}{dx}=0"), "2x+2y (dy)/(dx)=0");
+        assert_eq!(canon("2\\pi r\\frac{dr}{dt}"), "2pi r (dr)/(dt)");
+        // Any other fraction reads as it did.
+        assert_eq!(canon("y^{2}\\frac{dy}{dx}+x\\frac{1}{2}"), "y^(2)(dy)/(dx)+x(1)/(2)");
     }
 
     /// F1 witness: a power after `\frac` belongs to the whole fraction in
