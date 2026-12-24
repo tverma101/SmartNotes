@@ -3160,6 +3160,12 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
+        // A palm lifting off a line or its tip while the pen is on the page
+        // asks for nothing, and never cuts the pen short.
+        let line = matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::LiveTipGhost(..) | Hit::LiveTipCard(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..));
+        if line && self.live.as_ref().is_some_and(|l| l.0 >= 0) {
+            return;
+        }
         self.settle();
         if self.pad.is_some() {
             return self.tap_pad(h);

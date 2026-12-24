@@ -3060,6 +3060,47 @@ fn a_pen_landing_while_a_finger_drags_the_selection_can_still_be_undone() {
 }
 
 #[test]
+fn a_palm_lifting_off_a_checked_line_never_cuts_the_pen_short() {
+    for drag in [false, true] {
+        let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+        dismiss_step_tip(&mut d, 2);
+        // Three short strokes on blank paper, for the pen to rub out or move.
+        for x in [500.0, 600.0, 700.0] {
+            d.drag(Kind::Pen, [x, 600.0], [x, 640.0]);
+        }
+        if drag {
+            lasso_round(&mut d, [450.0, 560.0], [750.0, 680.0]);
+        }
+        d.wait(1.0);
+        let before = d.ink();
+        let last = |d: &Desk| d.app.note().unwrap().items().last().unwrap().bounds;
+        let start = last(&d);
+        let palm = step_screen(&d, 1);
+        d.send(5, Kind::Finger, Phase::Down, palm[0], palm[1]);
+        let (kind, [x, y], [bx, by]) = if drag { (Kind::Pen, [600.0, 620.0], [0.0, 60.0]) } else { (Kind::Eraser, [460.0, 620.0], [280.0, 0.0]) };
+        d.send(1, kind, Phase::Down, x, y);
+        for i in 1..=20 {
+            let k = i as f32 / 20.0;
+            d.send(1, kind, Phase::Move, x + bx * k, y + by * k);
+            if i == 8 {
+                d.send(5, Kind::Finger, Phase::Up, palm[0], palm[1]);
+            }
+        }
+        d.send(1, kind, Phase::Up, x + bx, y + by);
+        d.app.frame(d.t);
+        assert_eq!(d.app.shown_live_tip(), None);
+        if drag {
+            let moved = (last(&d).y - start.y) * d.app.scene.camera.zoom;
+            assert!((moved - 60.0).abs() < 1.0, "the drag went all the way: {moved}");
+        } else {
+            assert_eq!(d.ink(), before - 3, "all three are rubbed out");
+        }
+        d.app.undo();
+        assert_eq!((d.ink(), last(&d)), (before, start), "in one undo step");
+    }
+}
+
+#[test]
 fn a_stroke_started_during_a_page_jump_stays_where_it_is_drawn() {
     let mut d = Desk::new();
     d.app.tap(Hit::AddPage);
