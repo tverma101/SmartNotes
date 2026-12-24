@@ -124,7 +124,18 @@ pub fn key_of_items(note: &Note, ids: &[usize]) -> u64 {
         return key;
     }
     let known = |ink: &Vec<Vec<Point>>| same_ink(&ink.iter().map(Vec::as_slice).collect::<Vec<_>>(), &strokes);
-    note.known_ink.iter().filter(|(_, ink)| known(ink)).map(|(&k, _)| k).min().unwrap_or(key)
+    let keys: Vec<u64> = note.known_ink.iter().filter(|(_, ink)| known(ink)).map(|(&k, _)| k).collect();
+    match keys.iter().copied().min() {
+        // Known by several, it is any of them only if they all say the same.
+        Some(first) if keys.iter().all(|&k| says_the_same(note, first, k)) => first,
+        _ => key,
+    }
+}
+
+/// Whether going by one key would mix up nothing said under these two.
+fn says_the_same(note: &Note, a: u64, b: u64) -> bool {
+    let said = |key: u64| note.corrections.iter().filter(move |c| c.key == key).map(|c| &c.text);
+    a == b || said(a).all(|x| said(b).all(|y| x == y))
 }
 
 /// The items of each handwritten line of question `q`, top to bottom.
@@ -272,7 +283,7 @@ pub fn live_keys(note: &Note) -> HashSet<u64> {
 /// Remembers the ink behind every correction, so its lines are known
 /// wherever they move. Called when a note is opened from its file and
 /// when a line is typed over. Copies of one line may have been saved
-/// under two keys; here they go by one again.
+/// under two keys; here they go by one again, unless each says its own.
 pub(crate) fn know_ink(note: &mut Note) {
     if note.corrections.is_empty() {
         return;
@@ -280,7 +291,8 @@ pub(crate) fn know_ink(note: &mut Note) {
     for q in note.alive().collect::<Vec<_>>() {
         for ids in line_items(note, q) {
             let strokes = strokes_of(note, &ids);
-            let (own, key) = (line_key(&strokes), key_of_items(note, &ids));
+            let (own, known) = (line_key(&strokes), key_of_items(note, &ids));
+            let key = if says_the_same(note, own, known) { known } else { own };
             let ink = strokes.iter().map(|s| s.to_vec()).collect();
             note.corrections.iter_mut().filter(|c| c.key == own).for_each(|c| c.key = key);
             if note.corrections.iter().any(|c| c.key == key) {
@@ -613,6 +625,47 @@ mod tests {
         assert!(!refs(&line[..1]), "a missing stroke is new ink");
         let joined = vec![line.concat()];
         assert!(!refs(&joined), "joined strokes are new ink");
+    }
+
+    #[test]
+    fn two_copies_said_differently_keep_what_each_says() {
+        use crate::model::{Item, Question, STRIDE};
+        // A line and its copy a page down, whose points rounded otherwise.
+        // Both were typed over, then a page was put in front: the place the
+        // first remembers is gone and the place the second remembers is
+        // where the first now stands.
+        let mut split = 0;
+        for seed in 0..12u32 {
+            let mut note = Note::blank(1, "copies", crate::theme::INK);
+            for page in [1.0, 2.0] {
+                let top = 100.0 + page * STRIDE;
+                note.questions.push(Question { frame: Rect { x: 20.0, y: top - 80.0, w: 700.0, h: 500.0 }, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
+                for (_, strokes) in crate::hand::write("x=4", 40.37, 120.0 + seed as f32 * 7.123, 48.0, seed) {
+                    for mut points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                        points.iter_mut().for_each(|p| p.y += page * STRIDE);
+                        let mut item = Item::ink(points, crate::model::Nib::Ball, crate::theme::INK);
+                        item.question = Some(page as usize - 1);
+                        note.items_mut().push(item);
+                    }
+                }
+            }
+            let lines: Vec<_> = (0..2).map(|q| keyed_lines(&note, q)[0]).collect();
+            if lines[0].0 == lines[1].0 {
+                continue;
+            }
+            split += 1;
+            for (text, (key, [x, y])) in ["x=4", "x=9"].into_iter().zip(lines) {
+                note.corrections.push(Correction { key, anchor: [x, y - STRIDE], text: text.into() });
+            }
+            know_ink(&mut note);
+            assert_eq!([note.stated(0), note.stated(1)], [[Some("x=4".into())], [Some("x=9".into())]], "seed {seed}");
+            // Said the same, they open under one key.
+            note.corrections[1].text = "x=4".into();
+            note.known_ink.clear();
+            know_ink(&mut note);
+            assert_eq!(note.corrections[0].key, note.corrections[1].key, "seed {seed}");
+        }
+        assert!(split > 0, "some copy rounds the other way");
     }
 
     #[test]
