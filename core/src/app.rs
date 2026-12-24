@@ -3695,17 +3695,22 @@ impl App {
         self.w < ROOMY
     }
 
-    pub fn new_note(&mut self) {
-        let id = self.new_id();
-        let prefs = &self.shelf.prefs;
-        let (template, tint) = (prefs.template, prefs.tint);
-        let start = if prefs.dated { store::date(store::now()) } else { "Untitled".into() };
+    /// `start`, with a number after it if another note has that name.
+    pub(crate) fn free_name(&self, start: &str) -> String {
         let mut n = 1;
-        let mut name = start.clone();
+        let mut name = start.to_string();
         while self.notes.iter().any(|o| o.name == name && o.trashed.is_none()) {
             n += 1;
             name = format!("{start} {n}");
         }
+        name
+    }
+
+    pub fn new_note(&mut self) {
+        let id = self.new_id();
+        let prefs = &self.shelf.prefs;
+        let (template, tint) = (prefs.template, prefs.tint);
+        let name = self.free_name(&if prefs.dated { store::date(store::now()) } else { "Untitled".into() });
         let mut note = Note::blank(id, &name, BLOCKS[id as usize % BLOCKS.len()]);
         if let Section::Folder(f) = self.section {
             note.folder = Some(f);
@@ -8626,6 +8631,7 @@ impl App {
 
     pub fn replay(&mut self) {
         let Screen::Note(i) = self.screen else { return };
+        let i = if demo::untouched(&self.notes[i]) { i } else { self.sample() };
         demo::reset(&mut self.notes[i]);
         self.touch(i);
         self.open(i);
