@@ -2,7 +2,6 @@ package com.tverma101.smartnotes;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -117,7 +116,42 @@ public final class BackupArchiveTest {
             rejects(root, "skipped inflation", new ByteArrayInputStream(compressed.toByteArray()), 4096, 64, 10);
             rejects(root, "raw size", new ByteArrayInputStream(normal), normal.length - 1, 64, 10);
             rejects(root, "entry count", new ByteArrayInputStream(normal), 4096, 64, 3);
+            // Huge central metadata fits the raw input limit but must be
+            // rejected before ZipFile can allocate/read that directory.
+            ByteArrayOutputStream metadata = new ByteArrayOutputStream();
+            try (ZipOutputStream z = new ZipOutputStream(metadata)) {
+                for (int i = 0; i < 130; i++) {
+                    ZipEntry e = new ZipEntry("ignored-" + i);
+                    e.setComment("x".repeat(65535));
+                    z.putNextEntry(e);
+                    z.closeEntry();
+                }
+            }
+            rejects(root, "large central directory", new ByteArrayInputStream(metadata.toByteArray()),
+                    10L * 1024 * 1024, 64, 1000);
+
             rejects(root, "missing directory", new ByteArrayInputStream(Arrays.copyOf(normal, normal.length - 22)), 4096, 64, 10);
+            byte[] badComment = normal.clone();
+            badComment[badComment.length - 2] = 1; // declares a byte past EOF
+            rejects(root, "truncated directory comment", new ByteArrayInputStream(badComment), 4096, 64, 10);
+            byte[] badOffset = normal.clone();
+            badOffset[badOffset.length - 6] ^= 1;
+            rejects(root, "bad directory offset", new ByteArrayInputStream(badOffset), 4096, 64, 10);
+            byte[] zip64 = normal.clone();
+            Arrays.fill(zip64, zip64.length - 14, zip64.length - 10, (byte) 0xff);
+            rejects(root, "ZIP64 entry sentinel", new ByteArrayInputStream(zip64), 4096, 64, 10);
+            ByteArrayOutputStream commented = new ByteArrayOutputStream();
+            try (ZipOutputStream z = new ZipOutputStream(commented)) {
+                z.setComment("x".repeat(65535));
+                z.putNextEntry(new ZipEntry("library.json"));
+                z.write(bytes("{}"));
+                z.closeEntry();
+            }
+            stage = Files.createDirectory(root.resolve("restore"));
+            BackupArchive.unpack(new ByteArrayInputStream(commented.toByteArray()), stage.toFile(), 128 * 1024, 64, 10);
+            require(Files.readString(stage.resolve("library.json")).equals("{}"), "valid maximum ZIP comment");
+            remove(stage);
+
             byte[] damaged = normal.clone();
             replace(damaged, "synthetic ink", "different pen");
             rejects(root, "bad CRC", new ByteArrayInputStream(damaged), 4096, 64, 10);
