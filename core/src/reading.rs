@@ -555,7 +555,7 @@ impl App {
             &mut crate::check::CheckCache::new(),
             premise.as_deref(),
             freeform,
-            blocks.as_deref(),
+            blocks.as_ref(),
         )
     }
 }

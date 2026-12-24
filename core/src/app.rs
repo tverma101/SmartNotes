@@ -1371,7 +1371,7 @@ struct ReaderFlight {
     premise: Option<String>,
     scaffold: Option<crate::reader::ScaffoldBatch>,
     freeform: bool,
-    freeform_blocks: Option<Vec<usize>>,
+    freeform_blocks: Option<crate::lines::Layout>,
     stated: Vec<Option<String>>,
     deadline: f64,
 }
@@ -2586,7 +2586,7 @@ impl App {
                 &mut crate::check::CheckCache::new(),
                 premise.as_deref(),
                 freeform,
-                freeform_blocks.as_deref(),
+                freeform_blocks.as_ref(),
             ),
         };
         self.apply_checked_batch(id, outcome)

@@ -4396,6 +4396,41 @@ fn blank_note_separates_gapped_and_column_algebra_chains() {
     assert_eq!(d.app.wake(), None, "app goes idle once settled");
 }
 
+/// A row with a wide gap reaches the reader as two pieces. Neither is a line
+/// of its own, so neither is marked or answered; whole equations side by side
+/// at the same distance still are.
+#[test]
+fn a_blank_page_row_cut_at_a_wide_gap_is_not_judged_in_pieces() {
+    let read_row = |left: &str, right: &str| {
+        let mut d = Desk::new();
+        d.app.reader_available();
+        for x in [180.0, 330.0] {
+            let (a, b) = (screen(&d, x, 140.0), screen(&d, x + 90.0, 184.0));
+            d.path(Kind::Pen, &[a, b]);
+        }
+        d.wait(1.2);
+        let batch = d.app.take_reader_batch().expect("the row reaches the reader");
+        assert_eq!(batch.lines.len(), 2, "the gap is past what joins a row");
+        let outcome = smartnotes::reader::outcome_from_batch_cached(
+            &batch,
+            &[strong_read(left), strong_read(right)],
+            smartnotes::reader::TextFormat::Exact,
+            &mut smartnotes::check::CheckCache::new(),
+        );
+        (outcome.states, outcome.answers)
+    };
+    for (left, right) in [("5+", "1=6"), ("5", "+1=6"), ("10", "-1=9"), ("6*", "2=12"), ("3=6", "-3"), ("10-", "1="), ("5+", "1=1")] {
+        let (states, answers) = read_row(left, right);
+        assert!(states.iter().all(|s| matches!(s, LineState::Unsupported(_))), "{left} {right}: {states:?}");
+        assert_eq!(answers, [None, None], "{left} {right}");
+    }
+    let (states, _) = read_row("6+2=8", "3+2=6");
+    assert!(matches!(states[..], [LineState::Proven, LineState::Wrong { .. }]), "{states:?}");
+    assert!(matches!(read_row("6+2=8", "-1=1").0[1], LineState::Wrong { .. }), "a minus may open an equation");
+    assert!(matches!(read_row("2)", "-1=1").0[1], LineState::Wrong { .. }), "a question number is no part of it");
+    assert_eq!(read_row("5+1=", "3+4=").1, [Some("6".to_string()), Some("7".to_string())]);
+}
+
 #[test]
 fn freeform_wrong_step_renders_seamlessly_without_opaque_card() {
     let mut d = Desk::new();

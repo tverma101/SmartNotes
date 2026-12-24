@@ -26,6 +26,10 @@ const FREEFORM_FLAT: f32 = 1.5;
 const BLOCK_V_GAP: f32 = 2.0;
 const BLOCK_H_GAP: f32 = 0.5;
 const BLOCK_SCALE_FLOOR: f32 = 40.0;
+/// How far apart two pieces of one written row may still belong together, in
+/// units of the taller one. Wider than the spacing that joins them, so a row
+/// cut at a roomy gap is still known to be one row.
+const ROW_REACH: f32 = 2.0;
 const STACK_GY: f32 = 0.65;
 const STACK_OX: f32 = 0.75;
 const DIAG: f32 = 2.5;
@@ -44,6 +48,29 @@ pub struct Group {
     pub strokes: Vec<usize>,
     /// Changes when this line's ink changes.
     pub fingerprint: u64,
+}
+
+/// How the lines of a blank page sit: the spatial block id of each, which it
+/// reads as, and the line just to its left on the same written row.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    blocks: Vec<usize>,
+    pub left: Vec<Option<usize>>,
+}
+
+impl Layout {
+    /// All of it as plain numbers: the ids, then each neighbour's place.
+    pub(crate) fn key(&self) -> Vec<usize> {
+        self.blocks.iter().copied().chain(self.left.iter().map(|l| l.map_or(0, |l| l + 1))).collect()
+    }
+}
+
+impl std::ops::Deref for Layout {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.blocks
+    }
 }
 
 impl Group {
@@ -79,12 +106,10 @@ pub fn group_freeform(strokes: &[&Item]) -> Vec<Group> {
 /// Clusters freeform lines on a blank page into independent spatial problem
 /// blocks (vertical problems separated by a clear blank gap, or side-by-side
 /// columns without horizontal overlap). Returns one deterministic block id per
-/// input group in `groups` order, numbered from 0 in first-seen order.
-pub fn freeform_blocks(groups: &[Group]) -> Vec<usize> {
+/// input group in `groups` order, numbered from 0 in first-seen order, and
+/// each group's neighbour to the left.
+pub fn freeform_blocks(groups: &[Group]) -> Layout {
     let n = groups.len();
-    if n <= 1 {
-        return vec![0; n];
-    }
     let mut parent: Vec<usize> = (0..n).collect();
     for (i, a) in groups.iter().enumerate() {
         for (j, b) in groups.iter().enumerate().skip(i + 1) {
@@ -112,7 +137,22 @@ pub fn freeform_blocks(groups: &[Group]) -> Vec<usize> {
         };
         ids.push(id);
     }
-    ids
+    Layout { blocks: ids, left: groups.iter().map(|g| left_neighbour(groups, g)).collect() }
+}
+
+/// The nearest group ending to the left of `g` whose middle height meets it.
+fn left_neighbour(groups: &[Group], g: &Group) -> Option<usize> {
+    let same_row = |a: &Group| {
+        let (small, big) = if a.height() <= g.height() { (a, g) } else { (g, a) };
+        let middle = 0.5 * (small.top + small.bottom);
+        (big.top..=big.bottom).contains(&middle)
+    };
+    (0..groups.len())
+        .filter(|&i| {
+            let (a, gap) = (&groups[i], g.left - groups[i].right);
+            (0.0..=ROW_REACH * a.height().max(g.height())).contains(&gap) && same_row(a)
+        })
+        .max_by(|&i, &j| groups[i].right.total_cmp(&groups[j].right))
 }
 
 fn group_with_gaps(strokes: &[&Item], row_gap: f32, together_gap: f32, diag: f32, flat_ratio: f32, freeform: bool) -> Vec<Group> {
