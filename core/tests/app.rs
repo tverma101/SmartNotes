@@ -4814,6 +4814,25 @@ fn an_ignore_never_mutes_a_different_line_after_an_edit() {
 }
 
 #[test]
+fn only_an_integral_is_called_one() {
+    for (page, para, want) in [
+        ("r = 4cos(theta)\nr = 4sin(theta)", 1, "Not this polar claim: "),
+        ("A = pi r^2\ndA/dt = 2pi r", 1, "Not right: "),
+        ("[[1,2],[3,4]] + [[1,1],[1,1]] = [[2,3],[4,6]]", 0, "Not this matrix claim: "),
+        ("int_0^1 x^2 dx = 1/2", 0, "Not the integral: "),
+    ] {
+        let mut d = Desk::new();
+        d.app.tool = Tool::Words;
+        d.tap(300.0, 240.0);
+        d.write(page);
+        d.app.tap(Hit::Tool(Tool::Pen));
+        d.wait(1.0);
+        d.app.tap(Hit::Word(0, para));
+        assert!(d.app.shown_hint().is_some_and(|tip| tip.starts_with(want)), "{page}: {:?}", d.app.shown_hint());
+    }
+}
+
+#[test]
 fn typed_wrong_calculus_claims_open_exact_evidence_without_a_prior_line() {
     let mut d = Desk::new();
     d.app.tool = Tool::Words;

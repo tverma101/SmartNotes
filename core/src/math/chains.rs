@@ -198,6 +198,16 @@ impl ChainContext {
     pub fn definition_line(&self, var: char) -> Option<usize> {
         self.substitution(var).map(|def| def.line)
     }
+
+    /// Judges `v = e^(2x)/2` on line `at` against a `dv = e^(2x) dx` above
+    /// it, with only such lines between, and returns that line with the
+    /// verdict.
+    pub fn v_step(&self, lines: &[&str], at: usize) -> Option<(usize, ChainVerdict)> {
+        // `y = 4` under `dy = 6x dx` is a value and not what was integrated.
+        let def = self.defs.iter().find(|def| def.line == at && names_var(&def.body, 'x'))?;
+        let given = def.du_line.filter(|given| *given < at && lines[given + 1..at].iter().all(|line| self.is_context_line(line)))?;
+        Some((given, du_step(lines[given], self)))
+    }
 }
 
 /// The variable, `du` flag and written body of a substitution line:

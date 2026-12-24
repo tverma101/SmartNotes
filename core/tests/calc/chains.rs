@@ -275,6 +275,15 @@ fn chain_verdicts_list_the_lines_they_depend_on() {
 }
 
 #[test]
+fn a_wrong_v_is_marked_and_not_the_dv_it_came_from() {
+    assert_eq!(marks(&["int x e^(2x) dx", "u = x", "dv = e^(2x) dx", "du = dx", "v = 2e^(2x)"]), "???+x");
+    assert_eq!(marks(&["int x e^(2x) dx", "u = x", "dv = e^(2x) dx", "du = dx", "v = e^(2x)/2"]), "??++?");
+    assert_eq!(marks(&["int 2x(x^2+1)^3 dx", "u = x^2+1", "du = 3x dx"]), "??x");
+    // A curve further down is no integral of a differential above it.
+    assert!(!marks(&["f(x) = x^2", "f'(x) = 2x", "dy = 2x dx", "f(2) = 4", "y = 5x^2", "y' = 10x"]).contains('x'));
+}
+
+#[test]
 fn hostile_chain_lines_stay_bounded_and_grey() {
     // Very deep nesting: never proven or disproven, never a hang.
     let deep = format!("d/dx {}x{}", "(".repeat(300), ")".repeat(300));
