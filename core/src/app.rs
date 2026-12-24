@@ -1693,11 +1693,16 @@ impl App {
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
         let mut app = App::blank(w, h, density);
         match store::load(dir) {
-            Ok(Some((shelf, notes, complete))) => {
+            Ok(Some((shelf, notes, opened))) => {
                 (app.shelf, app.notes) = (shelf, notes);
+                match opened.shut {
+                    0 => {}
+                    1 => app.say("1 note wouldn't open. Its file is kept."),
+                    n => app.say(&format!("{n} notes wouldn't open. Their files are kept.")),
+                }
                 // Opening is the one safe moment to collect orphaned
                 // picture files: no undo history survives it, so the
-                if complete {
+                if opened.complete {
                     store::collect_orphans(dir, &app.notes);
                 }
             }
@@ -4591,20 +4596,37 @@ impl App {
 
     /// A backup is now unpacked.
     pub fn restored(&mut self) {
+        self.bring_back(true);
+    }
+
+    /// A damaged or cut-off backup is now unpacked, as far as it went.
+    pub fn restored_partly(&mut self) {
+        self.bring_back(false);
+    }
+
+    fn bring_back(&mut self, whole: bool) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
-            Ok(v) => {
+            Ok(store::Restored { notes: v, shut, trashed }) => {
                 let n = v.len();
                 self.notes.extend(v);
                 self.shelf_changed();
                 self.save();
-                self.say(&match n {
-                    0 => "You already have everything in that backup".into(),
-                    1 => "Brought back 1 note".into(),
-                    n => format!("Brought back {n} notes"),
+                let count = |n: usize| if n == 1 { "1 note".into() } else { format!("{n} notes") };
+                self.say(&match (n, shut, trashed) {
+                    (0, ..) if !whole => "Part of that backup is damaged, and nothing new came back".into(),
+                    (0, 0, 0) => "You already have everything in that backup".into(),
+                    (0, 0, 1) => "1 note in that backup is in Trash".into(),
+                    (0, 0, t) => format!("{t} notes in that backup are in Trash"),
+                    (0, s, _) => format!("{} in that backup won't open", count(s)),
+                    (n, ..) if !whole => format!("Brought back {}. The rest is damaged.", count(n)),
+                    (n, 0, 0) => format!("Brought back {}", count(n)),
+                    (n, 0, t) => format!("Brought back {}. {t} more in Trash.", count(n)),
+                    (n, s, _) => format!("Brought back {}. {s} more won't open.", count(n)),
                 });
             }
+            Err(store::RestoreError::NotBackup) if !whole => self.say("Couldn't read that backup"),
             Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
             Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
