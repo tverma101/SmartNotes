@@ -8245,6 +8245,24 @@ fn an_equation_asks_for_a_literal_keyboard() {
     assert!(!d.app.asks.contains(&Ask::Keyboard(Keys::Literal)));
 }
 
+/// The explainer's address, model and key are not words: a capital or a
+/// correction would break them, and the masked key would not show it.
+#[test]
+fn explainer_settings_ask_for_a_keyboard_that_changes_nothing() {
+    use smartnotes::settings::Topic;
+    let mut d = Desk::new();
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    for h in [Hit::ExplainerEndpoint, Hit::ExplainerModel, Hit::ExplainerModelFilter, Hit::ExplainerKey] {
+        d.app.asks.clear();
+        d.app.tap(h);
+        assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Address)), "{h:?}");
+    }
+    d.app.asks.clear();
+    d.app.tap(Hit::Search);
+    assert!(d.app.asks.contains(&Ask::Keyboard(Keys::Text)), "words keep their help");
+}
+
 #[test]
 fn changing_the_equation_changes_the_graph() {
     let mut d = Desk::new();

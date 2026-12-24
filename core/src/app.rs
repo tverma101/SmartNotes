@@ -710,6 +710,10 @@ pub enum Keys {
     /// Taken exactly as typed, such as an equation: no suggestions,
     /// corrections or capitals.
     Literal,
+    /// A web address, a model name or an API key: exactly as typed, and
+    /// nothing the keyboard may learn. Most are pasted, so its clipboard
+    /// has to stay.
+    Address,
 }
 
 /// Something only the shell can do.
@@ -4100,8 +4104,12 @@ impl App {
     pub(crate) fn type_into_at(&mut self, field: Field, text: String, caret: usize) {
         self.stop_typing(true);
         let caret = caret.min(text.chars().count());
+        let keys = match field {
+            Field::ExplainerEndpoint | Field::ExplainerModel | Field::ExplainerModelFilter | Field::ExplainerKey => Keys::Address,
+            _ => Keys::Text,
+        };
         self.typing = Some(Typing { field, text, caret });
-        self.asks.push(Ask::Keyboard(Keys::Text));
+        self.asks.push(Ask::Keyboard(keys));
         self.dirty = true;
     }
 
