@@ -639,6 +639,27 @@ fn typing_makes_a_text_box_that_can_be_edited_again() {
 }
 
 #[test]
+fn a_tap_on_a_drawn_checkbox_ticks_that_line() {
+    let mut d = Desk::new();
+    d.app.shelf.kit.look.list = smartnotes::model::List::Checks;
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 300.0);
+    // Fractions and powers would be set taller than the rows are drawn.
+    d.write("x = 1/2\ny = 3/4\nz = 5^2\nw = 6");
+    d.app.key('\u{1b}');
+    d.wait(0.1);
+    let item = d.app.note().unwrap().items()[0].clone();
+    let Body::Words { size, .. } = item.body else { panic!("a text box") };
+    for row in 0..4 {
+        let y = item.bounds.y + (row as f32 * smartnotes::words::LEAD + 0.67) * size;
+        let c = d.app.scene.camera;
+        d.tap((item.bounds.x + size * 0.5) * c.zoom + c.x, y * c.zoom + c.y);
+        let Body::Words { ticks, .. } = d.app.note().unwrap().items()[0].body else { panic!("a text box") };
+        assert_eq!(ticks, (2 << row) - 1, "row {row}");
+    }
+}
+
+#[test]
 fn typed_derivations_are_checked_after_a_restart() {
     let dir = folder("typed-check");
     let start = || App::load(1200.0, 750.0, 2.0, &dir);
