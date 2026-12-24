@@ -313,6 +313,9 @@ mod imp {
                             if worker_cancel.load(Ordering::Acquire) || worker_stop.load(Ordering::Acquire) {
                                 break;
                             }
+                            if !batch.needs_read(idx) {
+                                continue;
+                            }
                             let Some(input) = input else {
                                 if !read_all_lines {
                                     break;
@@ -644,6 +647,9 @@ mod imp {
             // checker stops there too; freeform pages and scaffolds read every line.
             let mut needed: Vec<usize> = Vec::new();
             for (idx, line) in batch.lines.iter().enumerate() {
+                if !batch.needs_read(idx) {
+                    continue;
+                }
                 let Some(input) = line else {
                     if !read_all_lines {
                         break;
@@ -1046,7 +1052,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, freeform: false, freeform_blocks: None };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, freeform: false, freeform_blocks: None, stated: Vec::new() };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -1094,7 +1100,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, freeform: false, freeform_blocks: None };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, freeform: false, freeform_blocks: None, stated: Vec::new() };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }

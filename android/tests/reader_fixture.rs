@@ -47,6 +47,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
         scaffold: None,
         freeform: false,
         freeform_blocks: None,
+        stated: Vec::new(),
     };
     assert!(worker.send(batch));
     let (id, outcome) = rx
@@ -66,6 +67,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
         scaffold: None,
         freeform: false,
         freeform_blocks: None,
+        stated: Vec::new(),
     };
     assert!(worker.send(batch));
     let (id, outcome) = rx
@@ -92,6 +94,7 @@ fn fixture_worker_checks_only_exact_synthetic_ink() {
         scaffold: None,
         freeform: false,
         freeform_blocks: None,
+        stated: Vec::new(),
     };
     assert!(worker.send(batch));
     let (_, outcome) = rx

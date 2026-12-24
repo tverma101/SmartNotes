@@ -181,6 +181,9 @@ impl Note {
 
     /// What the writer says each line of question `q` says, in order.
     pub fn stated(&self, q: usize) -> Vec<Option<String>> {
+        if self.corrections.is_empty() {
+            return vec![None; self.rows(q).groups.len()];
+        }
         self.resolve_corrections(&keyed_lines(self, q))
     }
 
@@ -383,7 +386,7 @@ use crate::model::Undo;
 use crate::reader::{Outcome, Read, TextFormat};
 
 /// A line as the writer typed it: nothing about it is in doubt.
-fn typed(text: &str) -> Read {
+pub(crate) fn typed(text: &str) -> Read {
     Read::sure(text).with_min_prob(1.0)
 }
 
@@ -554,22 +557,6 @@ impl App {
             freeform,
             blocks.as_deref(),
         )
-    }
-
-    /// The reader does not know what the writer typed, so its reply says the
-    /// old reading again. Put each statement in its line's place and check
-    /// the question again here. Every other line keeps the read it had.
-    pub(crate) fn corrected_outcome(&self, note_id: crate::model::Id, q: usize, outcome: Outcome) -> Outcome {
-        let Some(i) = self.open_note() else { return outcome };
-        if self.notes[i].id != note_id || self.notes[i].corrections.is_empty() || !self.correctable(i, q) {
-            return outcome;
-        }
-        let said = self.notes[i].stated(q);
-        if said.iter().all(Option::is_none) || said.len() != outcome.reads.len() {
-            return outcome;
-        }
-        let reads: Vec<Read> = said.iter().zip(&outcome.reads).map(|(said, read)| said.as_deref().map_or_else(|| read.clone(), typed)).collect();
-        self.outcome_from(i, q, &reads)
     }
 }
 

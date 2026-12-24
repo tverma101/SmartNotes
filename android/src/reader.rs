@@ -295,6 +295,9 @@ fn run_onnx(
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
+                if !batch.needs_read(idx) {
+                    continue;
+                }
                 let Some(input) = line else {
                     if !read_all_lines {
                         break;
