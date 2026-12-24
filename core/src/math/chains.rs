@@ -1009,6 +1009,21 @@ pub fn chain_continues_after(lines: &[&str], index: usize, ctx: &ChainContext) -
         .is_some_and(|next| is_chain_continuation(lines[next]))
 }
 
+/// Whether `= 12` is the value of the `A = 2*6` right above it, where the two
+/// are that.
+pub fn repeats_sum(above: &str, line: &str) -> Option<bool> {
+    let number = |text: &str| {
+        let plain = text.len() <= 128 && !text.contains(|c: char| c.is_alphabetic() || c == '=');
+        parse(text).ok().filter(|_| plain)?.constant()
+    };
+    let (left, sum) = above.split_once('=')?;
+    let mut name = left.trim().chars();
+    let named = name.next().is_some_and(char::is_alphabetic) && name.next().is_none();
+    let unworked = sum.trim().trim_start_matches('-').contains(['+', '-', '*', '/', '^']);
+    let said = line.trim().strip_prefix('=').filter(|_| named && unworked)?;
+    Some(number(sum)? == number(said)?)
+}
+
 /// The right side of a plain one-equals line, as the value a following
 /// `= ...` line goes on from: `f'(x) = 2x + 2` then `= 2(x + 1)`.
 pub fn carried_value(text: &str) -> Option<ChainValue> {
@@ -1048,8 +1063,8 @@ pub fn is_side_note(question: &str, line: &str) -> bool {
 }
 
 /// Whether line `at` gives a letter of the formula above it, as `x = 3` does
-/// under `y = 2x + 1`, or one more value beside others: `= ...` then goes on
-/// with the formula. And a bare number has no other way to be written.
+/// under `y = 2x + 1`: `= ...` then goes on with the formula. And a bare
+/// number has no other way to be written.
 pub fn fills_in(lines: &[&str], at: usize) -> bool {
     let parts = |at: usize| split_exact_equality(lines[at]).map(|(left, right)| (left.trim(), right.trim()));
     let letter = |name: &str| name.chars().next().filter(|c| c.is_alphabetic() && name.chars().count() == 1);
@@ -1057,7 +1072,7 @@ pub fn fills_in(lines: &[&str], at: usize) -> bool {
     let number = |at: usize| parts(at).is_some_and(|(name, value)| letter(name).is_some() && is_arithmetic_value(value));
     let formula = || (0..at).rev().find(|&above| !number(above));
     value.parse::<f64>().is_ok()
-        || formula().map_or(at > 0, |above| match parts(above) {
+        || formula().is_some_and(|above| match parts(above) {
             Some((name, rule)) => (letter(name).is_some() || name.ends_with(')')) && rule.contains(given),
             None => lines[above].contains(given),
         })

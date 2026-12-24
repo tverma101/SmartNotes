@@ -2,17 +2,25 @@
 //! `f'(c) = 3`. They claim nothing by themselves, so each is read as the
 //! equation it stands for, and the lines below are judged as solving it.
 
-use crate::math::{check_step, parse, sole_letter, FunctionScope, Step};
+use crate::math::{check_step, parse, sole_letter, FunctionScope, NameUses, Step};
 
 /// The line each of these stands for, and None for every other line.
 pub(crate) fn read(lines: &[&str]) -> Vec<Option<String>> {
     let mut out: Vec<Option<String>> = Vec::with_capacity(lines.len());
+    let (mut uses, mut functions) = (NameUses::default(), FunctionScope::stated(lines));
     for (at, line) in lines.iter().enumerate() {
+        if let Some(scope) = uses.go_on(&functions, lines, at, line) {
+            functions = scope;
+        }
         let asked = call(line.split('=').next().unwrap_or("")).and_then(|_| {
             let above = over(&lines[..at], &out);
+            let scope = uses.scope(&above, at);
             // A box lists the definitions its run needs after the run.
-            let around = || [&above[..], &lines[at + 1..]].concat();
-            equation(line, &above).or_else(|| set(line, lines.get(at + 1)?, &above)).or_else(|| equation(line, &around()))
+            let around = || {
+                let lines = [&above[..], &lines[at + 1..]].concat();
+                equation(line, &lines, &uses.scope(&lines, at))
+            };
+            equation(line, &above, &scope).or_else(|| set(line, lines.get(at + 1)?, &scope)).or_else(around)
         });
         out.push(asked);
     }
@@ -33,14 +41,13 @@ fn call(text: &str) -> Option<(char, u8, char)> {
     fits.then_some((name, primes as u8, letter))
 }
 
-fn equation(line: &str, above: &[&str]) -> Option<String> {
+fn equation(line: &str, above: &[&str], scope: &FunctionScope) -> Option<String> {
     let (left, right) = line.split_once('=')?;
     let right = right.trim();
     let (name, order, letter) = call(left)?;
     if right.is_empty() || right.contains(['=', '≈', '<', '>', '≤', '≥', ',', '±']) || right.contains(" or ") {
         return None;
     }
-    let scope = FunctionScope::latest(above);
     let param = scope.letter_of(name)?;
     // `f'(x) = 3` has its own reading, beside the derivative it may state.
     if order > 0 && letter == param {
@@ -74,8 +81,8 @@ fn equation(line: &str, above: &[&str]) -> Option<String> {
 
 /// `f'(x) = 4` where nothing above has the derivative. It says the slope is
 /// 4 everywhere, unless the line under it starts solving for where.
-fn set(line: &str, next: &str, above: &[&str]) -> Option<String> {
-    let (equation, _) = slope(line, &FunctionScope::latest(above))?;
+fn set(line: &str, next: &str, scope: &FunctionScope) -> Option<String> {
+    let (equation, _) = slope(line, scope)?;
     (check_step(&equation, next) == Step::Right).then_some(equation)
 }
 

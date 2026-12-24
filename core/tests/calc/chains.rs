@@ -273,13 +273,24 @@ fn notes_beside_a_question_leave_it_open() {
         (&["int x(x+1) dx", "x(x+1) = x^2+x", "= x^2+x"], "???"),
         (&["d/dx (x^2 sin(x))", "u = x^2", "v = sin(x)", "u' = 2x", "v' = cos(x)", "= cos(x)"], "???++?"),
         (&["int (x+1)(x+4) dx", "(x+1)(x+4) = x^2+7x+4", "= int x^2+5x+4 dx"], "??+"),
+        // An equation solved above the question is no measure for the note.
+        (&["x^2-4 = 0", "x = 2 or x = -2", "int (x+3)^2 dx", "(x+3)^2 = x^2+6x+9", "= int x^2+6x+9 dx"], "?+??+"),
         // A value put into the formula above it.
         (&["y = 2x+1", "x = 3", "= 2(3)+1", "= 7"], "????"),
         (&["10 = 4x", "x = 10/4", "= 5/2"], "?++"),
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= 4", "y = 8x+8", "x = 6", "y = 8(6)+8", "= 56"], "?+??++"),
         (&["10 = 4x", "x = 10/4", "= 5/3"], "?+x"),
     ] {
         assert_eq!(marks(page), want, "{page:?}");
     }
+}
+
+#[test]
+fn a_sum_set_out_after_finished_work_goes_on_by_itself() {
+    let page = "a = 3\nb = 6\nc = 3^2+6^2\n= 9+36\n= 45\nint_0^3 x^2 dx\n= 9\na = 6\nb = 2\nc = 6^2+2^2\n= 36+4\n= 40";
+    let states = typed_checks(page);
+    assert!(states[6].as_ref().is_some_and(proven), "{states:?}");
+    assert!(!states.iter().flatten().any(wrong), "{states:?}");
 }
 
 #[test]
