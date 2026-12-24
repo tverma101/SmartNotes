@@ -1044,6 +1044,7 @@ impl App {
                                         false
                                     };
                                     if !answered {
+                                        self.verdict_at(mx, my);
                                         self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c);
                                     }
                                 }
@@ -1656,8 +1657,18 @@ impl App {
         }
     }
 
+    /// A line's verdict is drawn here, and a tap on it opens its tip.
+    fn verdict_at(&mut self, x: f32, y: f32) {
+        self.verdicts.push(self.camera.to_screen(rect(x - 7.0, y - 7.0, 14.0, 14.0)));
+    }
+
     /// A shape for right, wrong, carried, domain-only, pending or unavailable, independent of colour.
     fn live_marker(&mut self, mark: LiveMark, x: f32, y: f32, c: Rgba) {
+        // A line still waiting has no verdict yet, and the hand's next
+        // multiplication dot may go right where it waits.
+        if !matches!(mark, LiveMark::Pending | LiveMark::Unavailable) {
+            self.verdict_at(x, y);
+        }
         let l = &mut self.scene.over;
         match mark {
             LiveMark::Check => l.path(&[[x - 7.0, y], [x - 2.0, y + 5.0], [x + 7.0, y - 7.0]], 2.2, c),
