@@ -30,6 +30,8 @@ const BLOCK_SCALE_FLOOR: f32 = 40.0;
 /// units of the taller one. Wider than the spacing that joins them, so a row
 /// cut at a roomy gap is still known to be one row.
 const ROW_REACH: f32 = 2.0;
+/// The widest a lone sign gets, in units of its row's height.
+const SIGN_WIDTH: f32 = 1.2;
 const STACK_GY: f32 = 0.65;
 const STACK_OX: f32 = 0.75;
 const DIAG: f32 = 2.5;
@@ -51,17 +53,24 @@ pub struct Group {
 }
 
 /// How the lines of a blank page sit: the spatial block id of each, which it
-/// reads as, and the line just to its left on the same written row.
+/// reads as, and how it meets the others on its written row.
 #[derive(Clone, Debug)]
 pub struct Layout {
     blocks: Vec<usize>,
+    /// The line just to its left on the same row.
     pub left: Vec<Option<usize>>,
+    /// Whether it is as narrow as a lone sign.
+    pub small: Vec<bool>,
+    /// Whether the writer typed what it says.
+    pub typed: Vec<bool>,
 }
 
 impl Layout {
-    /// All of it as plain numbers: the ids, then each neighbour's place.
+    /// All of it as plain numbers, one run after another.
     pub(crate) fn key(&self) -> Vec<usize> {
-        self.blocks.iter().copied().chain(self.left.iter().map(|l| l.map_or(0, |l| l + 1))).collect()
+        let left = self.left.iter().map(|l| l.map_or(0, |l| l + 1));
+        let flags = self.small.iter().chain(&self.typed).map(|&flag| flag as usize);
+        self.blocks.iter().copied().chain(left).chain(flags).collect()
     }
 }
 
@@ -137,7 +146,16 @@ pub fn freeform_blocks(groups: &[Group]) -> Layout {
         };
         ids.push(id);
     }
-    Layout { blocks: ids, left: groups.iter().map(|g| left_neighbour(groups, g)).collect() }
+    let left: Vec<Option<usize>> = groups.iter().map(|g| left_neighbour(groups, g)).collect();
+    let mut row: Vec<f32> = groups.iter().map(Group::height).collect();
+    for (i, &l) in left.iter().enumerate() {
+        if let Some(l) = l {
+            row[l] = row[l].max(groups[i].height());
+            row[i] = row[i].max(groups[l].height());
+        }
+    }
+    let small = groups.iter().zip(row).map(|(g, row)| g.width() <= SIGN_WIDTH * row).collect();
+    Layout { blocks: ids, left, small, typed: vec![false; n] }
 }
 
 /// The nearest group ending to the left of `g` whose middle height meets it.
@@ -150,7 +168,7 @@ fn left_neighbour(groups: &[Group], g: &Group) -> Option<usize> {
     (0..groups.len())
         .filter(|&i| {
             let (a, gap) = (&groups[i], g.left - groups[i].right);
-            (0.0..=ROW_REACH * a.height().max(g.height())).contains(&gap) && same_row(a)
+            a.left < g.left && (0.0..=ROW_REACH * a.height().max(g.height())).contains(&gap) && same_row(a)
         })
         .max_by(|&i, &j| groups[i].right.total_cmp(&groups[j].right))
 }

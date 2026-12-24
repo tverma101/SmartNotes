@@ -637,7 +637,7 @@ impl Cache {
                 }
                 _ => raw_alternatives.clone(),
             };
-            let blocks = freeform.then(|| crate::lines::freeform_blocks(&groups));
+            let blocks = freeform.then(|| layout(note, q));
             let key = proof_key(
                 version,
                 format,
@@ -1216,31 +1216,61 @@ fn block_index_lists(len: usize, blocks: Option<&Layout>) -> Vec<Vec<usize>> {
 /// The lines of a blank page that are only pieces of a row its grouping cut
 /// at a wide gap: `5 +` and `1 = 6` from `5 + 1 = 6`. Two whole equations
 /// side by side leave no operator hanging between them, so they stay lines.
+/// So does a line the writer typed the rest of its row into: the pieces
+/// beside it are then said already.
 fn torn_pieces(texts: &[String], layout: Option<&Layout>) -> Vec<usize> {
     let relation = |c: char| "=<>≤≥≠≈→".contains(c);
     let operator = |c: char| "+*×·/÷^".contains(c);
     let minus = |c: char| "-−±".contains(c);
-    let mut torn = Vec::new();
-    for (i, text) in texts.iter().enumerate() {
-        let text = text.trim();
-        let left = layout.and_then(|layout| layout.left.get(i).copied().flatten()).filter(|&l| !texts[l].is_empty());
-        let before = left.map_or("", |l| texts[l].trim());
-        // A minus may also open an equation of its own (`-x = 3`), so it
-        // hangs only where one side of it alone holds the relation.
-        let hangs = text.starts_with(operator)
-            || before.ends_with(|c| operator(c) || minus(c))
-            || left.is_some()
-                && text.starts_with(minus)
-                && before.contains(relation) != text.contains(relation)
-                && !is_label(before);
-        if hangs {
-            torn.extend(left);
-        }
-        if hangs || left.is_some() && text.starts_with(relation) {
-            torn.push(i);
+    let n = texts.len();
+    let layout = layout.filter(|layout| layout.len() == n && layout.typed.len() == n);
+    let texts: Vec<String> = texts.iter().map(|text| text.split_whitespace().collect()).collect();
+    let left = |i: usize| layout.and_then(|layout| layout.left[i]);
+    let typed = |i: usize| layout.is_some_and(|layout| layout.typed[i]);
+    // Unread, and narrow enough to be the sign between its neighbours.
+    let sign = |i: usize| texts[i].is_empty() && layout.is_some_and(|layout| layout.small[i]);
+    // A typed line that also says this part of its row.
+    let says = |i: usize, part: &str| typed(i) && !part.is_empty() && part.len() < texts[i].len();
+    let mut torn = vec![false; n];
+    let (mut says_left, mut says_right) = (vec![false; n], vec![false; n]);
+    for i in 0..n {
+        // What the row says from each line further left up to this one, but
+        // for this one and but for that one.
+        let (mut before, mut after) = (String::new(), texts[i].clone());
+        let mut row = vec![i];
+        while let Some(l) = left(row[row.len() - 1]) {
+            before.insert_str(0, &texts[l]);
+            row.push(l);
+            if says(i, &before) && texts[i].starts_with(&before) {
+                says_left[i] = true;
+                row[1..].iter().for_each(|&piece| torn[piece] = true);
+            }
+            if says(l, &after) && texts[l].ends_with(&after) {
+                says_right[l] = true;
+                row[..row.len() - 1].iter().for_each(|&piece| torn[piece] = true);
+            }
+            after.insert_str(0, &texts[l]);
         }
     }
-    torn
+    for (i, text) in texts.iter().enumerate() {
+        let beside = left(i);
+        let before = beside.map_or("", |l| texts[l].as_str());
+        // A minus may also open an equation of its own (`-x = 3`), but
+        // beside other work nothing tells the two apart.
+        let hangs = text.starts_with(operator)
+            || before.ends_with(|c| operator(c) || minus(c))
+            || text.starts_with(minus) && !before.is_empty() && !is_label(before);
+        // `=` beside a whole equation goes on from the line above it.
+        let goes_on = text.starts_with(relation) && !before.is_empty() && !before.contains(relation);
+        // Beside a typed line, an unread one is a sign only between two.
+        let after_sign = beside.is_some_and(|l| sign(l) && (!typed(i) || left(l).is_some()));
+        torn[i] |= (hangs || goes_on || after_sign) && !says_left[i];
+        if let Some(l) = beside {
+            let before_sign = sign(i) && (!typed(l) || (0..n).any(|r| left(r) == Some(i)));
+            torn[l] |= (hangs || before_sign) && !says_right[l];
+        }
+    }
+    (0..n).filter(|&i| torn[i] && !texts[i].is_empty()).collect()
 }
 
 /// Whether text beside an equation numbers it, as `(a)`, `2)` or `1.` does.
@@ -1270,7 +1300,7 @@ fn states_for_freeform_blocks(
     let mut whole: Vec<bool> = texts.iter().map(|text| !text.is_empty()).collect();
     for torn in torn_pieces(texts, blocks) {
         whole[torn] = false;
-        states[torn] = LineState::Unsupported(StepError::AmbiguousReading);
+        states[torn] = LineState::Unsupported(StepError::TornRow);
     }
     for group in block_index_lists(n, blocks) {
         let mut pos = 0;
@@ -1357,8 +1387,15 @@ pub(crate) fn inputs_and_blocks(note: &Note, q: usize) -> Option<LineBatchInputs
     if groups.is_empty() {
         return None;
     }
-    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| crate::lines::freeform_blocks(&groups));
+    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| layout(note, q));
     Some((groups.iter().map(|g| build(&strokes, g).ok()).collect(), blocks))
+}
+
+/// How the lines of a blank page's question sit, and which were typed over.
+pub(crate) fn layout(note: &Note, q: usize) -> Layout {
+    let mut layout = crate::lines::freeform_blocks(&note.rows(q).groups);
+    layout.typed = note.stated(q).iter().map(Option::is_some).collect();
+    layout
 }
 
 /// The per-cell reader inputs for a question's long-division scaffold,

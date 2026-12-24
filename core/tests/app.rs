@@ -4396,39 +4396,105 @@ fn blank_note_separates_gapped_and_column_algebra_chains() {
     assert_eq!(d.app.wake(), None, "app goes idle once settled");
 }
 
+/// A blank page with a line of ink at each place, top to bottom, read as
+/// given, and the live answers it got. "?" is a narrow line nobody can read.
+fn read_blank_page(lines: &[(f32, f32, &str)]) -> (Desk, Vec<Option<String>>) {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    for &(x, y, says) in lines {
+        let wide = if says == "?" { 40.0 } else { 90.0 };
+        let (a, b) = (screen(&d, x, y), screen(&d, x + wide, y + 44.0));
+        d.path(Kind::Pen, &[a, b]);
+    }
+    d.wait(1.2);
+    let batch = d.app.take_reader_batch().expect("the page reaches the reader");
+    assert_eq!(batch.lines.len(), lines.len(), "the gaps are past what joins a row");
+    let read = |says: &str| if says == "?" { smartnotes::reader::Read::unsure() } else { strong_read(says) };
+    let reads: Vec<_> = lines.iter().map(|line| read(line.2)).collect();
+    let (format, mut cache) = (smartnotes::reader::TextFormat::Exact, smartnotes::check::CheckCache::new());
+    let outcome = smartnotes::reader::outcome_from_batch_cached(&batch, &reads, format, &mut cache);
+    let answers = outcome.answers.clone();
+    assert!(d.app.apply_checked_batch(batch.id, outcome));
+    (d, answers)
+}
+
+/// One row of a blank page, cut into these pieces by wide gaps.
+fn read_row(pieces: &[&str]) -> (Desk, Vec<Option<String>>) {
+    let mut x = 180.0;
+    let mut row = Vec::new();
+    for &says in pieces {
+        row.push((x, 140.0, says));
+        x += if says == "?" { 100.0 } else { 150.0 };
+    }
+    read_blank_page(&row)
+}
+
 /// A row with a wide gap reaches the reader as two pieces. Neither is a line
 /// of its own, so neither is marked or answered; whole equations side by side
 /// at the same distance still are.
 #[test]
 fn a_blank_page_row_cut_at_a_wide_gap_is_not_judged_in_pieces() {
-    let read_row = |left: &str, right: &str| {
-        let mut d = Desk::new();
-        d.app.reader_available();
-        for x in [180.0, 330.0] {
-            let (a, b) = (screen(&d, x, 140.0), screen(&d, x + 90.0, 184.0));
-            d.path(Kind::Pen, &[a, b]);
-        }
-        d.wait(1.2);
-        let batch = d.app.take_reader_batch().expect("the row reaches the reader");
-        assert_eq!(batch.lines.len(), 2, "the gap is past what joins a row");
-        let outcome = smartnotes::reader::outcome_from_batch_cached(
-            &batch,
-            &[strong_read(left), strong_read(right)],
-            smartnotes::reader::TextFormat::Exact,
-            &mut smartnotes::check::CheckCache::new(),
-        );
-        (outcome.states, outcome.answers)
-    };
-    for (left, right) in [("5+", "1=6"), ("5", "+1=6"), ("10", "-1=9"), ("6*", "2=12"), ("3=6", "-3"), ("10-", "1="), ("5+", "1=1")] {
-        let (states, answers) = read_row(left, right);
-        assert!(states.iter().all(|s| matches!(s, LineState::Unsupported(_))), "{left} {right}: {states:?}");
-        assert_eq!(answers, [None, None], "{left} {right}");
+    for row in [
+        &["5+", "1=6"][..],
+        &["5", "+1=6"],
+        &["10", "-1=9"],
+        &["6*", "2=12"],
+        &["3=6", "-3"],
+        &["10-", "1="],
+        &["5+", "1=1"],
+        &["x=5", "-3=2"],
+        &["6+2=8", "-1=1"],
+        &["10", "?", "1=9"],
+        &["9=10", "?", "1"],
+        &["5+1", "=6"],
+    ] {
+        let (d, answers) = read_row(row);
+        assert!(first_states(&d).iter().all(|s| matches!(s, LineState::Unsupported(_))), "{row:?}: {:?}", first_states(&d));
+        assert!(answers.iter().all(Option::is_none), "{row:?}: {answers:?}");
     }
-    let (states, _) = read_row("6+2=8", "3+2=6");
+    let states = first_states(&read_row(&["6+2=8", "3+2=6"]).0);
     assert!(matches!(states[..], [LineState::Proven, LineState::Wrong { .. }]), "{states:?}");
-    assert!(matches!(read_row("6+2=8", "-1=1").0[1], LineState::Wrong { .. }), "a minus may open an equation");
-    assert!(matches!(read_row("2)", "-1=1").0[1], LineState::Wrong { .. }), "a question number is no part of it");
-    assert_eq!(read_row("5+1=", "3+4=").1, [Some("6".to_string()), Some("7".to_string())]);
+    let states = first_states(&read_row(&["6+2=8", "x=3"]).0);
+    assert_eq!(states[0], LineState::Proven, "{states:?}");
+    assert_ne!(states[1], LineState::Unsupported(StepError::TornRow));
+    assert!(matches!(first_states(&read_row(&["2)", "-1=1"]).0)[1], LineState::Wrong { .. }), "a question number is no part of it");
+    assert_eq!(read_row(&["5+1=", "3+4="]).1, [Some("6".to_string()), Some("7".to_string())]);
+    // A second column goes on from its own line above.
+    let column = |last| first_states(&read_blank_page(&[(330.0, 60.0, "12+4"), (180.0, 140.0, "x+1=30"), (330.0, 140.0, last)]).0);
+    assert_eq!(column("=16")[2], LineState::Proven);
+    assert!(matches!(column("=17")[2], LineState::Wrong { .. }));
+}
+
+/// The writer may type the whole row over one of its pieces: that line is
+/// judged as typed, and the pieces it already says are not.
+#[test]
+fn a_whole_row_typed_over_one_piece_is_judged_once() {
+    for (row, at, says) in [
+        (&["5+", "1=6"][..], 0, "5 + 1 = 6"),
+        (&["5+", "1=6"], 1, "5 + 1 = 6"),
+        (&["5", "+1", "=6"], 0, "5+1=6"),
+        (&["5", "+1", "=6"], 1, "5+1=6"),
+        (&["5", "+1", "=6"], 2, "5+1=6"),
+        (&["10", "?", "1=9"], 0, "10-1=9"),
+        (&["10", "?", "1=9"], 1, "10-1=9"),
+        (&["10", "?", "1=9"], 2, "10-1=9"),
+    ] {
+        let mut d = read_row(row).0;
+        fix_reading(&mut d, at, row[at].trim_matches('?'), says);
+        let states = first_states(&d);
+        for (l, state) in states.iter().enumerate() {
+            let expected = if l == at { *state == LineState::Proven } else { matches!(state, LineState::Unsupported(_)) };
+            assert!(expected, "{says} typed over {l} of {row:?}: {states:?}");
+        }
+    }
+    // A wrong row typed whole is wrong, and a piece typed as it stands is
+    // still a piece.
+    let mut d = read_row(&["5+", "1=7"]).0;
+    fix_reading(&mut d, 1, "1=7", "5+1=7");
+    assert!(matches!(first_states(&d)[..], [LineState::Unsupported(_), LineState::Wrong { .. }]), "{:?}", first_states(&d));
+    let mut d = read_row(&["5+", "7=6"]).0;
+    fix_reading(&mut d, 1, "7=6", "1=6");
+    assert_eq!(first_states(&d)[1], LineState::Unsupported(StepError::TornRow));
 }
 
 #[test]

@@ -560,7 +560,7 @@ impl App {
         let note = &self.notes[i];
         let freeform = note.questions.get(q).is_some_and(|x| x.auto);
         let premise = if freeform { None } else { note.premise_text(q).map(str::to_owned) };
-        let blocks = freeform.then(|| crate::lines::freeform_blocks(&note.rows(q).groups));
+        let blocks = freeform.then(|| crate::reader::layout(note, q));
         crate::reader::outcome_with_options_and_blocks_cached(
             reads,
             TextFormat::Exact,

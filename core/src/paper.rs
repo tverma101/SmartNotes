@@ -997,6 +997,7 @@ impl App {
                                         err,
                                         crate::math::StepError::Unreadable
                                             | crate::math::StepError::AmbiguousReading
+                                            | crate::math::StepError::TornRow
                                             | crate::math::StepError::WeakReading
                                             | crate::math::StepError::IsolatedWrong
                                     );
