@@ -753,6 +753,9 @@ fn fresh_id(shelf: &mut Shelf, dir: &Path) -> Id {
 pub enum RestoreError {
     /// The folder is not a SmartNotes backup.
     NotBackup,
+    /// Locked notes cannot be brought into a library with no PIN, unless
+    /// the backup supplies one.
+    MissingPin,
     /// A file in it could not be copied.
     Copy(io::Error),
 }
@@ -770,6 +773,9 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
     // Work on a copy: a restore that fails must leave the shelf as it was.
     let mut shelf = shelf_out.clone();
     let (theirs, notes, _) = load(from)?.ok_or(RestoreError::NotBackup)?;
+    if shelf.prefs.pin.is_none() && theirs.prefs.pin.is_none() && notes.iter().any(|n| n.locked) {
+        return Err(RestoreError::MissingPin);
+    }
     // Compare content, not file numbers: a note restored once has new
     // picture and recording numbers, so a second restore of the same
     // backup must still see it as the note it already has. Each note here
@@ -794,6 +800,11 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
         });
         if known {
             continue;
+        }
+        if n.locked && shelf.prefs.pin.is_none() {
+            // Keep the destination PIN if it has one; otherwise keep the
+            // backup's screen lock instead of silently bypassing it.
+            shelf.prefs.pin = theirs.prefs.pin;
         }
         let fresh = |shelf: &mut Shelf| fresh_id(shelf, dir);
         // Their numbers may mean something else here, so everything gets a new one.

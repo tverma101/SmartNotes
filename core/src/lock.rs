@@ -44,6 +44,7 @@ pub(crate) enum Goal {
     Unlock(usize),
     Set,
     Drop,
+    Backup,
 }
 
 enum Stage {
@@ -63,8 +64,12 @@ impl App {
     pub(crate) fn ask_pin(&mut self, goal: Goal) {
         let stage = match (self.shelf.prefs.pin, goal) {
             (None, Goal::Set | Goal::Lock(_)) => Stage::New,
-            // Locked somehow, with no PIN to ask for.
-            (None, _) => return self.granted(goal),
+            // If the library was lost, the notes must stay recoverable, but
+            // do not silently open or export a note still marked locked.
+            (None, Goal::Open(_) | Goal::Unlock(_) | Goal::Backup) => {
+                return self.say("Set a PIN in Lock settings first");
+            }
+            (None, Goal::Drop) => return self.granted(goal),
             _ => Stage::Check,
         };
         self.pad = Some(Pad { goal, stage, typed: String::new(), wrong: "" });
@@ -94,6 +99,7 @@ impl App {
                 self.say(if on { "Locked" } else { "Unlocked" });
             }
             Goal::Set => self.say("PIN saved"),
+            Goal::Backup => self.backup_notes(),
             Goal::Drop => {
                 self.shelf.prefs.pin = None;
                 self.shelf_changed();
@@ -169,17 +175,20 @@ impl App {
     pub(crate) fn draw_pad(&mut self) {
         let Some(p) = &self.pad else { return };
         let (title, forgot) = match p.stage {
+            Stage::Check if p.goal == Goal::Backup => ("PIN to export backup", self.can.owner),
             Stage::Check => ("Enter your PIN", self.can.owner),
-            Stage::New => ("Choose a PIN", false),
+            Stage::New => ("Choose a screen PIN", false),
             Stage::Again(_) => ("Enter it again", false),
         };
+        let creating = !matches!(p.stage, Stage::Check);
         let (n, wrong) = (p.typed.len(), p.wrong);
         let all = rect(0.0, 0.0, self.w, self.h);
         self.scene.ui.fill(all, alpha(INK, 0.45));
         self.hit(all, Hit::Dismiss);
         const KEY: f32 = 76.0;
         let full_w: f32 = 3.0 * KEY + 56.0 + 24.0;
-        let full_h: f32 = 112.0 + 4.0 * 68.0 + if forgot { 60.0 } else { 20.0 };
+        let extra = if creating { 24.0 } else { 0.0 };
+        let full_h: f32 = 112.0 + extra + 4.0 * 68.0 + if forgot { 60.0 } else { 20.0 };
         let w = full_w.min((self.w - 16.0).max(180.0));
         let h = full_h.min((self.h - 16.0).max(240.0));
         let sx = (w / full_w).min(1.0);
@@ -187,7 +196,7 @@ impl App {
         let pad_x = 28.0 * sx;
         let gap_x = 12.0 * sx;
         let key_w = ((w - 2.0 * pad_x - 2.0 * gap_x) / 3.0).max(20.0);
-        let top_h = 104.0 * sy;
+        let top_h = (104.0 + extra) * sy;
         let foot_h = (if forgot { 60.0 } else { 20.0 }) * sy;
         let row_h = ((h - top_h - foot_h) / 4.0).max(24.0);
         let key_h = (row_h - 10.0 * sy).max(20.0);
@@ -201,8 +210,13 @@ impl App {
         let (said, c) = if wrong.is_empty() { (title, TEXT) } else { (wrong, BAD) };
         let said = t.fit(Face::SemiBold, 19.0, said, (w - 32.0).max(24.0));
         l.text_mid(t, Face::SemiBold, 19.0, cx, b.y + 44.0 * sy, c, &said);
+        if creating {
+            let size = (13.0 * sy).max(9.0);
+            let warning = t.fit(Face::Regular, size, "Not file or backup encryption", (w - 32.0).max(24.0));
+            l.text_mid(t, Face::Regular, size, cx, b.y + 64.0 * sy, SOFT, &warning);
+        }
         for i in 0..LONG {
-            let r = rect(cx - 47.0 + i as f32 * 26.0, b.y + 66.0 * sy, 16.0, 16.0);
+            let r = rect(cx - 47.0 + i as f32 * 26.0, b.y + (66.0 + extra) * sy, 16.0, 16.0);
             let on = i < n;
             l.round(r, 8.0, EDGE, if on { PICK } else { CARD }, TEXT);
         }

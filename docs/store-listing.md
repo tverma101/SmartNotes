@@ -61,7 +61,7 @@ either.
 > - Text boxes, pictures, PDFs and voice recordings
 > - Ten kinds of paper in five colours
 > - Folders, tags, favourites, search and a trash that gives notes back
-> - PIN lock, light and dark themes, and backups in one file
+> - Screen PIN (not encryption), light and dark themes, and unencrypted ZIP backups
 >
 > PRIVATE BY DESIGN
 > Your notes stay on your tablet. No account, no ads, no tracking. Checking

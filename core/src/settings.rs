@@ -299,8 +299,14 @@ impl App {
             Hit::ChangePin => self.ask_pin(Goal::Set),
             Hit::DropPin => self.ask_pin(Goal::Drop),
             Hit::Backup => {
-                self.save();
-                self.asks.push(Ask::Backup);
+                // The archive includes retained pictures and recordings
+                // even if a damaged note could not be loaded. A configured
+                // PIN must protect the whole backup, not just visible notes.
+                if self.shelf.prefs.pin.is_some() || self.notes.iter().any(|n| n.locked) {
+                    self.ask_pin(Goal::Backup);
+                } else {
+                    self.backup_notes();
+                }
             }
             Hit::Unpack => self.asks.push(Ask::Restore),
             Hit::ResetSettings => {
@@ -680,7 +686,7 @@ impl App {
         }
         self.group(c, "", lines);
         self.note_under(c, "To lock a note, hold it and choose Lock. Its cover and contents stay hidden until you enter your PIN, and it locks again after a minute away.");
-        self.note_under(c, "A PIN keeps people out of the app's notes. The files aren't scrambled, so a backup can still be read.");
+        self.note_under(c, "The PIN is only a screen lock, not encryption. Someone with the note files or a backup can read them, even if locked.");
     }
 
     fn draw_backup(&mut self, c: &mut Column) {
@@ -689,10 +695,13 @@ impl App {
         let notes = self.notes.len() - binned;
         let mut lines = vec![line("On this tablet", &format!("{notes} {}", if notes == 1 { "note" } else { "notes" }), End::Word(size(self.room)))];
         if self.can.backup {
-            lines.push(line("Back up everything", "Saves all your notes in one file", End::Go(Hit::Backup)));
-            lines.push(line("Bring back a backup", "Adds its notes to these. Nothing here is replaced.", End::Go(Hit::Unpack)));
+            lines.push(line("Back up everything", "Unencrypted ZIP, including locked notes", End::Go(Hit::Backup)));
+            lines.push(line("Bring back a backup", "Adds notes. Keeps your PIN if already set.", End::Go(Hit::Unpack)));
         }
         self.group(c, "Your notes", lines);
+        if self.can.backup {
+            self.note_under(c, "If you've set a PIN, enter it to export. The ZIP itself is readable without a PIN, so keep it private. Restored locked notes use your PIN or, if none, the backup's PIN.");
+        }
         let k = |d: u16, name: &'static str| (name, Hit::Set(Set::Keep(d)), keep == d);
         let mut lines = vec![line("Empty by itself", "", End::Pick(vec![k(7, "After 7 days"), k(30, "After 30 days"), k(0, "Never")]))];
         if binned > 0 {
