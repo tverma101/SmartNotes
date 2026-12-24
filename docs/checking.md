@@ -1757,7 +1757,9 @@ in. A page offers nothing when its text cannot be proven exactly — scanned
 or image-only pages, OCR or otherwise invisible layers, glyphs that cannot
 be mapped to Unicode, unknown widths, rotated or mirrored text, and rows
 whose extraction is ambiguous (overlapping rows, or one baseline carrying
-columns far apart) are all rejected row by row.
+columns far apart), and rows that are not plain running text (a stacked
+fraction, a raised or lowered script, a root sign) are all rejected row by
+row.
 
 Role is verified only by the writer's explicit act: tapping a printed row
 inside a question frame and choosing "use as premise". Rows labelled

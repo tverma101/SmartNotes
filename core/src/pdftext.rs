@@ -1683,9 +1683,50 @@ impl Walk {
     }
 }
 
+/// How far above a row, in type sizes, a sign may start and still hang into
+/// it: a root or a sum is set from its top. Ordinary lines are further apart.
+const HANGING: f32 = 1.1;
+
+/// Whether a show holds only marks that mean the same small, raised or on the
+/// line: blanks, bullets, sentence punctuation, primes and degrees.
+fn is_mark(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || ".,;:?!'\"‘’“”′″‴°◦∘•▪●○\u{f0b7}".contains(c))
+}
+
+/// The one baseline a row's shows stand on, if they do. A raised or lowered
+/// show is an exponent, an index or part of a fraction, which would read as
+/// plain characters of the row: `2³ + x` as `23 + x`. What a root sign covers
+/// is a drawn bar, so its row says less than was printed too.
+fn baseline(parts: &[&Show]) -> Option<f32> {
+    let text: Vec<&Show> = parts.iter().copied().filter(|s| !is_mark(&s.text)).collect();
+    let y = text.first().or(parts.first())?.y;
+    let small = text.iter().fold(f32::MAX, |m, s| m.min(s.size));
+    text.iter()
+        .all(|s| (s.y - y).abs() <= 0.1 * small && !s.text.contains(['√', '∛', '∜']))
+        .then_some(y)
+}
+
+/// Whether show `p`, not of the row at `y`, is printed into it or right
+/// beside it: a numerator, a limit, a hanging root sign. The row alone then
+/// says less than the page does.
+fn touches(p: &Show, y: f32, size: f32, x0: f32, x1: f32) -> bool {
+    let above = p.y - y;
+    // Ink reaches about 0.72 of the type size up and 0.22 down.
+    let ink = if above >= 0.0 { above < 0.22 * p.size + 0.72 * size } else { -above < 0.72 * p.size + 0.22 * size };
+    let hangs = !p.verified || p.text.contains(['√', '∑', '∏', '∫']);
+    let near = ink
+        || !p.verified && above.abs() <= 0.5 * size.max(p.size)
+        || hangs && (0.0..=HANGING * size.max(p.size)).contains(&above);
+    // An unverified show has no known width: a minus on the row, or a wide sum
+    // hanging into it.
+    let width = if above > 0.5 * size { 1.5 } else { 0.4 };
+    let end = if p.verified { p.x1 } else { p.x1.max(p.x + width * p.size).max(p.x + 1.0) };
+    near && p.x < x1 + 0.5 * size && end + 0.5 * size > x0
+}
+
 /// Groups verified shows into rows. A row is dropped when its shows
-/// overlap, when a column-like gap splits it, or when an unverified show
-/// shares its baseline inside its span: in each case the exact printed
+/// overlap, when a column-like gap splits it, or when it is not plain
+/// running text ([`baseline`], [`touches`]): in each case the exact printed
 /// row cannot be proven.
 fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
     struct Line {
@@ -1744,9 +1785,9 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
             }
         }
     }
-    let mut poison: Vec<&Show> = shows.iter().filter(|s| !s.verified).collect();
-    poison.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
-    let max_poison_size = poison.iter().fold(0.0f32, |m, p| m.max(p.size));
+    let mut others: Vec<&Show> = shows.iter().filter(|s| !s.verified || !is_mark(&s.text)).collect();
+    others.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
+    let max_size = others.iter().fold(0.0f32, |m, p| m.max(p.size));
     // Two rows on one baseline, far apart in x, are columns: neither
     // row's place in the reading order can be proven, so both drop.
     let mut column_bad = vec![false; lines.len()];
@@ -1790,21 +1831,15 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
                 bad = true;
             }
         }
-        if !bad && !poison.is_empty() {
-            let max_tol = 0.5 * line.size.max(max_poison_size);
-            let start = poison.partition_point(|p| p.y > line.y + max_tol);
-            for p in &poison[start..] {
-                if p.y < line.y - max_tol {
-                    break;
-                }
-                let tol = 0.5 * line.size.max(p.size);
-                if (p.y - line.y).abs() <= tol && p.x < line.x1 && p.x1.max(p.x + 1.0) > line.x0 {
-                    bad = true;
-                    break;
-                }
-            }
-        }
-        if bad {
+        let Some(y) = baseline(&parts).filter(|_| !bad) else {
+            continue;
+        };
+        let far = HANGING * line.size.max(max_size);
+        let start = others.partition_point(|p| p.y > y + far);
+        let crowded = others[start..].iter().take_while(|p| p.y >= y - far).any(|p| {
+            touches(p, y, line.size, line.x0, line.x1) && !parts.iter().any(|part| std::ptr::eq(*part, *p))
+        });
+        if crowded {
             continue;
         }
         let mut text = String::new();
@@ -1934,6 +1969,50 @@ mod tests {
             "page units run downward"
         );
         assert!(local.spans[0].region.bottom() <= PAGE_H);
+    }
+
+    /// The rows of a content stream alone, every glyph half its size wide.
+    fn rows(content: &str) -> Vec<String> {
+        let codes = 32..=126u32;
+        let font = Font {
+            code_len: 1,
+            to_unicode: HashMap::new(),
+            widths: codes.clone().map(|c| (c, 500.0)).collect(),
+            default_width: None,
+            encoding: codes.map(|c| (c, char::from(c as u8).to_string())).collect(),
+        };
+        let mut walk = Walk::default();
+        walk.run(content.as_bytes(), &HashMap::from([(b"F1".to_vec(), Rc::new(font))]), (0.0, 0.0));
+        assemble(&walk.shows).into_iter().map(|span| span.text).collect()
+    }
+
+    #[test]
+    fn print_that_is_not_one_flat_row_offers_none_of_its_pieces() {
+        for (what, content) in [
+            ("1/2 stacked before x + 3 = 5", "/F1 10 Tf 74 706.8 Td (1) Tj 0 -13.7 Td (2) Tj 8 6.9 Td (x + 3 = 5) Tj"),
+            ("x + 1/2 stacked = 5", "/F1 10 Tf 72 700 Td (x +) Tj 18 6.8 Td (1) Tj 0 -13.7 Td (2) Tj 8 6.9 Td (= 5) Tj"),
+            ("a small inline 1/2 before x = 5", "/F1 7 Tf 72 703.9 Td (1) Tj 0 -7.4 Td (2) Tj /F1 10 Tf 5 3.5 Td (x = 5) Tj"),
+            ("2 cubed + x = 10", "/F1 10 Tf 72 700 Td (2) Tj /F1 7 Tf 5 3.6 Td (3) Tj /F1 10 Tf 4 -3.6 Td ( + x = 10) Tj"),
+            ("2 cubed, raised by Ts", "/F1 10 Tf 72 700 Td (2) Tj 3.6 Ts (3) Tj 0 Ts ( + x = 10) Tj"),
+            ("x sub 1 + 2 = 5", "/F1 10 Tf 72 700 Td (x) Tj /F1 7 Tf 5 -1.5 Td (1) Tj /F1 10 Tf 4 1.5 Td ( + 2 = 5) Tj"),
+            ("an unmapped root sign over x + 3", "/F1 10 Tf 72 708 Td <01> Tj 8 -8 Td (x + 3) Tj 27 0 Td (= 5) Tj"),
+            ("an unmapped sum sign before n = 15", "/F1 10 Tf 72 709.5 Td <01> Tj 16 -9.5 Td (n = 15) Tj"),
+            ("an unmapped minus before 2x = 4", "/F1 10 Tf 72 700 Td <01> Tj 7.8 0 Td (2x = 4) Tj"),
+        ] {
+            assert_eq!(rows(&format!("BT {content} ET")), Vec::<String>::new(), "{what}");
+        }
+    }
+
+    #[test]
+    fn plain_rows_survive_tight_lines_font_changes_and_marks() {
+        for (content, want) in [
+            ("/F1 10 Tf 10 TL 72 700 Td (x + y = 3) Tj T* (x - y = 1) Tj", &["x + y = 3", "x - y = 1"][..]),
+            ("/F1 18 Tf 72 700 Td (Solve) Tj /F1 11 Tf 0 -18 Td (x + 3 = 5) Tj", &["Solve", "x + 3 = 5"]),
+            ("/F1 14 Tf 72 700 Td (1.) Tj /F1 11 Tf 18 0 Td (x) Tj 8 0.3 Td (+ 3 = 5) Tj", &["1. x + 3 = 5"]),
+            ("/F1 10 Tf 72 700 Td (f) Tj /F1 7 Tf 5 3.6 Td (') Tj /F1 10 Tf 3 -3.6 Td (= 5) Tj 15 1 Td (,) Tj", &["f'= 5,"]),
+        ] {
+            assert_eq!(rows(&format!("BT {content} ET")), want);
+        }
     }
 
     #[test]
