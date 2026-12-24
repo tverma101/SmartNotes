@@ -23,17 +23,22 @@ impl App {
         }
     }
 
-    /// Opens the sample note and plays it.
+    /// Another sample note, for when the first one is gone or in use.
+    pub(crate) fn sample(&mut self) -> usize {
+        let id = self.new_id();
+        let now = crate::store::now();
+        let mut note = demo::equations();
+        note.name = self.free_name(&note.name);
+        (note.id, note.edited, note.made) = (id, now, now);
+        self.notes.push(note);
+        self.notes.len() - 1
+    }
+
+    /// Opens the sample note and plays it. One that's been written on is a
+    /// note like any other by now, and stays as it is.
     pub(crate) fn play_demo(&mut self) {
-        let old = self.notes.iter().position(|n| n.demo && n.questions.len() == 3 && n.trashed.is_none() && !n.locked);
-        let i = old.unwrap_or_else(|| {
-            let id = self.new_id();
-            let now = crate::store::now();
-            let mut note = demo::equations();
-            (note.id, note.edited, note.made) = (id, now, now);
-            self.notes.push(note);
-            self.notes.len() - 1
-        });
+        let old = self.notes.iter().position(|n| n.trashed.is_none() && !n.locked && demo::untouched(n));
+        let i = old.unwrap_or_else(|| self.sample());
         self.touch(i);
         self.open(i);
         self.replay();
