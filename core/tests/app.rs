@@ -9227,6 +9227,106 @@ fn a_stroke_begins_inside_a_checked_line_and_a_tap_still_opens_it() {
 }
 
 #[test]
+fn dots_and_short_strokes_beside_a_line_are_ink() {
+    let put = |kind: Kind, finger: bool, by: [f32; 2]| {
+        let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+        dismiss_step_tip(&mut d, 2);
+        d.app.shelf.kit.finger = finger;
+        let before = d.ink();
+        let line = d.app.note().unwrap().lines(0)[2];
+        let a = screen(&d, line.left - 12.0, line.bottom);
+        d.path(kind, &[a, [a[0] + by[0], a[1] + by[1]]]);
+        let after = d.ink() - before;
+        assert_eq!(after == 0, d.app.shown_live_tip().is_some(), "ink or a tip, never both or neither");
+        if after == 1 {
+            let n = d.app.note().unwrap();
+            let first = n.live_items().last().unwrap().points()[0];
+            let [x, y] = screen(&d, first.x, first.y);
+            assert!((x - a[0]).hypot(y - a[1]) < 1.0, "the ink starts where the pointer came down");
+            d.app.undo();
+            assert_eq!(d.ink(), before, "one undo takes it back");
+        }
+        after
+    };
+    // A dot, a trembling one, a short minus and a small exponent.
+    for by in [[0.0, 0.0], [1.0, 1.0], [6.0, 0.0], [5.0, -12.0], [17.0, 0.0]] {
+        assert_eq!(put(Kind::Pen, false, by), 1, "a pen mark of {by:?}");
+        assert_eq!(put(Kind::Finger, true, by), 1, "drawn with a finger, {by:?}");
+        assert_eq!(put(Kind::Finger, false, by), 0, "a finger that doesn't draw still taps, {by:?}");
+    }
+}
+
+#[test]
+fn a_pen_tap_on_the_verdict_or_the_ink_still_opens_the_tip() {
+    for (l, on_mark) in [(1, true), (2, true), (2, false)] {
+        let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+        dismiss_step_tip(&mut d, 2);
+        let before = d.ink();
+        let line = d.app.note().unwrap().lines(0)[l];
+        let x = if on_mark { line.right + 18.0 } else { (line.left + line.right) / 2.0 };
+        // Not dead still, as a hand never is.
+        let at = screen(&d, x, (line.top + line.bottom) / 2.0);
+        d.path(Kind::Pen, &[at, [at[0] + 2.0, at[1] + 1.0]]);
+        assert_eq!(d.ink(), before, "line {l}");
+        assert!(d.app.shown_live_tip().is_some(), "line {l}");
+    }
+}
+
+#[test]
+fn a_decimal_point_lands_while_the_line_still_waits_to_be_read() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.app.shelf.prefs.steady = 0;
+    let three = [[200.0, 300.0], [222.0, 310.0], [204.0, 324.0], [222.0, 336.0], [200.0, 348.0]].map(|[x, y]| screen(&d, x, y));
+    d.path(Kind::Pen, &three);
+    d.wait(0.15);
+    // A point at the foot of the digit, then a multiplication dot where the
+    // line's waiting mark is drawn.
+    for [x, y] in [[232.0, 344.0], [250.0, 324.0]] {
+        let before = d.ink();
+        let at = screen(&d, x, y);
+        d.drag(Kind::Pen, at, [at[0] + 1.0, at[1]]);
+        d.wait(0.15);
+        assert_eq!(d.ink(), before + 1, "the dot at {x}, {y}");
+        assert_eq!(d.app.shown_live_tip(), None);
+    }
+}
+
+#[test]
+fn a_dot_on_a_printed_row_is_ink_only_beside_handwriting() {
+    use smartnotes::model::{PageText, SpanText};
+    let mut d = Desk::with(|a| {
+        let mut n = live_note();
+        n.pages[0].back = Some(7);
+        let region = smartnotes::draw::rect(40.0, 270.0, 560.0, 30.0);
+        n.pages[0].text = Some(PageText { spans: vec![SpanText { text: "x = ____".into(), region }], fingerprint: 1 });
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    let three = [[200.0, 270.0], [216.0, 280.0], [202.0, 286.0], [216.0, 300.0]].map(|[x, y]| screen(&d, x, y));
+    d.path(Kind::Pen, &three);
+    let before = d.ink();
+    let [x, y] = screen(&d, 228.0, 298.0);
+    d.tap(x, y);
+    assert_eq!(d.ink(), before + 1, "the decimal point of an answer written on the row's blank");
+    let [x, y] = screen(&d, 80.0, 285.0);
+    d.tap(x, y);
+    assert_eq!(d.ink(), before + 1);
+    assert!(d.app.place(Hit::UsePremise(0)).is_some(), "the print itself still offers its row");
+}
+
+#[test]
+fn an_eraser_tap_on_a_checked_line_rubs_it_out() {
+    let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+    dismiss_step_tip(&mut d, 2);
+    let before = d.ink();
+    let at = step_screen(&d, 2);
+    d.path(Kind::Eraser, &[at]);
+    assert_eq!(d.app.shown_live_tip(), None);
+    assert!(d.ink() < before);
+}
+
+#[test]
 fn a_wrong_live_system_explains_its_exact_point() {
     use smartnotes::reader::Fixture;
     let mut d = live_desk();
