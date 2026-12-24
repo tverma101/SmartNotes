@@ -272,9 +272,10 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
     }
 }
 
-/// Whether `current` follows from `previous` by squaring, clearing a fraction
-/// or joining logarithms, and only adds roots `previous` cannot take. A
-/// written answer is never excused: `x = 1` claims that 1 works.
+/// Whether `current` follows from `previous` by squaring, clearing a fraction,
+/// joining logarithms or opening bars into two cases, and only adds roots
+/// `previous` cannot take. A written answer is never excused: `x = 1` claims
+/// that 1 works.
 fn only_adds(previous: &str, current: &str) -> bool {
     let answer = |line: &str| {
         line.split(" or ").any(|piece| {
@@ -287,12 +288,20 @@ fn only_adds(previous: &str, current: &str) -> bool {
     };
     let guarded = |line: &str| {
         split_exact_equality(line).is_some_and(|(l, r)| {
-            [l, r].iter().any(|side| parse(side).is_ok_and(|e| e.contains_sqrt() || e.contains_log() || e.has_hidden_domain()))
+            [l, r].iter().any(|side| parse(side).is_ok_and(|e| e.contains_sqrt() || e.contains_log() || e.contains_abs() || e.has_hidden_domain()))
         })
     };
-    let narrows = |line: &str| parse_relation_line(line).is_ok() && split_exact_equality(line).is_some_and(|(l, r)| {
+    let narrows = |line: &str| parse_relation_line(line).is_ok() && line.split(" or ").all(|piece| split_exact_equality(piece).is_some_and(|(l, r)| {
         matches!((parse(l), parse(r)), (Ok(l), Ok(r)) if (l.names_x() || r.names_x()) && l != r)
-    });
+    }));
+    // `|x-1| = 2x` opens into both signs, `(x-1)^2 = (2x)^2`, and into nothing else.
+    if let Some((l, r)) = split_exact_equality(previous).filter(|(l, r)| [l, r].iter().any(|side| side.starts_with('|') && side.ends_with('|'))) {
+        let squared = |side: &str| format!("({})^2", side.trim_matches('|'));
+        let both = format!("{} = {}", squared(l), squared(r));
+        if !matches!(solve_step(&both, current), Step::Right | Step::Unsupported(StepError::IncompleteSolutions)) {
+            return false;
+        }
+    }
     guarded(previous)
         && !guarded(current)
         && narrows(current)
@@ -872,6 +881,13 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
     }
     if crate::system::shaped(previous) || crate::system::shaped(current) {
         return crate::system::check(previous, current);
+    }
+    // Bars around numbers alone, as in `|3-7| = 4`, are a constant claim. The
+    // check below would compare the line's solution set with itself.
+    if current.contains('|') {
+        if let Some(step) = constants::check(previous, current) {
+            return Ok(step);
+        }
     }
     // Absolute values and rational inequalities are one relation lane. It
     // reconciles its own lines with ordinary solution-set and interval lines
