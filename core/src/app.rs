@@ -1738,17 +1738,34 @@ impl App {
         app
     }
 
+    /// The window's size. It comes again, often unchanged, each time the app
+    /// returns to view, so the note keeps its place: the same writing stays
+    /// at the top, as large against the window's width as it was. A window
+    /// with no size, as while it is minimised, has no place to keep.
     pub fn resize(&mut self, w: f32, h: f32, density: f32) {
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
         if (w >= ROOMY) != (self.w >= ROOMY) {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
+        self.end_travel();
+        let same = (w, h) == (self.w, self.h);
+        let (fit, top, c) = (self.fit(), self.head() + MARGIN, self.camera);
+        let [x, y] = c.to_world(self.w / 2.0, top);
         (self.w, self.h, self.scene.density) = (w, h, density);
         self.live_ribbon = None;
-        self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
-        self.camera = self.rest();
+        if self.note().is_none() {
+            self.camera = self.rest();
+        } else if !same {
+            let zoom = c.zoom * self.fit() / fit;
+            self.camera = Camera { x: w / 2.0 - x * zoom, y: top - y * zoom, zoom };
+            self.settle_view();
+            self.end_travel();
+        }
         self.dirty = true;
         self.ink_stale = true;
     }
@@ -2772,8 +2789,16 @@ impl App {
     /// Gives the page the whole window, or brings the header and the
     /// system's bars back.
     pub(crate) fn set_full(&mut self, on: bool) {
+        let head = self.head();
         (self.full, self.panel, self.menu) = (on, false, None);
         self.chrome.go(1.0, self.now, 0.2);
+        // What was just under the header stays at the top, not behind it. A
+        // stroke being drawn keeps the page still under the pen.
+        if self.note().is_some() && self.live.as_ref().is_none_or(|l| l.0 < 0) {
+            self.end_travel();
+            self.camera.y += self.head() - head;
+            self.settle_view();
+        }
         self.ink_stale = true;
         self.dirty = true;
     }
@@ -8614,6 +8639,22 @@ impl App {
             self.camera.x.clamp(self.w - wide - MARGIN, MARGIN)
         };
         self.camera.y = self.clamped_y(self.camera.y, z);
+    }
+
+    /// Fits the view to the room there is now, framing a question zoomed to
+    /// again.
+    fn settle_view(&mut self) {
+        match self.focus {
+            Some(q) => self.look_at(Some(q)),
+            None => self.clamp(),
+        }
+    }
+
+    /// A view on its way somewhere is there at once.
+    fn end_travel(&mut self) {
+        if let Some((_, to, _)) = self.travel.take() {
+            self.camera = to;
+        }
     }
 
     pub(crate) fn go_page(&mut self, p: usize) {
