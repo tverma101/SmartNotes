@@ -5133,6 +5133,45 @@ fn the_demo_ends_solved_and_can_be_played_again() {
     }
 }
 
+/// The sample note is a note too: what's written on it is never replayed over.
+#[test]
+fn playing_the_demo_keeps_what_was_written_on_it() {
+    use smartnotes::settings::Topic;
+    let dir = folder("demo-kept");
+    let play = |d: &mut Desk| {
+        d.app.tap(Hit::Settings(Topic::Ai));
+        d.wait(1.0);
+        d.press(Hit::PlayDemo);
+    };
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.open(0));
+    play(&mut d);
+    d.wait(20.0);
+    // Played or cut short, a sample that's only been watched is used again.
+    d.app.replay();
+    d.wait(3.0);
+    play(&mut d);
+    d.wait(20.0);
+    assert_eq!((d.app.screen, d.app.notes.len()), (Screen::Note(0), 7));
+
+    d.app.tap(Hit::AddPage);
+    d.wait(1.0);
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    let kept = (d.ink(), d.app.notes[0].pages.len());
+    d.app.replay();
+    d.wait(20.0);
+    assert_eq!((d.app.screen, d.app.note().unwrap().name.as_str()), (Screen::Note(7), "Equations 2"));
+    assert!(d.app.note().unwrap().solved(1));
+    // The new sample is the one to play from here on.
+    play(&mut d);
+    d.wait(1.0);
+    assert_eq!((d.app.screen, d.app.notes.len()), (Screen::Note(7), 8));
+    d.app.save();
+    let notes = App::load(1200.0, 750.0, 2.0, &dir).notes;
+    let named = |name: &str| notes.iter().find(|n| n.name == name).unwrap();
+    assert_eq!((named("Equations").live_items().count(), named("Equations").pages.len()), kept);
+    assert!(smartnotes::demo::untouched(named("Equations 2")));
+}
+
 #[test]
 fn one_question_at_a_time() {
     let mut d = Desk::demo();
