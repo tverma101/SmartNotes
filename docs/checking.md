@@ -1959,6 +1959,7 @@ division is the typed claim above).
 | `x^(1/2)=2`, then `x=4` | Green: half power through the principal square root |
 | `x!=2`, then `x<2 or x>2` | Green: exact complement |
 | `x=2=2`, then `x=2` | Green: equality chain intersects |
+| `x^2-5x+6=0`, then `x=2 x=3` | Green: two answers side by side, never the chain `x = 2x = 3` |
 | `x<1 and x>0`, then `0<x<1` | Green: conjunction intersects |
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
 | `|2x-3| = 5`, then `x = 4` | Grey: incomplete, the `-1` branch is missing but nothing written is false |

@@ -215,13 +215,23 @@ fn has_mixed_number(line: &str) -> bool {
     })
 }
 
-/// `x = ±4`, `x = 4, -4` and `x = 4, x = -4` written with `or`.
+/// `x = ±4`, `x = 4, -4`, `x = 4, x = -4` and `x = 4 x = -4` written with `or`.
 fn answers_listed(line: &str) -> Option<String> {
     let (name, answers) = line.split_once('=')?;
     let name = name.trim();
     if name.len() != 1 || !name.starts_with(|c: char| c.is_ascii_alphabetic()) || answers.contains(" or ") {
         return None;
     }
+    // Side by side: a new answer starts where the letter meets another `=`.
+    let mut spaced = String::new();
+    for (at, c) in answers.char_indices() {
+        let before = spaced.trim_end();
+        if name.starts_with(c) && answers[at + 1..].trim_start().starts_with('=') && before.ends_with(|c: char| !c.is_alphabetic() && c != ',') {
+            spaced.push(',');
+        }
+        spaced.push(c);
+    }
+    let answers = spaced;
     let mut depth = 0i32;
     if answers.chars().any(|c| {
         depth += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
@@ -276,6 +286,9 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
 /// or joining logarithms, and only adds roots `previous` cannot take. A
 /// written answer is never excused: `x = 1` claims that 1 works.
 fn only_adds(previous: &str, current: &str) -> bool {
+    let letter = sole_letter(&[previous, current]);
+    let plain = |line: &str| letter.map_or(line.to_string(), |letter| chains::substitute_var(line, letter, "x"));
+    let (previous, current) = (&*plain(previous), &*plain(current));
     let answer = |line: &str| {
         line.split(" or ").any(|piece| {
             split_exact_equality(piece).is_none_or(|(l, r)| {
@@ -294,10 +307,13 @@ fn only_adds(previous: &str, current: &str) -> bool {
         matches!((parse(l), parse(r)), (Ok(l), Ok(r)) if (l.names_x() || r.names_x()) && l != r)
     });
     guarded(previous)
-        && !guarded(current)
         && narrows(current)
         && !answer(current)
-        && exp_solve::check(current, previous).unwrap_or_else(|| solve_step(current, previous)) == Step::Unsupported(StepError::IncompleteSolutions)
+        && match exp_solve::check(current, previous).unwrap_or_else(|| solve_step(current, previous)) {
+            Step::Unsupported(StepError::IncompleteSolutions) => !guarded(current) || exp_solve::all_come_in(previous, current),
+            // With no root to keep, only the added ones can say how they came in.
+            _ => solve_step(previous, "x = x + 1") == Step::Right && exp_solve::all_come_in(previous, current),
+        }
 }
 
 fn solve_step(previous: &str, current: &str) -> Step {
@@ -342,6 +358,7 @@ fn solve_step(previous: &str, current: &str) -> Step {
                 None => counterexample,
             },
         },
+        Step::Unsupported(StepError::IncompleteSolutions | StepError::ExtraSolutions) => plain,
         Step::Unsupported(_) => step,
         Step::Right => Step::Right,
     }
@@ -810,8 +827,8 @@ pub(super) fn check_step_as_written(previous: &str, current: &str) -> Step {
 /// two readings are checked separately, so a stored line is never rewritten
 /// and no sign is ever invented. Both readings right is green; neither right
 /// but both proven wrong is red; anything else (one reading alone, or a
-/// reading the checker cannot decide) is grey. When the line names `x`, the
-/// union of the two readings is also judged as one solution set, so
+/// reading the checker cannot decide) is grey. When the line names one letter,
+/// the union of the two readings is also judged as one solution set, so
 /// `x = (5 ± sqrt(1))/2` can prove the complete roots `2` and `3` that a
 /// single reading leaves incomplete.
 fn check_plus_minus(previous: &str, current: &str) -> Step {
@@ -835,7 +852,7 @@ fn check_plus_minus(previous: &str, current: &str) -> Step {
         }
         _ => {}
     }
-    if previous.contains('x') || current.contains('x') {
+    if previous.contains('x') || current.contains('x') || sole_letter(&[previous, current]).is_some() {
         let branches = |line: &str| {
             if line.contains('±') {
                 format!("{} or {}", line.replace('±', "+"), line.replace('±', "-"))
@@ -846,6 +863,7 @@ fn check_plus_minus(previous: &str, current: &str) -> Step {
         match check_step_plain(&branches(previous), &branches(current)) {
             Step::Right => return Step::Right,
             Step::Wrong { counterexample } => return Step::Wrong { counterexample },
+            Step::Unsupported(StepError::ExtraSolutions) => return Step::Unsupported(StepError::ExtraSolutions),
             Step::Unsupported(_) => {}
         }
     }
