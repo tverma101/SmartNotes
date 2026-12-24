@@ -20,9 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.StandardCopyOption;
-import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 /** Pictures and PDFs, in and out of the notes folder. Not for the main thread. */
@@ -32,10 +30,8 @@ final class Files {
     private static final int LARGEST_PICTURE = 2000;
     /** Ids Rust sets aside for one PDF. */
     private static final int MOST_PAGES = 1000;
-    /** Caps on backup zip decompression so a crafted archive cannot fill storage. */
-    private static final long MAX_RESTORE_BYTES = 512L * 1024 * 1024;
-    private static final int MAX_RESTORE_ENTRIES = 10_000;
-    private static final Object RESTORE_LOCK = new Object();
+    /** Serializes backup/restore, including the render thread consuming staging. */
+    private static final Object BACKUP_LOCK = new Object();
 
     static final class PrintJob {
         final String name;
@@ -45,9 +41,6 @@ final class Files {
             this.pdf = pdf;
         }
     }
-
-    /** What a backup holds: the library, the notes, their pictures and their recordings. */
-    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
 
     static void picture(Context c, Uri from, long id) {
         picture(c, ImageDecoder.createSource(c.getContentResolver(), from), id);
@@ -245,53 +238,45 @@ final class Files {
 
     /** Every note in one zip file. */
     static void backup(Context c, Uri to) {
-        File[] all = c.getFilesDir().listFiles((d, n) -> KEPT.matcher(n).matches());
-        try (OutputStream out = c.getContentResolver().openOutputStream(to, "wt"); ZipOutputStream z = new ZipOutputStream(out)) {
-            if (all != null) {
+        synchronized (BACKUP_LOCK) {
+            File[] all = c.getFilesDir().listFiles((d, n) -> BackupArchive.kept(n));
+            try (OutputStream out = c.getContentResolver().openOutputStream(to, "wt");
+                    ZipOutputStream z = new ZipOutputStream(out)) {
+                if (all == null) throw new IOException("no notes folder");
                 for (File f : all) {
                     z.putNextEntry(new ZipEntry(f.getName()));
                     java.nio.file.Files.copy(f.toPath(), z);
                     z.closeEntry();
                 }
+                z.finish();
+            } catch (IOException | RuntimeException e) {
+                c.getMainExecutor().execute(() -> toast(c, "Couldn't make the backup"));
+                return;
             }
-            z.finish();
             c.getMainExecutor().execute(() -> toast(c, "Backed up"));
-        } catch (IOException | RuntimeException e) {
-            c.getMainExecutor().execute(() -> toast(c, "Couldn't make the backup"));
         }
     }
 
-    /** Unpacks a backup into a clean "restore" dir with byte and entry caps. Aborts cleanly on error. */
+    /** Validate the whole archive before handing staging to the render thread. */
     static void restore(Context c, Uri from) {
-        synchronized (RESTORE_LOCK) {
+        synchronized (BACKUP_LOCK) {
             File into = new File(c.getFilesDir(), "restore");
             ReaderDownload.deleteTree(into);
-            try (InputStream in = c.getContentResolver().openInputStream(from)) {
-                if (in == null) throw new IOException("no input stream");
-                try (ZipInputStream z = new ZipInputStream(in)) {
-                    if (!into.mkdirs() && !into.isDirectory()) throw new IOException("no restore dir");
-                    long totalBytes = 0;
-                    int entries = 0;
-                    byte[] buf = new byte[1 << 16];
-                    for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                        if (++entries > MAX_RESTORE_ENTRIES) throw new IOException("too many backup entries");
-                        if (e.isDirectory() || !KEPT.matcher(e.getName()).matches()) continue;
-                        File dst = new File(into, e.getName());
-                        try (OutputStream out = new FileOutputStream(dst)) {
-                            for (int n; (n = z.read(buf)) > 0; ) {
-                                totalBytes += n;
-                                if (totalBytes > MAX_RESTORE_BYTES) throw new IOException("backup too large");
-                                out.write(buf, 0, n);
-                            }
-                        }
-                    }
+            try {
+                // Never reuse a partly removed staging directory.
+                if (!into.mkdir()) throw new IOException("no clean restore dir");
+                try (InputStream in = c.getContentResolver().openInputStream(from)) {
+                    if (in == null) throw new IOException("no input stream");
+                    BackupArchive.unpack(in, into);
                 }
+                // This waits on the worker, not the UI thread. No second restore
+                // or backup may touch the files while core is consuming them.
+                if (!Pad.restored()) throw new IOException("notes unavailable");
             } catch (IOException | RuntimeException e) {
-                ReaderDownload.deleteTree(into);
                 c.getMainExecutor().execute(() -> toast(c, "Couldn't read that backup"));
-                return;
+            } finally {
+                ReaderDownload.deleteTree(into);
             }
-            Pad.done(Pad.RESTORE, 0, 0);
         }
     }
 
