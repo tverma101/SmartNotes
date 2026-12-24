@@ -1598,7 +1598,7 @@ impl Walk {
                         / 100.0;
                 (t.clone(), adv)
             }
-            None => (String::new(), 0.0),
+            None => (unread(bytes.len(), font), 0.0),
         };
         self.record(text, ts, ctm, advance, decoded.is_some(), origin);
         if decoded.is_some() {
@@ -1675,7 +1675,8 @@ impl Walk {
             }
         }
         if !ok {
-            self.record(String::new(), ts, ctm, 0.0, false, origin);
+            let bytes = items.iter().map(|item| if let Operand::Str(bytes) = item { bytes.len() } else { 0 }).sum();
+            self.record(unread(bytes, font), ts, ctm, 0.0, false, origin);
             return;
         }
         self.record(text, ts, ctm, advance, true, origin);
@@ -1683,9 +1684,23 @@ impl Walk {
     }
 }
 
+/// Stands for glyphs that cannot be read: how many there are, up to a few.
+fn unread(bytes: usize, font: Option<&Font>) -> String {
+    "\u{fffd}".repeat((bytes / font.map_or(1, |f| f.code_len.max(1))).min(MOST_SIGNS + 1))
+}
+
 /// How far above a row, in type sizes, a sign may start and still hang into
 /// it: a root or a sum is set from its top. Ordinary lines are further apart.
 const HANGING: f32 = 1.1;
+/// The same for the tall signs of a displayed formula, an integral or a big
+/// bracket. A line of text may stand this close, so only a sign on its own
+/// ([`signs`]) counts.
+const TALL: f32 = 1.5;
+/// Glyphs in one group of signs, such as a triple integral.
+const MOST_SIGNS: usize = 3;
+/// How far right of a tall sign, in type sizes, what it governs may start:
+/// its limits come in between.
+const LIMITS: f32 = 3.5;
 
 /// Whether a show holds only marks that mean the same small, raised or on the
 /// line: blanks, bullets, sentence punctuation, primes and degrees.
@@ -1724,10 +1739,39 @@ fn touches(p: &Show, y: f32, size: f32, x0: f32, x1: f32) -> bool {
     near && p.x < x1 + 0.5 * size && end + 0.5 * size > x0
 }
 
+/// The shows that are a sign or two with nothing else on their baseline, as a
+/// line of text or a bullet would have. `shows` runs from the top down.
+fn signs<'a>(shows: &[&'a Show]) -> Vec<&'a Show> {
+    let sign = |s: &Show| !s.verified || s.text.trim().chars().all(|c| "∑∏∫∬∭∮".contains(c));
+    let alone = |p: &Show| {
+        let start = shows.partition_point(|s| s.y > p.y + 0.1 * p.size);
+        let beside = shows[start..].iter().take_while(|s| s.y >= p.y - 0.1 * p.size);
+        let mut glyphs = 0;
+        for s in beside.filter(|s| s.x < p.x + LIMITS * p.size && s.x1 > p.x - LIMITS * p.size) {
+            glyphs += s.text.trim().chars().count();
+            if !sign(s) || glyphs > MOST_SIGNS {
+                return false;
+            }
+        }
+        glyphs > 0
+    };
+    shows.iter().copied().filter(|p| sign(p) && alone(p)).collect()
+}
+
+/// Whether sign `p` hangs into the row of `parts` at `y`: it starts in the
+/// open, before the row or in a gap in it, where a line of text above would
+/// run over the row's own characters.
+fn hangs_into(p: &Show, y: f32, size: f32, parts: &[&Show]) -> bool {
+    let em = size.max(p.size);
+    (0.5 * size..=TALL * em).contains(&(p.y - y))
+        && parts.iter().all(|part| p.x < part.x - 0.3 * em || p.x >= part.x1 - 0.1 * em)
+        && parts.iter().any(|part| p.x > part.x - LIMITS * em && p.x < part.x1 + 0.5 * em)
+}
+
 /// Groups verified shows into rows. A row is dropped when its shows
 /// overlap, when a column-like gap splits it, or when it is not plain
-/// running text ([`baseline`], [`touches`]): in each case the exact printed
-/// row cannot be proven.
+/// running text ([`baseline`], [`touches`], [`hangs_into`]): in each case the
+/// exact printed row cannot be proven.
 fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
     struct Line {
         y: f32,
@@ -1788,6 +1832,7 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
     let mut others: Vec<&Show> = shows.iter().filter(|s| !s.verified || !is_mark(&s.text)).collect();
     others.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
     let max_size = others.iter().fold(0.0f32, |m, p| m.max(p.size));
+    let signs = signs(&others);
     // Two rows on one baseline, far apart in x, are columns: neither
     // row's place in the reading order can be proven, so both drop.
     let mut column_bad = vec![false; lines.len()];
@@ -1839,7 +1884,7 @@ fn assemble(shows: &[Show]) -> Vec<ExtractedSpan> {
         let crowded = others[start..].iter().take_while(|p| p.y >= y - far).any(|p| {
             touches(p, y, line.size, line.x0, line.x1) && !parts.iter().any(|part| std::ptr::eq(*part, *p))
         });
-        if crowded {
+        if crowded || signs.iter().any(|p| hangs_into(p, y, line.size, &parts)) {
             continue;
         }
         let mut text = String::new();
@@ -2012,6 +2057,28 @@ mod tests {
             ("/F1 10 Tf 72 700 Td (f) Tj /F1 7 Tf 5 3.6 Td (') Tj /F1 10 Tf 3 -3.6 Td (= 5) Tj 15 1 Td (,) Tj", &["f'= 5,"]),
         ] {
             assert_eq!(rows(&format!("BT {content} ET")), want);
+        }
+    }
+
+    /// The integral of a displayed formula starts further above its row than
+    /// the next line of text would, and what it governs says less without it.
+    #[test]
+    fn a_tall_sign_belongs_to_the_row_it_stands_in() {
+        for (what, content) in [
+            ("0 to 2 of x dx = 2", "/F1 10 Tf 72 713.6 Td <01> Tj /F1 7 Tf 10 -2.5 Td (2) Tj -4.4 -20 Td (0) Tj /F1 10 Tf 10.5 8.9 Td (x dx = 2) Tj"),
+            ("-1/2 to 1/2 of x dx = 0", "/F1 10 Tf 72 713.6 Td [<01>] TJ /F1 7 Tf 10 -2.5 Td (1/2) Tj -4.4 -20 Td (-1/2) Tj /F1 10 Tf 18 8.9 Td (x dx = 0) Tj"),
+            ("double, in A = 2 of x dx dx", "/F1 10 Tf 72 700 Td (A = 2) Tj 28 13.6 Td [<01> 200 <01>] TJ 16 -13.6 Td (x dx dx) Tj"),
+        ] {
+            let rows = rows(&format!("BT {content} ET"));
+            assert!(!rows.iter().any(|row| row.contains("dx") || row.contains('=')), "{what}: {rows:?}");
+        }
+        for (what, content) in [
+            ("a line", "/F1 10 Tf 72 712 Td <010203040506> Tj 15 -12 Td (x = 5) Tj"),
+            ("a line set glyph by glyph", "/F1 10 Tf 72 712 Td <01> Tj 5 0 Td <02> Tj 5 0 Td <03> Tj 5 0 Td <04> Tj 0 -12 Td (x = 5) Tj"),
+            ("a sign over the row's own text", "/F1 10 Tf 82 712 Td <01> Tj -10 -12 Td (x = 5) Tj"),
+            ("a bullet, beside its own text", "/F1 10 Tf 72 712 Td <01> Tj 10 0 Td (Solve) Tj 0 -12 Td (x = 5) Tj"),
+        ] {
+            assert!(rows(&format!("BT {content} ET")).contains(&"x = 5".to_string()), "{what}");
         }
     }
 
