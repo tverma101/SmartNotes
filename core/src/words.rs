@@ -1034,7 +1034,14 @@ pub fn answer(s: &str) -> Option<String> {
     // "1. 5+5 =" is item 1, not a sum starting with 1.5. Anywhere else, a
     // point with a blank after it could end one number or be inside one.
     let s = s.trim();
-    let s = &s[crate::live::number_prefix(s).unwrap_or(0)..];
+    let number = crate::live::number_prefix(s).unwrap_or(0);
+    // Nobody numbers an item 0, and "5. - 3 =" may be an item or 5 - 3.
+    let lone = |c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace();
+    let signed = s[number..].trim_end_matches('=').trim_start_matches(['-', '−', '+']);
+    if number > 0 && (s.starts_with('0') || signed.chars().all(lone)) {
+        return None;
+    }
+    let s = &s[number..];
     if s.rsplit('=').nth(1)?.trim_end().contains(". ") {
         return None;
     }
@@ -1763,7 +1770,7 @@ mod tests {
         ] {
             assert_eq!(answer(sum).as_deref(), Some(comes_to), "{sum}");
         }
-        for unsure in ["1. 5=", "104. 5+5=", "2+3. 5=", "1. 2. 5+5="] {
+        for unsure in ["1. 5=", "104. 5+5=", "2+3. 5=", "1. 2. 5+5=", "5. - 3 =", "0. 5+1="] {
             assert_eq!(answer(unsure), None, "{unsure}");
         }
     }
