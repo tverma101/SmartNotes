@@ -2644,6 +2644,20 @@ fn the_question_panel_never_turns_to_another_question() {
     d.wait(0.5);
     assert_eq!(d.app.shown_question_panel(), None);
     assert_eq!(d.app.place(Hit::QuestionRoom(0)), None, "nor is another question in focus");
+
+    // Swapped pages with a box at the same spot trade the number itself.
+    d.app.tap(Hit::PageUp(1));
+    d.app.look_at(Some(0));
+    d.wait(0.5);
+    d.press(Hit::QuestionPanel(0));
+    // Writing in it, and taking that back, is no page change.
+    draw_line(&mut d, 180.0);
+    d.app.undo();
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    d.app.undo();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert_eq!(d.app.place(Hit::QuestionRoom(0)), None);
 }
 
 #[test]

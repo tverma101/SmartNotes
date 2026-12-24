@@ -4728,7 +4728,15 @@ impl App {
             };
             (mark, frame, corrections, touches_typing)
         };
-        let places = |app: &App| [app.shown_question_panel(), app.focus].map(|q| app.note()?.box_place(q?));
+        let pages = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() }).is_some_and(|u| matches!(u, Undo::All(_)));
+        let places = |app: &App| {
+            [app.shown_question_panel(), app.focus].map(|q| {
+                let (n, q) = (app.note()?, q?);
+                // Only a step that may move pages compares what a box holds:
+                // any other can change the writing of the same box.
+                Some((n.box_place(q)?, if pages { n.box_holds(q) } else { None }))
+            })
+        };
         let before = places(self);
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
