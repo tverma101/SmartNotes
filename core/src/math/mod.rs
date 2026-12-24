@@ -152,8 +152,8 @@ pub use self::relation::{
 pub(crate) use self::chains::{names_var, substitute_var};
 pub use self::chains::{
     carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
-    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,
-    is_substitution_line, same_letters, value_of, ChainContext, ChainValue, ChainVerdict,
+    fills_in, is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,
+    is_side_note, is_substitution_line, same_letters, value_of, ChainContext, ChainValue, ChainVerdict,
 };
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::expected::proved_correction;

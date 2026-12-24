@@ -262,6 +262,27 @@ fn a_continuation_without_a_question_stays_grey() {
 }
 
 #[test]
+fn notes_beside_a_question_leave_it_open() {
+    for (page, want) in [
+        (&["int sin(x)^2 dx", "sin(x)^2 = (1-cos(2x))/2", "= int (1-cos(2x))/2 dx"][..], "??+"),
+        (&["d/dx (sin(x)/x)", "u = sin(x)", "v = x", "u' = cos(x)", "v' = 1", "= (x cos(x)-sin(x))/x^2"], "???+++"),
+        (&["int x sqrt(x+1) dx", "u = x+1", "x = u-1", "= int (u-1) sqrt(u) du"], "???+"),
+        (&["int x sqrt(x+1) dx", "u = x+1", "x = u-1", "= int (u+1) sqrt(u) du"], "???x"),
+        (&["int x e^x dx", "int e^x dx = e^x", "= x e^x - int e^x dx"], "??+"),
+        // A note's own value answers nothing, and neither does a wrong one.
+        (&["int x(x+1) dx", "x(x+1) = x^2+x", "= x^2+x"], "???"),
+        (&["d/dx (x^2 sin(x))", "u = x^2", "v = sin(x)", "u' = 2x", "v' = cos(x)", "= cos(x)"], "???++?"),
+        (&["int (x+1)(x+4) dx", "(x+1)(x+4) = x^2+7x+4", "= int x^2+5x+4 dx"], "??+"),
+        // A value put into the formula above it.
+        (&["y = 2x+1", "x = 3", "= 2(3)+1", "= 7"], "????"),
+        (&["10 = 4x", "x = 10/4", "= 5/2"], "?++"),
+        (&["10 = 4x", "x = 10/4", "= 5/3"], "?+x"),
+    ] {
+        assert_eq!(marks(page), want, "{page:?}");
+    }
+}
+
+#[test]
 fn chain_verdicts_list_the_lines_they_depend_on() {
     let (_, deps) = check_with_deps(&["d/dx (x^2 + 3x)", "= 2x + 4"]);
     assert_eq!(deps[1], Some(vec![0]));

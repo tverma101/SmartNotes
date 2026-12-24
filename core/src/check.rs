@@ -25,8 +25,8 @@ use crate::math::{
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
     StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, MAX_LINE_BYTES,
-    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
-    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, same_letters, value_of,
+    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step, fills_in,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, is_side_note, same_letters, value_of,
     ChainContext,
     ChainValue, ChainVerdict,
 };
@@ -510,6 +510,9 @@ fn check_exact_with_deps(
     // page itself establishes.
     let subscript_scope = crate::math::SubscriptScope::new(lines);
     let mut implicit = ImplicitRun::default();
+    // The functions once a name on the page is used again for another one.
+    let mut next_scope: Option<FunctionScope> = None;
+    let mut function_lines = implicit_scope.function_view(lines);
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
@@ -599,6 +602,10 @@ fn check_exact_with_deps(
             (last_proven, root, broken, claimed, squared, mean_value) = (None, None, false, false, None, None);
             system_premises.clear();
         }
+        if next_scope.as_ref().unwrap_or(&function_scope).starts_over(i, &mut function_lines) {
+            next_scope = Some(FunctionScope::new(&function_lines));
+        }
+        let function_scope = next_scope.as_ref().unwrap_or(&function_scope);
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
         // the exception in one respect only: a `data` declaration, a valid
@@ -630,7 +637,20 @@ fn check_exact_with_deps(
         // An equation with a logarithm is this page's algebra when it has only
         // the one unknown, and so is the answer it solves to.
         let solving = crate::math::solves_alone(line) || last_proven.is_some_and(|last| !broken && crate::math::solves(lines[last], line));
-        if !solving && !partial_page && implicit_scope.owns(i) {
+        // Below notes on the side (`v' = cos(x)`, `sin(x)^2 = ...`), `= ...`
+        // still answers the question they are for. Until that has an answer,
+        // a line that does not visibly give one says nothing of the note's
+        // value either.
+        let noted = is_chain_continuation(line)
+            && chain_question.is_some_and(|question| {
+                let asks = value_of(lines[question]).is_some() || is_chain_claim(lines[question]);
+                asks && (chain_tail + 1..i).all(|at| {
+                    let judged = !matches!(states[at], LineState::Premise | LineState::Unsupported(_));
+                    judged || chain_ctx.is_context_line(lines[at]) || is_side_note(lines[question], lines[at])
+                })
+            });
+        let unanswered = noted && !matches!(chain_last, Some(ChainValue::Expr(_)));
+        if !solving && !partial_page && !unanswered && implicit_scope.owns(i) {
             if implicit_scope.starts(i) {
                 implicit = ImplicitRun::default();
             }
@@ -642,7 +662,7 @@ fn check_exact_with_deps(
             if let Some((state, used)) = implicit.judge(&implicit_scope, i) {
                 bounded = None;
                 bounded_root = None;
-                chain_question = None;
+                chain_question = chain_question.filter(|&at| is_side_note(lines[at], line));
                 last_proven = None;
                 root = None;
                 system_premises.clear();
@@ -772,14 +792,23 @@ fn check_exact_with_deps(
         if is_chain_continuation(line) && !function_scope.claims_limit_continuation(i) {
             bounded = None;
             bounded_root = None;
-            let spliced = (chain_tail + 1..i).all(|between| {
+            let mut spliced = (chain_tail + 1..i).all(|between| {
                 chain_ctx.is_context_line(lines[between])
                     || stats_scope.is_declaration(between)
                     || triangle_scope.is_given_line(between)
                     || (discrete_scope.is_definition(between)
                         && discrete_scope.definition_error(between).is_none())
+                    || chain_ctx.undoes_substitution(lines[between])
             });
             let rest = line.trim().strip_prefix('=').unwrap_or("");
+            if !spliced && noted {
+                let (question, last) = (chain_value.as_ref().unwrap(), chain_last.as_ref().unwrap());
+                spliced = matches!(continuation_claim(question, last, rest, &chain_ctx).0, ChainVerdict::Right | ChainVerdict::DomainOnly(_));
+                if !spliced && unanswered {
+                    states.push(LineState::Unsupported(StepError::NoContext));
+                    continue;
+                }
+            }
             // With no run going, the right side of the line above starts one:
             // its own verdict stands, and this line says that side again.
             if !(chain_question.is_some() && spliced) {
@@ -788,7 +817,7 @@ fn check_exact_with_deps(
                 let holds = |at: usize| {
                     !matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
                 };
-                if let Some((at, value)) = above.filter(|&at| holds(at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
+                if let Some((at, value)) = above.filter(|&at| holds(at) && !fills_in(lines, at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
                     if same_letters(&value, rest) {
                         chain_question = Some(at);
                         chain_value = Some(value.clone());
@@ -2015,7 +2044,7 @@ fn check_exact_with_deps(
                             chain_root = None;
                             chain_tail = i;
                         }
-                        None => chain_question = None,
+                        None => chain_question = chain_question.filter(|&at| is_side_note(lines[at], line)),
                     }
                     // A linear equation first line may be the first equation
                     // of a consecutive-line system; later lines decide.
@@ -2046,6 +2075,19 @@ fn check_exact_with_deps(
                     broken = true;
                 }
             }
+            continue;
+        }
+        // A line about a function on the page starts its own work too: where
+        // it is nought, once a critical point of it has been found.
+        if !partial_page && function_scope.asks_for_zero(i) && !last_proven.is_some_and(|last| matches!(cached_step(&mut cache, lines[last], line), Step::Right)) {
+            states.push(LineState::Premise);
+            (last_proven, root, broken) = (Some(i), None, false);
+            system_premises.clear();
+            continue;
+        }
+        if last_proven.is_some_and(|last| function_scope.turns_away(last, i) && matches!(cached_step(&mut cache, lines[last], line), Step::Right)) {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            (last_proven, root, broken) = (None, None, true);
             continue;
         }
         // A curve that cannot be compared with the work above starts its own:

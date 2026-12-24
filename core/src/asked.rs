@@ -40,7 +40,7 @@ fn equation(line: &str, above: &[&str]) -> Option<String> {
     if right.is_empty() || right.contains(['=', '≈', '<', '>', '≤', '≥', ',', '±']) || right.contains(" or ") {
         return None;
     }
-    let scope = FunctionScope::new(above);
+    let scope = FunctionScope::latest(above);
     let param = scope.letter_of(name)?;
     // `f'(x) = 3` has its own reading, beside the derivative it may state.
     if order > 0 && letter == param {
@@ -75,7 +75,7 @@ fn equation(line: &str, above: &[&str]) -> Option<String> {
 /// `f'(x) = 4` where nothing above has the derivative. It says the slope is
 /// 4 everywhere, unless the line under it starts solving for where.
 fn set(line: &str, next: &str, above: &[&str]) -> Option<String> {
-    let (equation, _) = slope(line, &FunctionScope::new(above))?;
+    let (equation, _) = slope(line, &FunctionScope::latest(above))?;
     (check_step(&equation, next) == Step::Right).then_some(equation)
 }
 

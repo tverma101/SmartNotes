@@ -294,6 +294,66 @@ fn second_statements_are_rewritings_or_equations() {
     );
 }
 
+/// `+` proven, `x` wrong or carried, `?` anything that claims nothing, the
+/// same in a box and in a typed one.
+fn marks(page: &[&str]) -> String {
+    let mark = |state: &LineState| match state {
+        LineState::Wrong { .. } | LineState::Carried { .. } => 'x',
+        state if is_proved(state) => '+',
+        _ => '?',
+    };
+    let boxed: String = states(page).iter().map(mark).collect();
+    let typed: String = checks(&page.join("\n")).iter().map(|state| state.as_ref().map_or('?', mark)).collect();
+    assert_eq!(boxed, typed, "{page:?}");
+    boxed
+}
+
+#[test]
+fn a_line_under_a_differentiated_curve_can_be_its_tangent() {
+    let page = |last| ["y = x^2", "y' = 2x", "x = 3", "y' = 6", "y = 9", "y - 9 = 6(x-3)", last];
+    assert_eq!(marks(&page("y = 6x - 9")), "?+?++?+");
+    assert_eq!(marks(&page("y = 6x - 8")), "?+?++?x");
+    assert_eq!(marks(&["y = x^2", "y' = 2x", "y'(3) = 6", "y = 6x - 9", "y'(1) = 2", "y = 2x - 1"]), "?+++++");
+    assert_eq!(marks(&["y = x^2", "y' = 2x", "y'(3) = 6", "y = 6x + 9"]), "?++x");
+    // The normal, or another line altogether, is left open.
+    assert_eq!(marks(&["y = x^2", "y' = 2x", "y'(3) = 6", "y = -x/6 + 19/2"]), "?++?");
+    assert_eq!(marks(&["y = x^2", "y' = 2x", "x = 3", "y' = 6", "y = x + 2"]), "?+?+?");
+    // The curve written again is still that.
+    assert_eq!(marks(&["y = (x+1)^2", "y' = 2x + 2", "y = x^2 + 2x + 2"]), "?+x");
+}
+
+#[test]
+fn the_next_function_can_use_the_same_name() {
+    assert_eq!(marks(&["y = 3x^2", "y' = 6x", "y = 5x^3", "y' = 15x^2", "y = x^4", "y' = 4x^3"]), "?+?+?+");
+    assert_eq!(marks(&["y = 3x^2", "y' = 6x", "y = 5x^3", "y' = 15x^3"]), "?+?x");
+    assert_eq!(marks(&["f(x) = 3x^2", "f'(x) = 6x", "f(x) = 5x^3", "f'(x) = 15x^2", "f(2) = 40", "f(2) = 12"]), "?+?++x");
+    // A derivative that still fits the first one speaks of that.
+    assert_eq!(marks(&["f(x) = x(x-2)", "f'(x) = 2x - 2", "f(x) = x^2 - 3x", "f'(x) = 2x - 2"]), "?+x+");
+}
+
+#[test]
+fn a_new_equation_does_not_follow_from_the_last_answer() {
+    let page = |asked, answer| ["f(x) = x^3 - 3x", "f'(x) = 3x^2 - 3", "3x^2 - 3 = 0", "x = 1 or x = -1", "f''(x) = 6x", asked, answer];
+    assert_eq!(marks(&page("6x = 0", "x = 0")), "?++++++");
+    assert_eq!(marks(&page("0 = 6x", "x = 0")), "?++++++");
+    assert_eq!(marks(&page("6x = 0", "x = 1")), "?+++++x");
+    let page = |asked| ["f(x) = x^2 - 4x + 3", "f'(x) = 2x - 4", "2x - 4 = 0", "x = 2", "f(2) = -1", asked, "x = 1 or x = 3"];
+    assert_eq!(marks(&page("x^2 - 4x + 3 = 0")), "?++++?+");
+    // `x = 2` solves this one too, but it is not the function's.
+    assert_eq!(marks(&page("x^2 - 4x + 4 = 0")), "?++++??");
+    assert_eq!(marks(&page("x^2 - 4x + 5 = 0")), "?++++xx");
+}
+
+#[test]
+fn a_second_derivative_is_not_taken_for_the_first() {
+    assert_eq!(marks(&["f''(x) = 6x", "f'(0) = 1", "f(0) = 2", "f'(x) = 3x^2 + 1", "f(x) = x^3 + x + 2"]), "???++");
+    assert_eq!(marks(&["f''(x) = 6x", "f'(0) = 1", "f(0) = 2", "f'(x) = 3x^2 + 2", "f(x) = x^3 + 2x + 2"]), "???xx");
+    assert_eq!(marks(&["f''(x) = 6x", "f'(0) = 1", "f(0) = 2", "f'(x) = 3x^2 + 1", "f(x) = x^3 + x + 3"]), "???+x");
+    assert_eq!(marks(&["f''(x) = 6x", "f'(x) = 6x"]), "?x");
+    // Nothing fixes the constant yet.
+    assert_eq!(marks(&["f''(x) = 6x", "f'(x) = 3x^2 + 1"]), "??");
+}
+
 #[test]
 fn hostile_lines_stay_grey_without_hanging() {
     let deep = format!("f(x) = {}x{}", "(".repeat(400), ")".repeat(400));
