@@ -728,13 +728,16 @@ fn check_exact_with_deps(
             // This lane runs before the function-page lane: when it can
             // decide a step it agrees with that lane, and when it
             // cannot it returns nothing and the page lane decides.
-            // The page's own wrong lines are stepped over: the next line is
-            // compared with the last one that holds.
+            // The page's own wrong and open lines are stepped over: the next
+            // line is compared with the last one that holds.
             let page_prev = limit_page_prev.filter(|&prev_at| {
                 (prev_at + 1..i).all(|idx| {
                     chain_ctx.is_context_line(lines[idx])
                         || lines[idx].trim_start().starts_with('=')
-                            && matches!(states[idx], LineState::Wrong { .. } | LineState::Carried { .. })
+                            && matches!(
+                                states[idx],
+                                LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(StepError::UnsupportedLimit)
+                            )
                 })
             });
             if let Some(prev_at) = page_prev {
@@ -751,6 +754,8 @@ fn check_exact_with_deps(
                             LineState::Proven
                         });
                         limit_page_prev = Some(i);
+                    } else if step.counterexample.is_none() {
+                        states.push(LineState::Unsupported(StepError::UnsupportedLimit));
                     } else {
                         deps[i] = Some(std::iter::once(prev_at).chain(page_root.filter(|&at| at != prev_at)).collect());
                         let counterexample = step

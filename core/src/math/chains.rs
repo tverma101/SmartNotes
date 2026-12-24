@@ -2658,8 +2658,14 @@ fn prove_equal(
             ChainValue::Limit { text: a_text, .. },
             ChainValue::Limit { text: b_text, .. },
         ) if unit(left_coeff) && unit(right_coeff) => {
+            let step = super::limit_page_step(a_text, b_text);
             match (known_limit_value(a_text), known_limit_value(b_text)) {
-                (Some(ka), Some(kb)) if !ka.is_symbolic() && !kb.is_symbolic() => compare_known(&ka, &kb),
+                (Some(ka), Some(kb)) if !ka.is_symbolic() && !kb.is_symbolic() => match compare_known(&ka, &kb) {
+                    // One value, but not by a step that leads there.
+                    Link::Right if step.is_some_and(|step| !step.holds) => return Link::Grey,
+                    link => link,
+                },
+                _ if step.as_ref().is_some_and(|step| !step.holds && step.counterexample.is_none()) => return Link::Grey,
                 _ => free_limit_link(a_text, b_text),
             }
         }

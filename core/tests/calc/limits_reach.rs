@@ -429,6 +429,27 @@ fn limit_pages_go_on_from_the_last_right_line() {
         (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} (6x)/(2x)", "= 3"], "PGG"),
         (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} x^2/(3x^2)", "= 3"], "PRG"),
         (&["lim_{x->inf} 1/x", "= lim_{t->0+} t", "= 0"], "PGG"),
+        // The rule twice, or `h` for `x - 2`.
+        (&["lim_{x->1} (x^3-3x+2)/(x^2-2x+1)", "= lim_{x->1} (3x^2-3)/(2x-2)", "= lim_{x->1} 6x/2", "= 3"], "PGGG"),
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{h->0} (4+h)", "= 4"], "PGG"),
+        // A slip that leaves the limit alone is still a slip.
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6h+h^2)/h", "= lim_{h->0} (6+h)", "= 6"], "PGGG"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6h+2h^2)/h", "= lim_{h->0} (6+3h)", "= 6"], "PRCG"),
+        (&["lim_{h->0} ((2+h)^3-8)/h", "= lim_{h->0} (12h+3h^2+h^3)/h", "= 12"], "PRG"),
+        (&["lim_{x->0} (x^3+5x^2+3x)/x", "= lim_{x->0} (x^2-5x+3)", "= 3"], "PRG"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6+h)", "= lim_{h->0} (6-h)", "= 6"], "PGRG"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6h+h^2)/h", "= lim_{h->0} (6+2h)", "= 6"], "PG-G"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} 2(3+h)/1", "= 6"], "PGG"),
+        (&["lim_{h->0} (6h+h^2)/h", "= lim_{h->0} (6+2h)/1", "= 6"], "PGG"),
+        (&["lim_{x->inf} 3x/(3x+2)", "= lim_{x->inf} (3x+2)/(3x+2)", "= 1"], "P-G"),
+        (&["lim_{h->0} ((3+h)^2-9)/h = lim_{h->0} (6+h) = 6"], "G"),
+        (&["lim_{h->0} ((3+h)^2-9)/h = lim_{h->0} (6h+2h^2)/h = 6"], "-"),
+        (&["lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2xh+h^2)/h = lim_{h->0} (2x+2h) = 2x"], "-"),
+        // A factor let go to its value early, or terms dropped: left open.
+        (&["lim_{x->0} (x^2+x)(x+2)/x", "= lim_{x->0} (x^2+x)*2/x", "= 2"], "P-G"),
+        (&["lim_{x->0} (x^3+5x^2+3x)/x", "= lim_{x->0} (5x+3)", "= 3"], "P-G"),
+        (&["lim_{x->0+} x ln(x)", "= lim_{x->1+} ln(x)/(1/x)", "= 0"], "P-G"),
+        (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} (3x^2+2)/(x^2-5)", "= 3"], "P-G"),
         // The next exercise starts clean: its own slip is its own.
         (&["lim_{x->1} (x^2-1)/(x-1) = 3", "lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} (x+2)", "= 5"], "RPGR"),
     ] {

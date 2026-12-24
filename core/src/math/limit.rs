@@ -2059,9 +2059,10 @@ fn oscillation_limit(
 
 /// One step of a limit page: a continuation line after a limit line.
 /// The step holds when the bodies are the same rational function of
-/// the approach letter or have the same limit (for a following limit),
-/// or when the following value is the body's limit (for a following
-/// plain answer).
+/// the approach letter or a known rule leads from one to the other (for a
+/// following limit), or when the following value is the body's limit (for
+/// a following plain answer). One that does not hold and has no
+/// counterexample is open: the limits agree, but by no rule known here.
 pub(crate) struct LimitPageStep {
     pub holds: bool,
     pub counterexample: Option<Counterexample>,
@@ -2159,20 +2160,25 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
                 prev_point,
             )
         };
+        let mut open = false;
         let wrong = match free {
             Some(free) => {
-                let park = |body: &str, variable: char| -> Option<BiRat> {
-                    let parked = park_letter(body.trim(), free);
-                    let expr = parse_var(&parked, variable).ok()?;
-                    BiRat::from_expr(&expr)
-                };
-                let (left, right) = (park(&prev_body, variable)?, park(&rest_body, rest_variable)?);
-                match free_letter_step((&left, prev_point), (&right, rest_point), same_point)? {
+                let park = |body: &str, variable: char| parse_var(&park_letter(body.trim(), free), variable).ok();
+                let body = park(&prev_body, variable)?;
+                let below = park(&rest_body, rest_variable)?;
+                let (left, right) = (BiRat::from_expr(&body)?, BiRat::from_expr(&below)?);
+                let cancels = |at: Rational| set_to_cancel(&body, |part| BiRat::from_expr(part).is_some_and(|part| pi_is_zero(&bi_eval(&part.num, at))));
+                let factored = matches!(prev_point, LimitPoint::Finite(at) if cancels(at)) && !matches!(below, Expr::Div(..));
+                match free_letter_step((&left, prev_point), (&right, rest_point), same_point, factored)? {
                     FreeStep::SameBody => None,
                     // A written `pi` is read as the parked letter too, so with
                     // one in it only the same body is sure.
                     FreeStep::SameLimit if prev_body.contains("pi") || rest_body.contains("pi") => return None,
                     FreeStep::SameLimit => None,
+                    FreeStep::Open => {
+                        open = true;
+                        None
+                    }
                     FreeStep::OtherBody => Some(bodies()),
                     FreeStep::OtherLimit(left, right) => {
                         let shown = |(num, den)| render_pi_rational(&num, &den, free);
@@ -2180,25 +2186,46 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
                     }
                 }
             }
-            None if !same_point || rest_variable != variable => {
-                (!limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?).then(bodies)
-            }
             None => {
-                // No free letter: the bodies must agree as rational
-                // functions in the approach letter alone, or have the same
-                // limit, as a L'Hôpital step or the leading terms do.
-                let a = parse_var(prev_body.trim(), variable).ok()?;
-                let b = parse_var(rest_body.trim(), variable).ok()?;
-                match (
-                    RationalFunction::from_expr(&a),
-                    RationalFunction::from_expr(&b),
-                ) {
-                    (Ok(fa), Ok(fb)) => {
-                        let holds = rational_functions_equal_pub(&fa, &fb)
-                            || limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body))?;
-                        (!holds).then(bodies)
+                // No free letter: the bodies are held against each other in
+                // the one letter, `t` as `x - 2` when `t -> 0` for `x -> 2`.
+                let agree = || limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body));
+                let same_letter = same_point && rest_variable == variable;
+                let body = parse_var(prev_body.trim(), variable).ok()?;
+                let above = RationalFunction::from_expr(&body);
+                let below = parse_var(rest_body.trim(), rest_variable).ok()?;
+                let below = match (prev_point, rest_point) {
+                    (LimitPoint::Finite(from), LimitPoint::Finite(to)) if from != to => {
+                        let shift = Expr::Number(to.minus(from)?);
+                        subst_x(&below, &Expr::Add(Box::new(Expr::X), Box::new(shift)))
                     }
-                    _ => return None,
+                    _ => below,
+                };
+                let infinite = [prev_point, rest_point].iter().filter(|point| !matches!(point, LimitPoint::Finite(_))).count();
+                match (above, RationalFunction::from_expr(&below)) {
+                    (Ok(above), Ok(below)) if rational_functions_equal_pub(&above, &below) && infinite != 1 => None,
+                    (Ok(above), Ok(written)) if infinite != 1 => {
+                        if !agree()? {
+                            Some(bodies())
+                        } else {
+                            let cancels = |at: Rational| {
+                                set_to_cancel(&body, |part| matches!(RationalFunction::from_expr(part), Ok(part) if part.numerator.evaluate(at) == Some(Rational::ZERO)))
+                            };
+                            // Slopes written as a fraction, `(6+2h)/1`, are the rule.
+                            let factored = matches!(prev_point, LimitPoint::Finite(at) if cancels(at)) && !matches!(below, Expr::Div(..));
+                            match limit_rule(&above, &written, prev_point, factored) {
+                                Some(false) if same_letter => Some(bodies()),
+                                Some(true) => None,
+                                _ if !below.names_x() => None,
+                                _ => {
+                                    open = true;
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    _ if same_letter => return None,
+                    _ => (!agree()?).then(bodies),
                 }
             }
         };
@@ -2223,8 +2250,11 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
                 });
             }
         }
+        // The same letter on its way to another point is a slip more often
+        // than a substitution.
+        let moved = rest_variable == variable && !same_point;
         return Some(LimitPageStep {
-            holds: true,
+            holds: !open && !moved,
             counterexample: None,
         });
     }
@@ -2245,6 +2275,8 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
 enum FreeStep {
     SameBody,
     SameLimit,
+    /// Another body with the same limit, by no rule known here.
+    Open,
     /// Not the body above, and no limit to excuse it.
     OtherBody,
     OtherLimit((PiCoeffs, PiCoeffs), (PiCoeffs, PiCoeffs)),
@@ -2253,11 +2285,14 @@ enum FreeStep {
 /// Judges a step between two bodies with a free letter. While the body above is
 /// zero over zero the only ways on are the same body, its limit (`2x`) and
 /// L'Hôpital's rule: another body is a slip even where the limit survives it.
-/// Past that, or towards another point or side, equal limits are enough.
+/// Past that, one as long as the body above is a slip too, and any other is
+/// left open. Towards another point or side, equal limits are enough. The
+/// slopes of a body `factored` to cancel are as good a slip as a rule.
 fn free_letter_step(
     (prev, from): (&BiRat, LimitPoint),
     (rest, to): (&BiRat, LimitPoint),
     same_point: bool,
+    factored: bool,
 ) -> Option<FreeStep> {
     if same_point && prev.equal(rest)? {
         return Some(FreeStep::SameBody);
@@ -2270,11 +2305,90 @@ fn free_letter_step(
     if pi_mul(&left.0, &right.1)? != pi_mul(&right.0, &left.1)? {
         return Some(FreeStep::OtherLimit(left, right));
     }
-    let slip = same_point
-        && matches!(from, LimitPoint::Finite(at) if pi_is_zero(&bi_eval(&prev.den, at)))
-        && rest.as_parked().is_none()
-        && prev.quotient_of_slopes().and_then(|slopes| slopes.equal(rest)) != Some(true);
-    Some(if slip { FreeStep::OtherBody } else { FreeStep::SameLimit })
+    let LimitPoint::Finite(at) = from else { return Some(FreeStep::SameLimit) };
+    if !same_point || rest.as_parked().is_some() {
+        return Some(FreeStep::SameLimit);
+    }
+    let undecided = |body: &BiRat| pi_is_zero(&bi_eval(&body.num, at)) && pi_is_zero(&bi_eval(&body.den, at));
+    if undecided(prev) {
+        let mut slopes = prev.quotient_of_slopes();
+        while let Some(next) = slopes {
+            if undecided(&next) == undecided(rest) && next.equal(rest) == Some(true) {
+                return Some(if factored { FreeStep::Open } else { FreeStep::SameLimit });
+            }
+            slopes = if undecided(&next) { next.quotient_of_slopes() } else { None };
+        }
+        return Some(FreeStep::OtherBody);
+    }
+    let value = BiRat { num: vec![right.0], den: vec![right.1] };
+    if value.equal(rest)? {
+        return Some(FreeStep::SameLimit);
+    }
+    let long = |body: &BiRat| (body.num.len(), body.den.len());
+    Some(if long(prev) == long(rest) { FreeStep::OtherBody } else { FreeStep::Open })
+}
+
+/// Whether a fraction shows the factor it cancels next: `h(6 + h)/h` or
+/// `(6h + h^2)/h`, where a factor or every term on top is nought at the point.
+fn set_to_cancel(body: &Expr, vanishes: impl Fn(&Expr) -> bool) -> bool {
+    fn shows(top: &Expr, vanishes: &dyn Fn(&Expr) -> bool) -> bool {
+        match top {
+            Expr::Mul(a, b) => shows(a, vanishes) || shows(b, vanishes),
+            Expr::Add(a, b) | Expr::Sub(a, b) => shows(a, vanishes) && shows(b, vanishes),
+            Expr::Neg(a) | Expr::Pow(a, _) => shows(a, vanishes),
+            _ => vanishes(top),
+        }
+    }
+    matches!(body, Expr::Div(top, _) if matches!(**top, Expr::Mul(..) | Expr::Add(..) | Expr::Sub(..)) && shows(top, &vanishes))
+}
+
+/// Whether a rule leads from one body to another with the same limit:
+/// L'Hôpital's, as often as it applies, or at infinity the leading terms.
+/// `Some(false)` when the second is the first with a term written wrong: the
+/// same denominator, once both are in lowest terms, under a numerator of the
+/// same degree. `None` for any other way on, such as a factor already let go
+/// to its value.
+fn limit_rule(above: &RationalFunction, below: &RationalFunction, point: LimitPoint, factored: bool) -> Option<bool> {
+    let ratio = |top: &Polynomial, bottom: &Polynomial| RationalFunction {
+        numerator: top.clone(),
+        denominator: bottom.clone(),
+        exclusions: Vec::new(),
+    };
+    let undecided = |top: &Polynomial, bottom: &Polynomial| match point {
+        LimitPoint::Finite(at) => [top, bottom].iter().all(|side| side.evaluate(at).is_some_and(|value| value.is_zero())),
+        _ => !top.is_constant() && !bottom.is_constant(),
+    };
+    let (mut top, mut bottom) = (above.numerator.clone(), above.denominator.clone());
+    while undecided(&top, &bottom) {
+        (top, bottom) = (top.derivative().ok()?, bottom.derivative().ok()?);
+        if bottom.is_zero() {
+            break;
+        }
+        // Where the slopes no longer leave it undecided, neither does the
+        // line that writes them: `(6h+2h^2)/h` is not the rule applied to
+        // `(6h+h^2)/h`, though it comes to the same.
+        let as_far = undecided(&top, &bottom) == undecided(&below.numerator, &below.denominator);
+        if as_far && rational_functions_equal_pub(&ratio(&top, &bottom), below) {
+            return (!factored).then_some(true);
+        }
+    }
+    if !matches!(point, LimitPoint::Finite(_)) {
+        let leading = |side: &Polynomial| Polynomial::monomial(side.degree()?, side.leading()).ok();
+        let (first, last) = (leading(&above.numerator)?, leading(&above.denominator)?);
+        // Written out as such: `(3x+2)/(3x+2)` is not what is left of
+        // `3x/(3x+2)`, though both come to one.
+        let alone = [&below.numerator, &below.denominator].iter().all(|side| {
+            leading(side).is_some_and(|term| proportional(&term, side) == Ok(true))
+        });
+        let known = alone && rational_functions_equal_pub(&ratio(&first, &last), below);
+        return known.then_some(true);
+    }
+    let lowest = |function: &RationalFunction| {
+        let common = function.numerator.gcd_poly(&function.denominator).ok()?;
+        Some((function.numerator.div_exact(&common).ok()?.degree(), function.denominator.div_exact(&common).ok()?))
+    };
+    let ((above_degree, above), (below_degree, below)) = (lowest(above)?, lowest(below)?);
+    (above_degree == below_degree && proportional(&above, &below).ok()?).then_some(false)
 }
 
 /// Whether two limits, each written as its target and body, have the same
