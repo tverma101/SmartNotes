@@ -242,7 +242,7 @@ mod imp {
                 let mut last_key: Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> = None;
                 let (lock, cv) = &*worker_slot;
                 loop {
-                    let (batch, pre_cancelled) = {
+                    let (mut batch, pre_cancelled) = {
                         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if s.stopped || worker_stop.load(Ordering::Acquire) {
@@ -313,6 +313,9 @@ mod imp {
                             if worker_cancel.load(Ordering::Acquire) || worker_stop.load(Ordering::Acquire) {
                                 break;
                             }
+                            if !batch.needs_read(idx) {
+                                continue;
+                            }
                             let Some(input) = input else {
                                 if !read_all_lines {
                                     break;
@@ -357,6 +360,8 @@ mod imp {
                             reader = None;
                             line_cache.clear();
                             cache = smartnotes::check::CheckCache::new();
+                            // What was typed may be what the checker tripped on.
+                            batch.stated.clear();
                             let unsure = vec![Read::unsure(); batch.lines.len()];
                             outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache)
                         }
@@ -497,7 +502,7 @@ mod imp {
         let mut reported_error = false;
         let (lock, cv) = &*slot;
         loop {
-            let (batch, pre_cancelled) = {
+            let (mut batch, pre_cancelled) = {
                 let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if s.stopped || stop.load(Ordering::Acquire) {
@@ -577,6 +582,8 @@ mod imp {
                     worker = None;
                     line_cache.clear();
                     cache = smartnotes::check::CheckCache::new();
+                    // What was typed may be what the checker tripped on.
+                    batch.stated.clear();
                     let unsure = vec![Read::unsure(); batch.lines.len()];
                     outcome_from_batch_cached(&batch, &unsure, format, &mut cache)
                 }
@@ -644,6 +651,9 @@ mod imp {
             // checker stops there too; freeform pages and scaffolds read every line.
             let mut needed: Vec<usize> = Vec::new();
             for (idx, line) in batch.lines.iter().enumerate() {
+                if !batch.needs_read(idx) {
+                    continue;
+                }
                 let Some(input) = line else {
                     if !read_all_lines {
                         break;
@@ -1046,7 +1056,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, freeform: false, freeform_blocks: None };
+        let batch = Batch { id: 7, lines: vec![Some(input), None], premise: None, scaffold: None, freeform: false, freeform_blocks: None, stated: Vec::new() };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         let reads = worker.read_batch(&batch, &AtomicBool::new(false)).unwrap();
         assert_eq!(reads.len(), 2);
@@ -1094,7 +1104,7 @@ mod tests {
             strokes: Vec::new(),
             fingerprint: 1,
         };
-        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, freeform: false, freeform_blocks: None };
+        let batch = Batch { id: 7, lines: vec![Some(input)], premise: None, scaffold: None, freeform: false, freeform_blocks: None, stated: Vec::new() };
         let mut worker = super::imp::Worker::start(&executable, None, TextFormat::Exact).unwrap();
         assert_eq!(worker.read_batch(&batch, &AtomicBool::new(false)), Err(()));
     }

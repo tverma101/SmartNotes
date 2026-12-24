@@ -217,7 +217,7 @@ fn run_onnx(
     let mut last_key: Option<(std::path::PathBuf, Option<std::path::PathBuf>)> = None;
     let (lock, cv) = &*shared;
     loop {
-        let (batch, enabled, pre_cancelled) = {
+        let (mut batch, enabled, pre_cancelled) = {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if s.stopped {
@@ -295,6 +295,9 @@ fn run_onnx(
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
+                if !batch.needs_read(idx) {
+                    continue;
+                }
                 let Some(input) = line else {
                     if !read_all_lines {
                         break;
@@ -343,6 +346,8 @@ fn run_onnx(
                 reader = None;
                 line_cache.clear();
                 cache = app::check::CheckCache::new();
+                // What was typed may be what the checker tripped on.
+                batch.stated.clear();
                 let unsure = vec![Read::unsure(); batch.lines.len()];
                 outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache)
             }
@@ -464,7 +469,7 @@ fn run(
     let mut cache = app::check::CheckCache::new();
     let (lock, cv) = &*shared;
     loop {
-        let (batch, on, pre_cancelled) = {
+        let (mut batch, on, pre_cancelled) = {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if s.stopped {
@@ -498,6 +503,8 @@ fn run(
         }))
         .unwrap_or_else(|_| {
             cache = app::check::CheckCache::new();
+            // What was typed may be what the checker tripped on.
+            batch.stated.clear();
             let unsure = vec![Read::unsure(); batch.lines.len()];
             outcome_from_batch_cached(&batch, &unsure, TextFormat::Exact, &mut cache)
         });
