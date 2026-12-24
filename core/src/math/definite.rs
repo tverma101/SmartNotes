@@ -1003,7 +1003,7 @@ pub(super) fn has_value(number: &Expr) -> bool {
     while let Some(part) = parts.pop() {
         match part {
             Expr::Pow(base, 0) if !sure(&Restrict::Ne((**base).clone())) => return false,
-            // Angles in degrees have their own lane, which knows its poles.
+            // Angles in degrees have their own reader, which knows its poles.
             Expr::Angle(..) => return true,
             _ => parts.extend(super::limit::expr_children(part)),
         }

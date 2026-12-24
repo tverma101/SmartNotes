@@ -1253,7 +1253,7 @@ fn eval3(expr: &Expr) -> Eval3 {
 /// Continuity at a point: for a rational body exactly its definedness;
 /// otherwise the limit lane's own continuity verdict at that point,
 /// which is proved there and independent of the value claimed beside it.
-/// That lane also says "not continuous" where it never looked at the value,
+/// That verdict also says "not continuous" where it never looked at the value,
 /// so a break needs a missing limit, or a value that is not the limit.
 fn continuous_at(def: &WordedDef, at: Rational) -> Option<bool> {
     let expr = parse_var(&def.body, def.var).ok()?;

@@ -343,3 +343,20 @@ fn implicit_hostile_lines_stay_grey_without_hanging() {
     let got = states(&["y = x^x", "ln(y) = x ln(x)", "y'/y = ln(x) + 1", "y' = x^(10^10) (ln(x) + 1)"]);
     assert!(!proved(&got[3]), "{got:?}");
 }
+
+/// A relation that factors is zero along more than one curve, and dividing
+/// by it in the wrong letter would prove anything.
+#[test]
+fn a_relation_with_a_common_factor_proves_only_what_follows() {
+    let got = states(&["x*y^2 = 4x", "y^2 + 2x y y' = 4"]);
+    assert!(proved(&got[1]), "{got:?}");
+    let got = states(&["x*y^2 = 4x", "y^2 + 2x y y' = 7"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    let got = states(&["(x+1)y^2 = 4(x+1)", "y^2 + 2(x+1) y y' = 7"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    let got = states(&["x^2 y + 3y = 0", "2x y + (x^2 + 3) y' = 2"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    // Leaving out only the axis `y = 0` is what everyone does.
+    let got = states(&["y^3 = x y", "2y y' = 1"]);
+    assert!(proved(&got[1]), "{got:?}");
+}
