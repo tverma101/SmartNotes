@@ -8239,6 +8239,11 @@ fn an_equation_asks_for_a_literal_keyboard() {
     assert_eq!(last, Some(&Ask::Keyboard(Keys::Literal)));
     d.write("x + 1\n");
     assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Off)));
+    // So is what a misread line really says.
+    let mut d = live_desk();
+    d.app.asks.clear();
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Literal)));
     let mut d = Desk::new();
     d.type_at(800.0, 250.0, "notes");
     assert!(d.app.asks.contains(&Ask::Keyboard(Keys::Text)));

@@ -4106,6 +4106,8 @@ impl App {
         let caret = caret.min(text.chars().count());
         let keys = match field {
             Field::ExplainerEndpoint | Field::ExplainerModel | Field::ExplainerModelFilter | Field::ExplainerKey => Keys::Address,
+            // One line of the working: `x=2`, never `X=2`.
+            Field::ReadingCorrection => Keys::Literal,
             _ => Keys::Text,
         };
         self.typing = Some(Typing { field, text, caret });
