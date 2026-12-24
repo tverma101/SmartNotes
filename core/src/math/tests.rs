@@ -6321,6 +6321,39 @@ fn absolute_value_relations_compare_both_exact_branches() {
 }
 
 #[test]
+fn bars_around_numbers_are_judged_on_their_values() {
+    for line in ["|-5| = 5", "4 = |3-7|", "|-7| < 10", "|-3| = |3|", "|1-sqrt(2)| = sqrt(2)-1"] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in ["|-5| = -5", "|3-7| = 10", "-3 = |-3|", "|5| < 3", "|1/2-3/4| = 3/4", "|1-sqrt(2)| = 1-sqrt(2)"] {
+        assert!(matches!(check_step(line, line), Step::Wrong { .. }), "{line}");
+    }
+    // A check of an answer stands on its own under the equation it came from.
+    let work = crate::check::check(&["|x-1| = 3", "x = 4 or x = -2", "|-2-1| = 3", "|-2-1| = -3"]);
+    assert_eq!(work.lines[2], crate::check::LineState::Proven);
+    assert!(matches!(work.lines[3], crate::check::LineState::Wrong { .. }));
+}
+
+#[test]
+fn a_logarithm_of_bars_never_loses_its_negative_root() {
+    for (before, after) in [("ln|x| = 0", "x = 1"), ("ln|x| = 0", "x = 1 or x = -1"), ("x = 2", "ln|x| = ln(2)")] {
+        assert!(matches!(check_step(before, after), Step::Unsupported(_)), "{before} ;; {after}");
+    }
+    assert_eq!(check_step("ln(x) = 0", "x = 1"), Step::Right);
+}
+
+#[test]
+fn opening_bars_into_two_cases_may_add_a_root_but_an_answer_may_not() {
+    for after in ["x-1 = 2x or x-1 = -2x", "(x-1)^2 = 4x^2"] {
+        assert_eq!(check_step("|x-1| = 2x", after), Step::Unsupported(StepError::ExtraSolutions), "{after}");
+    }
+    // A sign slip loses the root, and a case of its own never came from the bars.
+    for after in ["x = -1 or x = 1/3", "x-1 = 2x", "x-1 = 2x or x-1 = -3x", "1-x = 2x or x-7 = 0"] {
+        assert!(matches!(check_step("|x-1| = 2x", after), Step::Wrong { .. }), "{after}");
+    }
+}
+
+#[test]
 fn absolute_equations_with_interval_solutions_are_exact() {
     // A linear bound can make one branch an identity, so the solution is a
     // half-line rather than a finite list of roots.
