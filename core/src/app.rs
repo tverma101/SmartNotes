@@ -1378,6 +1378,7 @@ struct ReaderFlight {
     scaffold: Option<crate::reader::ScaffoldBatch>,
     freeform: bool,
     freeform_blocks: Option<Vec<usize>>,
+    stated: Vec<Option<String>>,
     deadline: f64,
 }
 
@@ -2105,7 +2106,6 @@ impl App {
                 continue;
             };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let outcome = self.corrected_outcome(id, q, outcome);
             let crate::reader::Outcome { states, texts, answers, reads } = outcome;
             if self.apply_read(&job, states) {
                 self.hear(i, q, texts, answers, reads);
@@ -2538,11 +2538,11 @@ impl App {
                 self.requeue_reader_job(&job);
                 continue;
             }
-            let (lines, scaffold, freeform_blocks) = match crate::reader::scaffold_batch(note, job.question) {
-                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold), None),
+            let (lines, scaffold, freeform_blocks, stated) = match crate::reader::scaffold_batch(note, job.question) {
+                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold), None, Vec::new()),
                 None => {
                     let Some((lines, blocks)) = crate::reader::inputs_and_blocks(note, job.question) else { continue };
-                    (lines, None, blocks)
+                    (lines, None, blocks, note.stated(job.question))
                 }
             };
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
@@ -2559,9 +2559,10 @@ impl App {
                 scaffold: scaffold.clone(),
                 freeform,
                 freeform_blocks: freeform_blocks.clone(),
+                stated: stated.clone(),
                 deadline: self.now + READER_FLIGHT_TIMEOUT_SECS,
             });
-            return Some(crate::reader::Batch { id, lines, premise, scaffold, freeform, freeform_blocks });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold, freeform, freeform_blocks, stated });
         }
     }
 
@@ -2593,13 +2594,14 @@ impl App {
         let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else {
             return false;
         };
-        let (missing, format, premise, scaffold, freeform, freeform_blocks) = (
+        let (missing, format, premise, scaffold, freeform, freeform_blocks, stated) = (
             flight.missing.clone(),
             flight.format,
             flight.premise.clone(),
             flight.scaffold.clone(),
             flight.freeform,
             flight.freeform_blocks.clone(),
+            flight.stated.clone(),
         );
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
@@ -2611,12 +2613,13 @@ impl App {
             }
         }
         // A scaffold question is judged cell by cell (CHK-10); every other
-        // question goes through the derivation, with its accepted premise.
+        // question goes through the derivation, with its accepted premise and
+        // the lines the writer typed.
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
             None => crate::reader::outcome_with_options_and_blocks_cached(
-                &reads,
-                format,
+                &crate::reader::with_stated(&reads, format, &stated),
+                crate::reader::TextFormat::Exact,
                 &mut crate::check::CheckCache::new(),
                 premise.as_deref(),
                 freeform,
@@ -2647,9 +2650,14 @@ impl App {
             self.reader_flight = None;
             return false;
         }
-        let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
+        let ReaderFlight { job, stated, scaffold, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let outcome = self.corrected_outcome(job.note, job.question, outcome);
+        // A line typed over, or cleared, since the batch was taken: these
+        // verdicts were made without it.
+        if scaffold.is_none() && self.note().is_some_and(|n| n.id == job.note && n.stated(job.question) != stated) {
+            self.requeue_reader_job(&job);
+            return false;
+        }
         let crate::reader::Outcome { states, texts, answers, reads } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {

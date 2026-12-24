@@ -17,6 +17,7 @@ use crate::line_input::{build, Input};
 use crate::lines::Group;
 use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
+use crate::reading::typed;
 use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -243,6 +244,17 @@ pub struct Batch {
     /// computed from page-space line geometry so separate columns or problems
     /// separated by a blank gap are checked independently.
     pub freeform_blocks: Option<Vec<usize>>,
+    /// What the writer typed each line says, in line order; empty when
+    /// nothing was typed. Travels with the batch like the premise does.
+    pub stated: Vec<Option<String>>,
+}
+
+impl Batch {
+    /// Whether a shell should read line `at`. One the writer typed needs no
+    /// read, and does not stop the lines below it from being read.
+    pub fn needs_read(&self, at: usize) -> bool {
+        !matches!(self.stated.get(at), Some(Some(_)))
+    }
 }
 
 /// How a scaffold batch's cell reads assemble into line states. Cell
@@ -522,8 +534,17 @@ impl Cache {
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
             let mut min_probs: Vec<Option<f64>> = Vec::new();
             let mut heard: Vec<Read> = Vec::new();
+            // A line the writer typed is taken as typed, never read.
+            let stated = note.stated(q);
             if freeform {
-                for input in inputs.iter() {
+                for (input, said) in inputs.iter().zip(&stated) {
+                    if let Some(said) = said {
+                        heard.push(typed(said));
+                        texts.push(said.clone());
+                        raw_alternatives.push(Vec::new());
+                        min_probs.push(Some(1.0));
+                        continue;
+                    }
                     let read = match input {
                         Ok(input) => entry.read(input, reader, &mut reads),
                         Err(_) => Read::unsure(),
@@ -540,7 +561,14 @@ impl Cache {
                     }
                 }
             } else {
-                for input in inputs.iter() {
+                for (input, said) in inputs.iter().zip(&stated) {
+                    if let Some(said) = said {
+                        heard.push(typed(said));
+                        texts.push(said.clone());
+                        raw_alternatives.push(Vec::new());
+                        min_probs.push(Some(1.0));
+                        continue;
+                    }
                     let Ok(input) = input else { break };
                     let read = entry.read(input, reader, &mut reads);
                     let Some(text) = transcript(&read, format) else { break };
@@ -997,6 +1025,19 @@ fn exact_read(read: &Read, format: TextFormat) -> Read {
     let Some(text) = transcript(read, format) else { return Read::unsure() };
     let alternatives = translated_alternatives(&read.alternatives, format, &text).into_iter().map(Option::unwrap_or_default).collect();
     Read { alternatives, min_prob: read.min_prob, ..Read::sure(text) }
+}
+
+/// The reads of one question in the exact notation, with every line the
+/// writer typed in place of its read.
+pub(crate) fn with_stated(reads: &[Read], format: TextFormat, stated: &[Option<String>]) -> Vec<Read> {
+    reads
+        .iter()
+        .enumerate()
+        .map(|(l, read)| match stated.get(l) {
+            Some(Some(said)) => typed(said),
+            _ => exact_read(read, format),
+        })
+        .collect()
 }
 
 /// The outcome for reads returned from outside core. Only confident
@@ -1541,7 +1582,8 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
 
 /// The checked outcome for one shell batch: a scaffold batch assembles
 /// from its cell reads, every other batch goes through the line
-/// derivation exactly as [`outcome_from_reads_cached`] does. Shells
+/// derivation exactly as [`outcome_from_reads_cached`] does, with the
+/// lines the writer typed in place of their reads. Shells
 /// decide nothing here; they hand core the batch and its reads.
 pub fn outcome_from_batch_cached(
     batch: &Batch,
@@ -1552,8 +1594,8 @@ pub fn outcome_from_batch_cached(
     match &batch.scaffold {
         Some(scaffold) => scaffold_outcome(reads, format, scaffold),
         None => outcome_with_options_and_blocks_cached(
-            reads,
-            format,
+            &with_stated(reads, format, &batch.stated),
+            TextFormat::Exact,
             cache,
             batch.premise.as_deref(),
             batch.freeform,

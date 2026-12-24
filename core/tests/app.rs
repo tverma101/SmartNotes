@@ -16897,3 +16897,72 @@ fn a_reading_correction_opens_and_closes_the_green_frame() {
     assert_eq!(green(right, Some(wrong)), open, "a wrong step opens it");
     assert_eq!(green(wrong, Some(right)), closed, "a right one closes it");
 }
+
+#[test]
+fn typing_an_unreadable_line_lets_the_lines_below_it_be_checked() {
+    use smartnotes::reader::Read;
+    let grey = |s: &LineState| matches!(s, LineState::Unsupported(_));
+    // Nobody could read line 2, so line 3 was never read either.
+    for (third, wrong) in [("x=5", true), ("x=4", false)] {
+        let (mut d, mut reader) = three_lines_read(&[strong_read("2x+6=14"), Read::unsure(), strong_read(third)]);
+        assert!(first_states(&d)[1..].iter().all(grey));
+        fix_reading(&mut d, 1, "", "2x=8");
+        assert_eq!(first_states(&d)[1], LineState::Proven, "the typed line is judged at once");
+        assert!(grey(&first_states(&d)[2]), "{third} is not read yet");
+        d.wait(0.3);
+        assert!(d.app.read_due(&mut reader), "the lines below are asked for");
+        let states = first_states(&d);
+        assert_eq!(states[..2], [LineState::Premise, LineState::Proven]);
+        assert_eq!(matches!(states[2], LineState::Wrong { .. }), wrong, "{third}: {states:?}");
+        assert_eq!(states[2] == LineState::Proven, !wrong, "{third}: {states:?}");
+        // The note says the same when it is opened again.
+        d.app.reader_available();
+        let i = d.app.notes.len() - 1;
+        d.app.open(i);
+        d.wait(2.0);
+        assert!(d.app.read_due(&mut reader));
+        assert_eq!(first_states(&d), states);
+    }
+    // Typing line 2 says nothing about a line 3 that is unsure or unread.
+    for third in [Read::sure("x=5").with_min_prob(0.91), Read::unsure()] {
+        let (mut d, mut reader) = three_lines_read(&[strong_read("2x+6=14"), Read::unsure(), third.clone()]);
+        fix_reading(&mut d, 1, "", "2x=8");
+        d.wait(0.3);
+        assert!(d.app.read_due(&mut reader));
+        assert!(grey(&first_states(&d)[2]), "{third:?}");
+        d.wait(3.0);
+        assert!(!d.app.read_due(&mut reader), "asked once, not for ever");
+    }
+}
+
+#[test]
+fn a_shell_reads_past_a_typed_line_and_a_reply_from_before_it_is_dropped() {
+    use smartnotes::check::CheckCache;
+    use smartnotes::reader::{outcome_from_batch_cached, Read, TextFormat};
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let first = d.app.take_reader_batch().expect("a batch");
+    assert_eq!([0, 1, 2].map(|l| first.needs_read(l)), [true; 3]);
+    // Typed while the batch is out: its reply knows nothing of the line.
+    fix_reading(&mut d, 1, "", "2x=8");
+    let before = first_states(&d);
+    assert!(!d.app.finish_reader_batch(first.id, vec![strong_read("2x+6=14"), strong_read("2x=9"), strong_read("x=4")]));
+    assert_eq!(first_states(&d), before);
+    d.wait(0.5);
+    let second = d.app.take_reader_batch().expect("read again");
+    assert_eq!([0, 1, 2].map(|l| second.needs_read(l)), [true, false, true]);
+    // The shell leaves the typed line out and reads on in its own notation.
+    let reads = [strong_read("\\frac{4x}{2}+6=14"), Read::unsure(), strong_read("x=\\frac{8}{2}")];
+    let outcome = outcome_from_batch_cached(&second, &reads, TextFormat::Latex, &mut CheckCache::new());
+    assert_eq!(outcome.texts.len(), 3);
+    assert_eq!(outcome.texts[1], "2x=8");
+    assert!(d.app.apply_checked_batch(second.id, outcome));
+    assert_eq!(first_states(&d), [LineState::Premise, LineState::Proven, LineState::Proven]);
+    // Cleared while a batch is out: a reply made with it is dropped too.
+    draw_line(&mut d, 380.0);
+    let third = d.app.take_reader_batch().expect("new ink");
+    fix_reading(&mut d, 1, "2x=8", "");
+    assert!(!d.app.finish_reader_batch(third.id, vec![strong_read("2x+6=14"); 4]));
+    d.wait(0.5);
+    assert!(d.app.take_reader_batch().expect("read again").needs_read(1));
+}
