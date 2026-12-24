@@ -20,13 +20,13 @@ use crate::math::{
     same_trig_equation, is_taylor_claim, is_trig_claim, is_unit_claim, percent_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, GivenScope, ProbabilityScope,
     QuantityLine, QuantityScope, SequenceScope, SequenceVerdict, StatsScope,
-    FunctionScope, FunctionVerdict, SignChartScope, TriangleScope,
+    FunctionScope, FunctionVerdict, NameUses, SignChartScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
     StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, MAX_LINE_BYTES,
-    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
-    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, same_letters, value_of,
+    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step, fills_in, repeats_sum,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, is_side_note, same_letters, value_of,
     ChainContext,
     ChainValue, ChainVerdict,
 };
@@ -510,6 +510,10 @@ fn check_exact_with_deps(
     // page itself establishes.
     let subscript_scope = crate::math::SubscriptScope::new(lines);
     let mut implicit = ImplicitRun::default();
+    // The functions once a name on the page is used again for another one.
+    let mut next_scope: Option<FunctionScope> = None;
+    let mut name_uses = NameUses::default();
+    let function_lines = implicit_scope.function_view(lines);
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
@@ -599,6 +603,19 @@ fn check_exact_with_deps(
             (last_proven, root, broken, claimed, squared, mean_value) = (None, None, false, false, None, None);
             system_premises.clear();
         }
+        if let Some(scope) = name_uses.go_on(next_scope.as_ref().unwrap_or(&function_scope), &function_lines, i, line) {
+            next_scope = Some(scope.worked_out());
+        }
+        let function_scope = next_scope.as_ref().unwrap_or(&function_scope);
+        // `= 12` below `A = 2*6` says that sum, whatever run they are under.
+        let sum_above = i.checked_sub(1).and_then(|above| repeats_sum(lines[above], line));
+        if let Some(right) = sum_above {
+            let under_other = chain_question.take().is_some() | limit_page_prev.take().is_some();
+            if !right && under_other {
+                states.push(LineState::Unsupported(StepError::NoContext));
+                continue;
+            }
+        }
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
         // the exception in one respect only: a `data` declaration, a valid
@@ -630,7 +647,24 @@ fn check_exact_with_deps(
         // An equation with a logarithm is this page's algebra when it has only
         // the one unknown, and so is the answer it solves to.
         let solving = crate::math::solves_alone(line) || last_proven.is_some_and(|last| !broken && crate::math::solves(lines[last], line));
-        if !solving && !partial_page && implicit_scope.owns(i) {
+        // Below notes on the side (`v' = cos(x)`, `sin(x)^2 = ...`), `= ...`
+        // still answers the question they are for. Until that has an answer,
+        // a line that does not visibly give one says nothing of the note's
+        // value either.
+        let noted = is_chain_continuation(line)
+            && chain_question.is_some_and(|question| {
+                let asks = value_of(lines[question]).is_some() || is_chain_claim(lines[question]);
+                asks && (chain_tail + 1..i).all(|at| {
+                    let judged = !matches!(states[at], LineState::Premise | LineState::Unsupported(_));
+                    judged || chain_ctx.is_context_line(lines[at]) || is_side_note(lines[question], lines[at])
+                })
+            });
+        let answers = |at: usize| {
+            let value = lines[at].trim_start().strip_prefix('=').and_then(value_of);
+            matches!(value, Some(ChainValue::Expr(_)))
+        };
+        let unanswered = noted && !matches!(chain_last, Some(ChainValue::Expr(_))) && !answers(chain_tail);
+        if !solving && !partial_page && !unanswered && implicit_scope.owns(i) {
             if implicit_scope.starts(i) {
                 implicit = ImplicitRun::default();
             }
@@ -642,7 +676,7 @@ fn check_exact_with_deps(
             if let Some((state, used)) = implicit.judge(&implicit_scope, i) {
                 bounded = None;
                 bounded_root = None;
-                chain_question = None;
+                chain_question = chain_question.filter(|&at| is_side_note(lines[at], line));
                 last_proven = None;
                 root = None;
                 system_premises.clear();
@@ -772,23 +806,32 @@ fn check_exact_with_deps(
         if is_chain_continuation(line) && !function_scope.claims_limit_continuation(i) {
             bounded = None;
             bounded_root = None;
-            let spliced = (chain_tail + 1..i).all(|between| {
+            let mut spliced = (chain_tail + 1..i).all(|between| {
                 chain_ctx.is_context_line(lines[between])
                     || stats_scope.is_declaration(between)
                     || triangle_scope.is_given_line(between)
                     || (discrete_scope.is_definition(between)
                         && discrete_scope.definition_error(between).is_none())
+                    || chain_ctx.undoes_substitution(lines[between])
             });
             let rest = line.trim().strip_prefix('=').unwrap_or("");
+            if !spliced && noted {
+                let (question, last) = (chain_value.as_ref().unwrap(), chain_last.as_ref().unwrap());
+                spliced = matches!(continuation_claim(question, last, rest, &chain_ctx).0, ChainVerdict::Right | ChainVerdict::DomainOnly(_));
+                if !spliced && unanswered {
+                    states.push(LineState::Unsupported(StepError::NoContext));
+                    continue;
+                }
+            }
             // With no run going, the right side of the line above starts one:
             // its own verdict stands, and this line says that side again.
             if !(chain_question.is_some() && spliced) {
                 chain_question = None;
-                let above = (0..i).rev().find(|&at| !chain_ctx.is_context_line(lines[at]));
+                let above = (0..i).rev().find(|&at| sum_above.is_some() || !chain_ctx.is_context_line(lines[at]));
                 let holds = |at: usize| {
                     !matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
                 };
-                if let Some((at, value)) = above.filter(|&at| holds(at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
+                if let Some((at, value)) = above.filter(|&at| holds(at) && !fills_in(lines, at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
                     if same_letters(&value, rest) {
                         chain_question = Some(at);
                         chain_value = Some(value.clone());
@@ -2015,7 +2058,7 @@ fn check_exact_with_deps(
                             chain_root = None;
                             chain_tail = i;
                         }
-                        None => chain_question = None,
+                        None => chain_question = chain_question.filter(|&at| is_side_note(lines[at], line)),
                     }
                     // A linear equation first line may be the first equation
                     // of a consecutive-line system; later lines decide.
@@ -2048,6 +2091,46 @@ fn check_exact_with_deps(
             }
             continue;
         }
+        // A line about a function on the page starts its own work too: where
+        // it is nought, once the work above has its answer. Under an equation
+        // still being solved it is a step of that, as any other line.
+        let left_open = |at: usize| {
+            matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
+                && lines[at].contains('=')
+                && !is_chain_continuation(lines[at])
+                && !function_scope.claims_at(at, lines[at])
+        };
+        let answered = (last_proven.unwrap_or(0)..i)
+            .rev()
+            .take_while(|&at| !function_scope.is_definition(at))
+            .find(|&at| function_scope.is_answer(at) || left_open(at))
+            .map_or(last_proven.is_none(), |at| function_scope.is_answer(at));
+        // The first equation under a function given since then is one too.
+        let stated = (last_proven.unwrap_or(0)..i).rev().find(|&at| function_scope.is_definition(at));
+        let answered = answered || stated.is_some_and(|given| (given + 1..i).all(|at| function_scope.claims_at(at, lines[at])));
+        if !partial_page && answered && function_scope.asks_for_zero(i) && !last_proven.is_some_and(|last| matches!(cached_step(&mut cache, lines[last], line), Step::Right)) {
+            states.push(LineState::Premise);
+            (last_proven, root, broken) = (Some(i), None, false);
+            system_premises.clear();
+            continue;
+        }
+        if last_proven.is_some_and(|last| function_scope.turns_away(last, i) && matches!(cached_step(&mut cache, lines[last], line), Step::Right)) {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            (last_proven, root, broken) = (None, None, true);
+            continue;
+        }
+        // `(x+3)^2 = x^2 + 6x + 9` below the integral it rewrites is a note on
+        // that, and no step from an equation solved before it.
+        let mut rewrites = |question: usize| {
+            let asked = is_derivative(lines[question]) || is_integral_claim(lines[question]);
+            let before = last_proven.filter(|&last| last < question);
+            let follows = before.is_none_or(|last| matches!(cached_step(&mut cache, lines[last], line), Step::Right));
+            asked && !follows && !function_scope.is_answer(i) && is_side_note(lines[question], line)
+        };
+        if chain_question.is_some_and(&mut rewrites) && matches!(cached_step(&mut cache, line, line), Step::Right) {
+            states.push(LineState::Premise);
+            continue;
+        }
         // A curve that cannot be compared with the work above starts its own:
         // the next graph in a list, or the second equation of a system.
         let fresh = |line: &str| {
@@ -2069,6 +2152,21 @@ fn check_exact_with_deps(
             states.push(LineState::Unsupported(StepError::NoContext));
             continue;
         };
+        // `u = 3x + 3` with a slope between it and `u = 3x + 1` gives `u` anew.
+        let given = |line: &str| {
+            let (left, right) = line.split_once('=')?;
+            let mut letter = left.trim().chars();
+            let name = letter.next().filter(|c| c.is_alphabetic() && letter.next().is_none())?;
+            right.contains(char::is_alphabetic).then_some(name)
+        };
+        if given(line).is_some_and(|name| given(lines[last]) == Some(name))
+            && (last + 1..i).any(|at| implicit_scope.is_differentiated_at(at))
+            && !matches!(cached_step(&mut cache, lines[last], line), Step::Right)
+        {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            (last_proven, root, broken) = (None, None, true);
+            continue;
+        }
         // A run of consecutive linear-equation lines can be one system
         // written over several lines (CHK-51): while the lines joined so
         // far do not determine their variables, a further equation that

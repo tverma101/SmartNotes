@@ -152,8 +152,8 @@ pub use self::relation::{
 pub(crate) use self::chains::{names_var, substitute_var};
 pub use self::chains::{
     carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
-    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,
-    is_substitution_line, same_letters, value_of, ChainContext, ChainValue, ChainVerdict,
+    fills_in, is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation,
+    is_side_note, is_substitution_line, repeats_sum, same_letters, value_of, ChainContext, ChainValue, ChainVerdict,
 };
 pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::expected::proved_correction;
@@ -202,7 +202,7 @@ pub use self::evidence::{
 pub use self::stats::{is_stats_claim, is_stats_declaration, stats_claim, StatsScope};
 pub use self::long_division::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind};
 pub use self::exact::{Algebraic, AngleUnit, ExactConst, Expr, Rational, TrigAngle};
-pub use self::functions::{FunctionScope, FunctionVerdict};
+pub use self::functions::{FunctionScope, FunctionVerdict, NameUses};
 pub use self::subscripts::{SubscriptScope, SubscriptVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;
