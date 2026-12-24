@@ -299,7 +299,10 @@ impl App {
             Hit::ChangePin => self.ask_pin(Goal::Set),
             Hit::DropPin => self.ask_pin(Goal::Drop),
             Hit::Backup => {
-                if self.notes.iter().any(|n| n.locked) {
+                // The archive includes retained pictures and recordings
+                // even if a damaged note could not be loaded. A configured
+                // PIN must protect the whole backup, not just visible notes.
+                if self.shelf.prefs.pin.is_some() || self.notes.iter().any(|n| n.locked) {
                     self.ask_pin(Goal::Backup);
                 } else {
                     self.backup_notes();
@@ -697,7 +700,7 @@ impl App {
         }
         self.group(c, "Your notes", lines);
         if self.can.backup {
-            self.note_under(c, "Backups are readable without a PIN. Keep the file somewhere private. Locked notes use your PIN here, or the backup's PIN if you haven't set one.");
+            self.note_under(c, "If you've set a PIN, enter it to export. The ZIP itself is readable without a PIN, so keep it private. Restored locked notes use your PIN or, if none, the backup's PIN.");
         }
         let k = |d: u16, name: &'static str| (name, Hit::Set(Set::Keep(d)), keep == d);
         let mut lines = vec![line("Empty by itself", "", End::Pick(vec![k(7, "After 7 days"), k(30, "After 30 days"), k(0, "Never")]))];

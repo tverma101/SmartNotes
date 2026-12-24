@@ -5361,6 +5361,40 @@ fn a_backup_with_locked_notes_requires_its_pin_before_the_file_picker() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_backup_requires_a_configured_pin_even_when_the_only_locked_note_is_unreadable() {
+    let dir = folder("locked-backup-unreadable");
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    source.app.go_home();
+    let i = source.app.notes.len() - 1;
+    let note_id = source.app.notes[i].id;
+    // The unreadable note will be set aside, but its recording is retained
+    // at its original path and is still selected by the Android ZIP writer.
+    let clip = dir.join("clip-98765.m4a");
+    std::fs::write(&clip, b"synthetic recording bytes").unwrap();
+    source.app.notes[i].clips.push(smartnotes::model::Clip { id: 98765, seconds: 5 });
+    source.app.tap(Hit::LockNote(i));
+    source.write("12341234");
+    source.app.save();
+    drop(source);
+    std::fs::write(dir.join(format!("note-{note_id}.bin")), b"not a note").unwrap();
+
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    assert!(d.app.shelf.prefs.pin.is_some());
+    assert!(d.app.notes.iter().all(|n| !n.locked), "the only locked note was set aside");
+    assert!(dir.join(format!("note-{note_id}.unreadable")).exists());
+    assert!(clip.exists(), "the recording must still be retained");
+    d.app.asks.clear();
+    d.app.tap(Hit::Backup);
+    assert!(!d.app.asks.contains(&Ask::Backup));
+    d.write("0000");
+    assert!(!d.app.asks.contains(&Ask::Backup));
+    d.write("1234");
+    assert!(d.app.asks.contains(&Ask::Backup), "correct PIN permits the full backup");
+    assert_eq!(std::fs::read(clip).unwrap(), b"synthetic recording bytes");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn stage_lock_backup(from: &Path, to: &Path) {
     std::fs::create_dir_all(to.join("restore")).unwrap();
     for e in std::fs::read_dir(from).unwrap().flatten() {
