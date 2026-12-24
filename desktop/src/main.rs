@@ -181,13 +181,16 @@ impl ApplicationHandler<Event> for Shell {
         self.settle(el);
     }
 
+    /// However the app ends: the window's close button, or Quit from the menu,
+    /// which never asks the window to close.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.app.save();
+        explainer::flush_saves();
+    }
+
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
         match e {
-            WindowEvent::CloseRequested => {
-                self.app.save();
-                explainer::flush_saves();
-                el.exit();
-            }
+            WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => {
                 let now = self.now();
                 if let Some((screen, _)) = &mut self.out {
