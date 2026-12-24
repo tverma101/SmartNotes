@@ -1031,7 +1031,14 @@ impl Sum {
 
 /// What "12 × 4 =" comes to. None if it isn't all numbers.
 pub fn answer(s: &str) -> Option<String> {
-    let s = s.trim_end().strip_suffix('=')?;
+    // "1. 5+5 =" is item 1, not a sum starting with 1.5. Anywhere else, a
+    // point with a blank after it could end one number or be inside one.
+    let s = s.trim();
+    let s = &s[crate::live::number_prefix(s).unwrap_or(0)..];
+    if s.rsplit('=').nth(1)?.trim_end().contains(". ") {
+        return None;
+    }
+    let s = s.strip_suffix('=')?;
     let s = s.rsplit('=').next()?;
     let s: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
     if s.iter().all(|c| c.is_ascii_digit() || *c == '.') {
@@ -1740,6 +1747,24 @@ mod tests {
                 let (_, y) = caret_spot(&t, text, 20.0, &look, &b, end);
                 assert!((y - (100.0 + row as f32 * 20.0 * LEAD + 3.0)).abs() < 0.01, "{text:?} row {row}: {y}");
             }
+        }
+    }
+
+    #[test]
+    fn an_item_number_is_not_part_of_its_sum() {
+        for (sum, comes_to) in [
+            ("1. 5+5=", "10"),
+            ("2. 12 × 4 =", "48"),
+            ("3)  7-2 =", "5"),
+            ("4. -5+3=", "−2"),
+            ("5. 1.5+5=", "6.5"),
+            // No blank, no item number.
+            ("1.5+5=", "6.5"),
+        ] {
+            assert_eq!(answer(sum).as_deref(), Some(comes_to), "{sum}");
+        }
+        for unsure in ["1. 5=", "104. 5+5=", "2+3. 5=", "1. 2. 5+5="] {
+            assert_eq!(answer(unsure), None, "{unsure}");
         }
     }
 
