@@ -4,7 +4,7 @@
 //! standard special limits. Every true line is green and its false
 //! twin is red; nothing here is decided by a float.
 
-use smartnotes::check::{check, LineState};
+use smartnotes::check::{check, check_with_deps, LineState};
 
 fn state(line: &str) -> Option<LineState> {
     check(&[line]).lines.into_iter().next()
@@ -293,4 +293,170 @@ fn difference_quotient_steps_refuse_dropped_terms() {
         "= 3x^2",
     ];
     assert!(matches!(states(&twin)[1], LineState::Wrong { .. }), "{twin:?}");
+}
+
+/// Letting the letter of the limit go to its value, or going on in another
+/// letter, changes the body and not the limit.
+#[test]
+fn difference_quotient_steps_may_change_the_body_and_keep_the_limit() {
+    let question = "lim_{h->0} ((x+h)^2-x^2)/h";
+    for steps in [
+        &["= lim_{h->0} (2x+h)", "= lim_{h->0} 2x", "= 2x"][..],
+        &["= lim_{t->0} (2x+t)", "= 2x"],
+        &["= lim_{h->0} 2(x+h)/1", "= 2x"],
+        &["= lim_{h->0} (2x+h)(x+h)/(x+h)", "= lim_{h->0} 2x(x+h)/(x+h)", "= 2x"],
+    ] {
+        let page: Vec<&str> = std::iter::once(question).chain(steps.iter().copied()).collect();
+        for line in states(&page).iter().skip(1) {
+            assert!(matches!(line, LineState::Proven | LineState::Limit { .. }), "{page:?}: {line:?}");
+        }
+    }
+    for step in ["= lim_{h->0} (x+h)", "= lim_{h->0} (2x-h)", "= lim_{h->0} x", "= lim_{t->0} (3x+t)", "= lim_{h->1} (2x+h)"] {
+        assert!(matches!(states(&[question, step])[1], LineState::Wrong { .. }), "{step}");
+    }
+}
+
+#[test]
+fn difference_quotients_worked_in_one_line() {
+    for line in [
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2x+h)",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2xh+h^2)/h = lim_{h->0} (2x+h) = 2x",
+        "lim_{h->0} ((x+h)^2+3(x+h)-x^2-3x)/h = lim_{h->0} (2x+h+3) = 2x+3",
+        "lim_{h->0} ((x+h)^3-x^3)/h = lim_{h->0} (3x^2+3xh+h^2) = 3x^2",
+        "lim_{h->0} (1/(x+h)-1/x)/h = lim_{h->0} -1/(x(x+h)) = -1/x^2",
+        "lim_{h->0} ((t+h)^2-t^2)/h = lim_{h->0} (2t+h) = 2t",
+        "lim_{h->0} (3t^2h+3th^2+h^3)/h = lim_{h->0} (3t^2+3th+h^2) = 3t^2",
+        "lim_{t->0} ((a+t)^2-a^2)/t = lim_{t->0} (2a+t) = 2a",
+    ] {
+        assert!(matches!(state(line), Some(LineState::Proven)), "true chain must be green: {line}");
+    }
+    for line in [
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (x+h) = x",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2x+h) = x",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (-2x+h) = -2x",
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (x^2+2xh+h^2+x^2)/h",
+        "lim_{h->0} ((x+h)^3-x^3)/h = lim_{h->0} (x^2+3xh+h^2) = x^2",
+        "lim_{h->0} (1/(x+h)-1/x)/h = lim_{h->0} 1/(x(x+h)) = 1/x^2",
+        // A slip that leaves the limit alone is still a slip.
+        "lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2x-h)",
+        "lim_{h->0} ((x+h)^3-x^3)/h = lim_{h->0} (3x^2+h^2) = 3x^2",
+    ] {
+        assert!(is_wrong(line), "false chain must be red: {line}");
+    }
+}
+
+/// A factor that only tends to zero is not zero: against one that grows the
+/// product can come to anything, and it is grey unless the rate is known.
+#[test]
+fn a_factor_tending_to_zero_is_not_zero() {
+    for line in [
+        "lim_{x->inf} x ln(1+1/x) = 1",
+        "lim_{x->-inf} x ln(1+1/x) = 1",
+        "lim_{x->inf} x^2 ln(1+1/x^2) = 1",
+        "lim_{x->0} |sin(x)|/x = DNE",
+        "lim_{x->0+} |sin(x)|/x = 1",
+        "lim_{x->0-} |sin(x)|/x = -1",
+        // Against a bounded factor it still settles the product.
+        "lim_{x->0} x ln(cos(x)) = 0",
+        "lim_{x->inf} arctan(x) arccos(1-1/x) = 0",
+    ] {
+        assert!(is_green(line), "true limit must be green: {line}");
+    }
+    for line in [
+        "lim_{x->inf} x ln(1+1/x) = 0",
+        "lim_{x->0} |sin(x)|/x = 0",
+        "lim_{x->0} |ln(1+x)|/x = 0",
+    ] {
+        assert!(is_wrong(line), "false limit must be red: {line}");
+    }
+    for line in [
+        "lim_{x->0} ln(cos(x))/x^2 = -1/2",
+        "lim_{x->0} ln(cos(x))/x^2 = 0",
+        "lim_{x->0+} arccos(1-x)/x = inf",
+        "lim_{x->inf} x arccos(1-1/x) = 0",
+        // Past the end of the arcsine there is nothing to approach through.
+        "lim_{x->1+} arcsin(x) = pi/2",
+        "lim_{x->inf} arcsin(1+1/x) = pi/2",
+    ] {
+        assert!(matches!(state(line), Some(LineState::Unsupported(_))), "unproved limit must stay grey: {line}");
+    }
+    assert!(is_green("lim_{x->1-} arcsin(x) = pi/2"));
+}
+
+#[test]
+fn cotangent_and_the_root_of_a_square_keep_their_sides() {
+    for line in [
+        "lim_{x->0} cot(x) = DNE",
+        "lim_{x->0+} cot(x) = inf",
+        "lim_{x->0} x cot(x) = 1",
+        "lim_{x->0} sqrt(x^2)/x = DNE",
+        "lim_{x->0-} sqrt(x^2)/x = -1",
+        "lim_{x->0-} sqrt(-x) ln(-x) = 0",
+    ] {
+        assert!(is_green(line), "true limit must be green: {line}");
+    }
+    for line in [
+        "lim_{x->0} cot(x) = 0",
+        "lim_{x->0} sqrt(x^2)/x = 1",
+        "lim_{x->0-} sqrt(x^2)/x = 1",
+    ] {
+        assert!(is_wrong(line), "false limit must be red: {line}");
+    }
+}
+
+/// A page's steps are held against the last line that is right, so a slip is
+/// not carried on in green, and the line that puts it right is not red.
+#[test]
+fn limit_pages_go_on_from_the_last_right_line() {
+    let marks = |lines: &[&str]| -> String {
+        states(lines)
+            .iter()
+            .map(|state| match state {
+                LineState::Premise => 'P',
+                LineState::Proven | LineState::Recovered | LineState::Limit { .. } => 'G',
+                LineState::Wrong { .. } => 'R',
+                LineState::Carried { .. } => 'C',
+                _ => '-',
+            })
+            .collect()
+    };
+    for (lines, want) in [
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} (x-2)(x-2)/(x-2)", "= lim_{x->2} (x-2)", "= 0"][..], "PRCC"),
+        (&["lim_{x->1} (x^2-1)/(x-1)", "= lim_{x->1} (x-1)", "= lim_{x->1} (x+1)", "= 2"], "PRGG"),
+        (&["lim_{h->0} ((x+h)^2-x^2)/h", "= lim_{h->0} (x^2+xh+h^2-x^2)/h", "= lim_{h->0} (x+h)", "= x"], "PRCC"),
+        // L'Hôpital's rule and leading terms change the body, not the limit.
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} 2x/1", "= 4"], "PGG"),
+        (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} (6x)/(2x)", "= 3"], "PGG"),
+        (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} x^2/(3x^2)", "= 3"], "PRG"),
+        (&["lim_{x->inf} 1/x", "= lim_{t->0+} t", "= 0"], "PGG"),
+        // The rule twice, or `h` for `x - 2`.
+        (&["lim_{x->1} (x^3-3x+2)/(x^2-2x+1)", "= lim_{x->1} (3x^2-3)/(2x-2)", "= lim_{x->1} 6x/2", "= 3"], "PGGG"),
+        (&["lim_{x->2} (x^2-4)/(x-2)", "= lim_{h->0} (4+h)", "= 4"], "PGG"),
+        // A slip that leaves the limit alone is still a slip.
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6h+h^2)/h", "= lim_{h->0} (6+h)", "= 6"], "PGGG"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6h+2h^2)/h", "= lim_{h->0} (6+3h)", "= 6"], "PRCG"),
+        (&["lim_{h->0} ((2+h)^3-8)/h", "= lim_{h->0} (12h+3h^2+h^3)/h", "= 12"], "PRG"),
+        (&["lim_{x->0} (x^3+5x^2+3x)/x", "= lim_{x->0} (x^2-5x+3)", "= 3"], "PRG"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6+h)", "= lim_{h->0} (6-h)", "= 6"], "PGRG"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} (6h+h^2)/h", "= lim_{h->0} (6+2h)", "= 6"], "PG-G"),
+        (&["lim_{h->0} ((3+h)^2-9)/h", "= lim_{h->0} 2(3+h)/1", "= 6"], "PGG"),
+        (&["lim_{h->0} (6h+h^2)/h", "= lim_{h->0} (6+2h)/1", "= 6"], "PGG"),
+        (&["lim_{x->inf} 3x/(3x+2)", "= lim_{x->inf} (3x+2)/(3x+2)", "= 1"], "P-G"),
+        (&["lim_{h->0} ((3+h)^2-9)/h = lim_{h->0} (6+h) = 6"], "G"),
+        (&["lim_{h->0} ((3+h)^2-9)/h = lim_{h->0} (6h+2h^2)/h = 6"], "-"),
+        (&["lim_{h->0} ((x+h)^2-x^2)/h = lim_{h->0} (2xh+h^2)/h = lim_{h->0} (2x+2h) = 2x"], "-"),
+        // A factor let go to its value early, or terms dropped: left open.
+        (&["lim_{x->0} (x^2+x)(x+2)/x", "= lim_{x->0} (x^2+x)*2/x", "= 2"], "P-G"),
+        (&["lim_{x->0} (x^3+5x^2+3x)/x", "= lim_{x->0} (5x+3)", "= 3"], "P-G"),
+        (&["lim_{x->0+} x ln(x)", "= lim_{x->1+} ln(x)/(1/x)", "= 0"], "P-G"),
+        (&["lim_{x->inf} (3x^2+1)/(x^2-5)", "= lim_{x->inf} (3x^2+2)/(x^2-5)", "= 3"], "P-G"),
+        // The next exercise starts clean: its own slip is its own.
+        (&["lim_{x->1} (x^2-1)/(x-1) = 3", "lim_{x->2} (x^2-4)/(x-2)", "= lim_{x->2} (x+2)", "= 5"], "RPGR"),
+    ] {
+        assert_eq!(marks(lines), want, "{lines:?}");
+    }
+    // A wrong line names what it was judged against, so a sure reading of
+    // both can show it.
+    let (_, deps) = check_with_deps(&["lim_{x->2} (x^2-4)/(x-2)", "= 5", "= 6"]);
+    assert_eq!(deps[1..], [Some(vec![0]), Some(vec![0, 1])]);
 }

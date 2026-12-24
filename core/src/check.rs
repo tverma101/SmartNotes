@@ -606,8 +606,8 @@ fn check_exact_with_deps(
     // belonging to the run. Substitution definitions scope the run.
     let chain_ctx = ChainContext::new(lines);
     let mut chain_question: Option<usize> = None;
-    // The last line of an open limit page, and the index of its first
-    // wrong step when there is one.
+    // The last line of an open limit page that holds, and the index of
+    // the page's first wrong step when there is one.
     let mut limit_page_prev: Option<usize> = None;
     let mut limit_root: Option<usize> = None;
     // The line a mean value page is solving, `f'(c) = (f(b) - f(a))/(b - a)`.
@@ -761,28 +761,42 @@ fn check_exact_with_deps(
             // This lane runs before the function-page lane: when it can
             // decide a step it agrees with that lane, and when it
             // cannot it returns nothing and the page lane decides.
-            let prev_ok = limit_page_prev.is_some_and(|prev_at| {
-                (prev_at + 1..i).all(|idx| chain_ctx.is_context_line(lines[idx]))
+            // The page's own wrong and open lines are stepped over: the next
+            // line is compared with the last one that holds.
+            let page_prev = limit_page_prev.filter(|&prev_at| {
+                (prev_at + 1..i).all(|idx| {
+                    chain_ctx.is_context_line(lines[idx])
+                        || lines[idx].trim_start().starts_with('=')
+                            && matches!(
+                                states[idx],
+                                LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(StepError::UnsupportedLimit)
+                            )
+                })
             });
-            if prev_ok {
-                if let Some(step) =
-                    crate::math::limit_page_step(lines[limit_page_prev.unwrap()], rest)
-                {
+            if let Some(prev_at) = page_prev {
+                if let Some(step) = crate::math::limit_page_step(lines[prev_at], rest) {
                     bounded = None;
                     bounded_root = None;
+                    // The page's question may have a chain open too, whose
+                    // checks found a wrong line this one follows.
+                    let page_root = limit_root.or(chain_root.filter(|_| chain_question.is_some()));
                     if step.holds {
-                        states.push(if limit_root.is_some() {
+                        states.push(if page_root.is_some() {
                             LineState::Recovered
                         } else {
                             LineState::Proven
                         });
+                        limit_page_prev = Some(i);
+                    } else if step.counterexample.is_none() {
+                        states.push(LineState::Unsupported(StepError::UnsupportedLimit));
                     } else {
+                        deps[i] = Some(std::iter::once(prev_at).chain(page_root.filter(|&at| at != prev_at)).collect());
                         let counterexample = step
                             .counterexample
                             .unwrap_or_else(|| {
                                 Counterexample::identity(crate::math::Rational::ZERO)
                             });
-                        if let Some(carried) = limit_root {
+                        if let Some(carried) = page_root {
                             states.push(LineState::Carried {
                                 root: carried,
                                 counterexample,
@@ -790,9 +804,11 @@ fn check_exact_with_deps(
                         } else {
                             states.push(LineState::Wrong { counterexample });
                             limit_root = Some(i);
+                            if chain_question.is_some() {
+                                chain_root = Some(i);
+                            }
                         }
                     }
-                    limit_page_prev = Some(i);
                     chain_tail = i;
                     continue;
                 }
@@ -940,6 +956,7 @@ fn check_exact_with_deps(
             states.push(LineState::Premise);
             if is_limit(line) {
                 limit_page_prev = Some(i);
+                limit_root = None;
             }
             chain_question = Some(i);
             chain_last = Some(value.clone());
@@ -1213,11 +1230,12 @@ fn check_exact_with_deps(
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // A new question: no earlier page's mistake or chain reaches it.
+            limit_root = None;
+            chain_question = None;
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
-                if limit_root.is_none() {
-                    limit_root = Some(i);
-                }
+                limit_root = Some(i);
             }
             states.push(state);
             limit_page_prev = Some(i);
