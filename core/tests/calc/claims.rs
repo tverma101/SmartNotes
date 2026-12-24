@@ -178,6 +178,40 @@ fn near_miss_derivatives_and_integrals_are_red() {
     }
 }
 
+/// The chain rule on a sine, cosine or their like: what stands inside, the
+/// power left over and the sign are all part of the answer.
+#[test]
+fn the_chain_rule_inside_a_trig_function_is_judged_whole() {
+    for line in [
+        "d/dx (sin(x^2)) = 2x cos(x*x)",
+        "d/dx (sin^2(x^2+x)) = 2(2x+1) sin(x^2+x) cos(x^2+x)",
+        "int 2(2x+1) sin(x^2+x) cos(x^2+x) dx = sin(x^2+x)^2 + C",
+        "d/dx (1/sin(x^2)) = -2x cos(x^2)/sin(x^2)^2",
+        "d/dx (x cos(x^2)^3) = cos(x^2)^3 - 6x^2 cos(x^2)^2 sin(x^2)",
+        "d/dx (cot(x^2)) = -2x csc(x^2)^2",
+        "d/dx (ln|cot(x)|) = -csc(x) sec(x)",
+        "d/dx (ln|sin(2x)|) = 2 cot(2x)",
+        "d/dx (int_0^(x^2) sin(t) dt) = 2x sin(x^2)",
+    ] {
+        assert!(is_green(line), "true claim must be green: {line}");
+    }
+    for line in [
+        // The inside dropped, or swapped for its own derivative.
+        "d/dx (sin(x^2)) = 2x cos(x)",
+        "d/dx (sin(x^2)) = 2x cos(2x)",
+        "int 2x cos(x) dx = sin(x^2) + C",
+        "d/dx (int_0^(x^2) sin(t) dt) = 2x sin(x)",
+        "d/dx (ln|sin(2x)|) = 2 cot(x)",
+        // The power brought down, and what it leaves behind forgotten.
+        "d/dx (sin(x^2)^2) = 4x cos(x^2)",
+        "d/dx (1/sin(x^2)) = -2x cos(x^2)",
+        "d/dx (cot(x^2)) = 2x sin(x^2)^2",
+        "d/dx (cot(x^2)) = 2x csc(x^2)^2",
+    ] {
+        assert!(is_wrong(line), "wrong claim must be red: {line}");
+    }
+}
+
 #[test]
 fn unproved_lookalikes_stay_grey() {
     for line in [
