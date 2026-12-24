@@ -2705,6 +2705,116 @@ fn pages_can_be_added_moved_copied_and_removed() {
     assert_eq!((d.ink(), d.app.note().unwrap().pages.len(), page(&d)), (1, 1, 0));
 }
 
+/// Two boxes on two pages, the panel open for the first.
+fn panel_desk() -> Desk {
+    let mut d = Desk::with(|a| {
+        let mut n = live_note();
+        let mut below = n.questions[0].clone();
+        below.frame.y += 1528.0;
+        n.pages.push(Default::default());
+        n.questions.push(below);
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    });
+    d.app.look_at(Some(0));
+    d.wait(0.5);
+    d.press(Hit::QuestionPanel(0));
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    d
+}
+
+#[test]
+fn the_question_panel_never_turns_to_another_question() {
+    let mut d = panel_desk();
+    // More room, given or taken back, leaves the box where it is.
+    d.app.tap(Hit::QuestionRoom(0));
+    d.wait(0.5);
+    d.app.undo();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    assert!(d.app.place(Hit::QuestionRoom(0)).is_some(), "the question is still in focus");
+
+    // The page moves down, and its number goes to the other page's box.
+    d.app.tap(Hit::PageUp(1));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None);
+
+    // Undoing a page put before moves the numbers' boxes the same way.
+    d.app.tap(Hit::PageBefore(0));
+    d.app.look_at(Some(0));
+    d.wait(0.5);
+    d.press(Hit::QuestionPanel(0));
+    d.app.undo();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert_eq!(d.app.place(Hit::QuestionRoom(0)), None, "nor is another question in focus");
+
+    // Swapped pages with a box at the same spot trade the number itself.
+    d.app.tap(Hit::PageUp(1));
+    d.app.look_at(Some(0));
+    d.wait(0.5);
+    d.press(Hit::QuestionPanel(0));
+    // Writing in it, and taking that back, is no page change.
+    draw_line(&mut d, 180.0);
+    d.app.undo();
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    d.app.undo();
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert_eq!(d.app.place(Hit::QuestionRoom(0)), None);
+}
+
+#[test]
+fn back_puts_the_question_panel_away_first() {
+    let mut d = panel_desk();
+    assert!(d.app.back());
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert!(d.app.place(Hit::QuestionPanel(0)).is_some(), "the question is still in focus");
+}
+
+#[test]
+fn the_pages_and_the_question_panel_take_turns() {
+    let mut d = panel_desk();
+    d.app.tap(Hit::Panel);
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), None);
+    assert!(d.app.place(Hit::GoPage(0)).is_some(), "the pages can be reached");
+    d.app.tap(Hit::QuestionPanel(0));
+    d.wait(0.5);
+    assert_eq!(d.app.shown_question_panel(), Some(0));
+    assert_eq!(d.app.place(Hit::GoPage(0)), None);
+}
+
+#[test]
+fn each_mistake_waits_behind_the_panels_button() {
+    use smartnotes::reader::Fixture;
+    let mut d = live_desk();
+    draw_line(&mut d, 280.0);
+    let read = |d: &mut Desk, lines: [&str; 3]| {
+        let n = d.app.note().unwrap().clone();
+        assert!(d.app.read_due(&mut Fixture::for_lines(&n, 0, &lines.map(strong_read))));
+        d.wait(0.5);
+    };
+    read(&mut d, ["2x+6=14", "2x=8", "x=5"]);
+    d.app.tap(Hit::QuestionPanel(0));
+    d.wait(0.5);
+    d.press(Hit::QuestionPanelShow);
+    assert_eq!(d.app.place(Hit::QuestionPanelShow), None, "the corrected step is shown");
+
+    // Writing on and taking it back reads the same mistake again. It stays
+    // shown; the next mistake doesn't.
+    draw_line(&mut d, 380.0);
+    d.app.undo();
+    d.wait(0.5);
+    read(&mut d, ["2x+6=14", "2x=8", "x=5"]);
+    assert_eq!(d.app.place(Hit::QuestionPanelShow), None);
+    d.app.undo();
+    draw_line(&mut d, 300.0);
+    read(&mut d, ["2x+6=14", "2x=8", "2x=9"]);
+    assert!(d.app.place(Hit::QuestionPanelShow).is_some(), "the next corrected step waits to be asked for");
+}
+
 #[test]
 fn the_wheel_scrolls_the_pages_panel_under_the_pointer() {
     use smartnotes::model::{Note, Page};
