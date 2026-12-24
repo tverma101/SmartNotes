@@ -2433,6 +2433,7 @@ fn a_step_may_add_a_root_with_no_true_one_to_keep_or_with_the_logarithms_still_t
         ("2x/(x-3) = 6/(x-3)", "2x = 6"),
         ("1/(x-2) = 3/(x+2) - 6x/(x^2-4)", "x+2 = 3(x-2) - 6x"),
         ("sqrt(2x+3) = -3", "2x+3 = 9"),
+        ("2sqrt(x) = -6", "4x = 36"),
         ("sqrt(x-3) = sqrt(2x-1)", "x-3 = 2x-1"),
     ] {
         assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before} ;; {after}");
@@ -2446,6 +2447,10 @@ fn a_step_may_add_a_root_with_no_true_one_to_keep_or_with_the_logarithms_still_t
         ("sqrt(2x+3) = -3", "2x+3 = -9"),
         ("sqrt(x^2+9) = 5", "x+3 = 5"),
         ("sqrt(x^2+7) = 4", "2x+7 = 16"),
+        // A lost sign with nothing squared.
+        ("sqrt(x+1)+5 = 2", "sqrt(x+1) = 3"),
+        ("2sqrt(x) = -6", "sqrt(x) = 3"),
+        ("x sqrt(x+1) = -2x", "x sqrt(x+1) = 2x"),
     ] {
         assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
     }
@@ -2476,13 +2481,16 @@ fn answers_side_by_side_are_two_answers() {
         // Still one value carried by equals signs.
         ("x=2", "x=2=2"),
         ("x=1", "2x=x+1=2"),
+        ("x=3", "6=2 x=6"),
     ] {
         assert_eq!(check_step(before, after), Step::Right, "{before} ;; {after}");
     }
     for (before, after) in [("x^2-5x+6=0", "x=2 x=4"), ("|x-3|=x-5", "x=8/3 x=4")] {
         assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
     }
-    assert_eq!(check_step("x^2-5x+6=0", "x-2=0 x-3=0"), Step::Unsupported(StepError::ManyEquals));
+    for (before, after) in [("x^2-5x+6=0", "x-2=0 x-3=0"), ("(x-2)^2=36", "x-2=6 x-2=-6"), ("(2x-1)^2=25", "2x-1=52x-1=-5"), ("x^2-5x+6=0", "2x=4 3x=9")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ManyEquals), "{before} ;; {after}");
+    }
 }
 
 #[test]
@@ -2494,6 +2502,14 @@ fn y_is_an_unknown_like_x() {
         assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before}");
     }
     assert!(matches!(check_step("y^2=9", "y=±4"), Step::Wrong { .. }));
+}
+
+#[test]
+fn both_answers_of_a_plus_minus_may_be_joined_by_and() {
+    for (before, after) in [("y-1=±6", "y=-5 and y=7"), ("x-1=±6", "x=7 and x=-5"), ("x=3 and x=-3", "x=±3")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::MixedBranches), "{before} ;; {after}");
+    }
+    assert!(matches!(check_step("y-1=±6", "y=-5 and y=8"), Step::Wrong { .. }));
 }
 
 #[test]

@@ -6,16 +6,21 @@ pub(super) enum LineSet {
     Inequality(InequalitySet),
 }
 
-/// Whether a chain is really answers side by side, as in `x=2 x=3`: a middle
-/// part that is one answer's number and the next one's letter. Read as
-/// `x = 2x = 3` it would make two true roots false.
+/// Whether a chain is really equations side by side, as in `x=2 x=3`: a middle
+/// part that is one equation's number and the next one's left side, which is
+/// the first one's again or comes after a space. Read as `x = 2x = 3` it would
+/// make two true roots false.
 fn side_by_side(parts: &[&str]) -> bool {
-    let first = parts.first().is_some_and(|part| part.trim() == "x");
+    let Some(first) = parts.first().map(|part| part.trim()).filter(|first| first.contains('x')) else { return false };
+    let closed = |text: &str| parse(text).ok().filter(|e| !e.names_x()).map(|e| e.constant());
     parts.windows(3).any(|three| {
-        three[1].split_once('x').is_some_and(|(number, rest)| {
-            let number = parse(number).ok().filter(|e| !e.names_x()).map(|e| e.constant());
-            number.is_some_and(|value| first && rest.trim().is_empty() || value == Some(Rational::ZERO))
-        })
+        let middle = three[1].trim();
+        middle.strip_suffix(first).is_some_and(|number| closed(number).is_some())
+            || middle.match_indices(' ').any(|(at, _)| {
+                let next = middle[at..].trim_start();
+                next.starts_with(|c: char| c == '(' || c.is_alphanumeric()) && next.contains('x') && closed(&middle[..at]).is_some()
+            })
+            || middle.split_once('x').is_some_and(|(number, _)| closed(number) == Some(Some(Rational::ZERO)))
     })
 }
 

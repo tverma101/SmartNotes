@@ -271,7 +271,7 @@ fn weigh(previous: &str, current: &str) -> Option<Step> {
         // A root of the line above that is certainly gone.
         let lost = |root: &Expr| value(root).is_some_and(|here| misses(&after.poly, here) && after.exact.iter().all(|seen| value(seen).is_some_and(|seen| seen.apart(here))));
         let kept = before.poly.div_exact(&shared).ok()?.real_roots().ok()? == 0 && !before.exact.iter().any(lost);
-        if pending(current) && kept && comes_in(previous, &Expr::Number(at)) {
+        if pending(current) && kept && comes_in(previous, current, &Expr::Number(at)) {
             // `x = 0 or ln(x) = 0` under `x ln(x) = 0`, and two logarithms
             // joined into one: a root still to be thrown out, not an answer.
             return Some(Step::Unsupported(StepError::ExtraSolutions));
@@ -327,37 +327,54 @@ fn pending(line: &str) -> bool {
 /// may add one.
 pub(super) fn all_come_in(previous: &str, current: &str) -> bool {
     let Ok(LineSet::Equation(list)) = parse_relation_line(current) else { return false };
-    !list.everything && real_numbers(&list.roots).is_some_and(|roots| roots.iter().all(|at| comes_in(previous, at)))
+    !list.everything && real_numbers(&list.roots).is_some_and(|roots| roots.iter().all(|at| comes_in(previous, current, at)))
 }
 
-/// Whether the one equation in `line` has no value at `at`, as after clearing
-/// a fraction or joining logarithms, or holds there with another sign on one
-/// of its square roots, as after squaring. Unsure is yes.
-fn comes_in(line: &str, at: &Expr) -> bool {
-    let Some((Ok(l), Ok(r))) = split_exact_equality(line).map(|(l, r)| (parse(l), parse(r))) else { return false };
-    let Some([at, _]) = either_sign(at, 0.0).and_then(|values| values.first().copied()) else { return true };
-    let (Some(l), Some(r)) = (either_sign(&l, at), either_sign(&r, at)) else { return true };
+/// Whether the one equation in `previous` has no value at `at`, as after
+/// clearing a fraction or joining logarithms, or holds there with another sign
+/// on one of its square roots, as after squaring. Squaring leaves fewer roots:
+/// `sqrt(x) = 3` under `2sqrt(x) = -6` only lost a sign. Unsure is yes.
+fn comes_in(previous: &str, current: &str, at: &Expr) -> bool {
+    let Some((Ok(l), Ok(r))) = split_exact_equality(previous).map(|(l, r)| (parse(l), parse(r))) else { return false };
+    let Some([at, _]) = values(at, 0.0, false).and_then(|values| values.first().copied()) else { return true };
+    let squared = square_roots(current) < square_roots(previous);
+    let (Some(l), Some(r)) = (values(&l, at, squared), values(&r, at, squared)) else { return true };
     l.iter().any(|l| r.iter().any(|r| {
         (l[0] - r[0]).hypot(l[1] - r[1]) <= 1e-6 * (1.0 + l[0].hypot(l[1]) + r[0].hypot(r[1]))
     }))
 }
 
-/// The values `expr` has at `x = at` as each of its square roots and bars
-/// takes either sign, as complex numbers so that the root of a negative is one
-/// too, or None where it has none or too many.
-fn either_sign(expr: &Expr, at: f64) -> Option<Vec<[f64; 2]>> {
+/// How many different square roots a line writes.
+fn square_roots(line: &str) -> usize {
+    let mut found: Vec<&str> = line.split("sqrt").skip(1).map(|rest| {
+        let mut depth = 0;
+        let end = rest.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth <= 0
+        });
+        &rest[..end.unwrap_or(rest.len())]
+    }).collect();
+    found.sort_unstable();
+    found.dedup();
+    found.len()
+}
+
+/// The value `expr` has at `x = at`, or with `signs` every value as its square
+/// roots and bars take either sign, as complex numbers so that the root of a
+/// negative is one too, or None where it has none or too many.
+fn values(expr: &Expr, at: f64, signs: bool) -> Option<Vec<[f64; 2]>> {
     let times = |a: [f64; 2], b: [f64; 2]| [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
     let under = |a: [f64; 2]| {
         let size = a[0].hypot(a[1]);
         (size > 1e-12).then(|| [a[0] / size / size, -a[1] / size / size])
     };
     let real = |v: &[f64; 2]| (v[1] == 0.0).then_some(v[0]);
-    let each = |a: &Expr, f: &dyn Fn([f64; 2]) -> Option<[f64; 2]>| either_sign(a, at)?.into_iter().map(f).collect::<Option<Vec<_>>>();
+    let each = |a: &Expr, f: &dyn Fn([f64; 2]) -> Option<[f64; 2]>| values(a, at, signs)?.into_iter().map(f).collect::<Option<Vec<_>>>();
     let both = |a: &Expr, b: &Expr, f: &dyn Fn([f64; 2], [f64; 2]) -> Option<[f64; 2]>| {
-        let (a, b) = (either_sign(a, at)?, either_sign(b, at)?);
+        let (a, b) = (values(a, at, signs)?, values(b, at, signs)?);
         a.iter().flat_map(|a| b.iter().map(|b| f(*a, *b))).collect::<Option<Vec<_>>>()
     };
-    let signed = |values: Vec<[f64; 2]>| values.into_iter().flat_map(|v| [v, [-v[0], -v[1]]]).collect::<Vec<_>>();
+    let signed = |values: Vec<[f64; 2]>| values.into_iter().flat_map(|v| [Some(v), signs.then_some([-v[0], -v[1]])]).flatten().collect::<Vec<_>>();
     match expr {
         Expr::Number(value) => Some(vec![[value.numer() as f64 / value.denom() as f64, 0.0]]),
         Expr::X => Some(vec![[at, 0.0]]),

@@ -852,7 +852,10 @@ fn check_plus_minus(previous: &str, current: &str) -> Step {
         }
         _ => {}
     }
-    if previous.contains('x') || current.contains('x') || sole_letter(&[previous, current]).is_some() {
+    // `x = 7 and x = -5` names both answers of a `±`, though it says that
+    // one `x` is both. It is wrong only when it is with `or` as well.
+    let both = [previous, current].iter().any(|line| line.contains(" and ") && !line.contains(['<', '>', '≤', '≥', '≠']));
+    if both || previous.contains('x') || current.contains('x') || sole_letter(&[previous, current]).is_some() {
         let branches = |line: &str| {
             if line.contains('±') {
                 format!("{} or {}", line.replace('±', "+"), line.replace('±', "-"))
@@ -860,9 +863,11 @@ fn check_plus_minus(previous: &str, current: &str) -> Step {
                 line.to_string()
             }
         };
-        match check_step_plain(&branches(previous), &branches(current)) {
-            Step::Right => return Step::Right,
+        let read = |line: &str| if both { branches(line).replace(" and ", " or ") } else { branches(line) };
+        match check_step_plain(&read(previous), &read(current)) {
             Step::Wrong { counterexample } => return Step::Wrong { counterexample },
+            _ if both => return Step::Unsupported(StepError::MixedBranches),
+            Step::Right => return Step::Right,
             Step::Unsupported(StepError::ExtraSolutions) => return Step::Unsupported(StepError::ExtraSolutions),
             Step::Unsupported(_) => {}
         }
