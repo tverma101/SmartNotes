@@ -2850,6 +2850,71 @@ fn a_late_refusal_leaves_the_recording_running_now_alone() {
     assert_eq!(d.app.wake(), None, "and the app comes to rest");
 }
 
+/// The app went out of view and was then killed: no frame came between.
+fn killed_unseen(d: Desk, dir: &Path) -> App {
+    drop(d);
+    App::load(1200.0, 750.0, 2.0, dir)
+}
+
+#[test]
+fn a_recording_stopped_by_leaving_the_app_survives_a_kill() {
+    let dir = folder("leave-recording");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    d.app.tap(Hit::Record);
+    let id = match d.app.asks.last() {
+        Some(Ask::Record(id)) => *id,
+        ask => panic!("expected a recording request, got {ask:?}"),
+    };
+    d.app.recording_started(id, d.t);
+    let clip = dir.join(format!("clip-{id}.m4a"));
+    std::fs::write(&clip, b"sound").unwrap();
+    d.wait(9.0);
+    // Android pauses the app, which saves it, and only then stops the recorder.
+    d.app.hide();
+    d.app.recording_stopped();
+    let app = killed_unseen(d, &dir);
+    let n = app.notes.iter().find(|n| n.id == note).expect("the note");
+    assert_eq!(n.clips.iter().map(|c| (c.id, c.seconds)).collect::<Vec<_>>(), vec![(id, 9)]);
+    assert!(clip.exists(), "the sound is not collected as an orphan");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pdf_that_finishes_importing_out_of_view_survives_a_kill() {
+    let dir = folder("leave-import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Solve x + 2 = 3");
+    d.wait(1.0);
+    d.app.hide();
+    d.app.pdf_ready(id, 1, 1, "Algebra sheet");
+    let app = killed_unseen(d, &dir);
+    let n = app.notes.iter().find(|n| n.id == note).expect("the note");
+    assert_eq!((n.name.as_str(), n.pages.len()), ("Algebra sheet", 2));
+    for p in &n.pages {
+        assert!(dir.join(format!("asset-{}.png", p.back.expect("a printed page"))).exists(), "its pages are kept too");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_change_with_no_frame_to_come_can_be_saved_at_once() {
+    let dir = folder("leave-pending");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    d.wait(1.0);
+    d.drag(Kind::Pen, [300.0, 300.0], [420.0, 300.0]);
+    d.app.save_pending();
+    let app = killed_unseen(d, &dir);
+    let n = app.notes.iter().find(|n| n.id == note).expect("the note");
+    assert_eq!(n.live_items().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn dropping_a_recording_asks_first() {
     let mut d = Desk::new();

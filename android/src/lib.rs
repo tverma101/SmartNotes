@@ -717,6 +717,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         let Some(a) = &mut app else { continue };
         pass_on(std::mem::take(&mut a.asks));
         let Some((screen, _)) = &mut out else {
+            // Nothing is drawn out of view, so no frame saves what just came
+            // in, and Android may end the process at any time.
+            a.save_pending();
             continue;
         };
         let t = now();
