@@ -114,8 +114,8 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     let alone = matches!(check_step("", current), Step::Wrong { .. });
     let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let previous_numbers = numbers(previous);
-    let turned = if alone { turned_over(&chars, open.clone()) } else { Vec::new() };
-    let mut best: Option<(u8, u8, Repair)> = None;
+    let turned = turned_over(&chars, answer_span(&chars));
+    let mut best: Option<((u8, bool, u8), Repair)> = None;
     // Plain repairs and clumsy ones are counted apart: a clumsy repair
     // beside a plain one does not make the plain one's place uncertain.
     let mut proven: [std::collections::HashSet<(usize, usize, String)>; 2] = Default::default();
@@ -123,18 +123,23 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
         if edit.start < min_start || edit.start < open.start || edit.end > open.end {
             continue;
         }
-        // Nobody answers `1*3` where they wrote `1/3`.
-        if edit.replacement == "*" && turned.iter().any(|t| (t.start..t.end).contains(&edit.start)) {
+        // Nobody answers a question with `2*3` where they wrote `2/3`.
+        if alone && edit.replacement == "*" && turned.iter().any(|t| (t.start..t.end).contains(&edit.start)) {
             continue;
         }
         let line = apply(&chars, edit);
         if line == current || check_step(previous, &line) != Step::Right {
             continue;
         }
+        // `a+0=8` proves under `a=8`, and tells nobody anything.
+        if spare(&line, '0') > spare(current, '0') {
+            continue;
+        }
         // A true repair that writes the answer clumsily, or changes a sign
         // and a number at once, still counts, but any plainer one is shown
         // first.
-        let two_changes = edit.kind == Kind::Number && !chars[edit.start].is_ascii_digit();
+        // Nought has no sign to change.
+        let two_changes = edit.kind == Kind::Number && edit.replacement != "0" && !chars[edit.start].is_ascii_digit();
         let awkward = u8::from(two_changes || clumsy(&line) > clumsy(current));
         proven[usize::from(awkward)].insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
@@ -144,15 +149,17 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
             from: chars[edit.start..edit.end].iter().collect(),
             to: edit.replacement.clone(),
         };
-        let key = (awkward, edit.rank, edit.start, edit.end, repair.to.clone());
-        let better = best
-            .as_ref()
-            .is_none_or(|(old_awkward, rank, old)| key < (*old_awkward, *rank, old.start, old.end, old.to.clone()));
+        // A number copied from the line above is likelier right than a new one.
+        let copied = repair.from.parse().is_ok_and(|n: i128| previous_numbers.contains(&n));
+        let likely = (awkward, copied, edit.rank);
+        let key = (likely, edit.start, edit.end, repair.to.clone());
+        let better =
+            best.as_ref().is_none_or(|(old_likely, old)| key < (*old_likely, old.start, old.end, old.to.clone()));
         if better {
-            best = Some((awkward, edit.rank, repair));
+            best = Some((likely, repair));
         }
     }
-    let best = best.and_then(|(_, _, repair)| match map {
+    let best = best.and_then(|(_, repair)| match map {
         Some(map) => written_repair(repair, original_previous, original_current, map),
         None => Some(repair),
     });
@@ -212,12 +219,14 @@ fn turned_over(chars: &[char], answer: std::ops::Range<usize>) -> Vec<Edit> {
         .collect()
 }
 
-/// How many roots and powers of nought or one a line holds. A repair that
-/// adds one may be true, but it is not how anybody writes the answer.
+/// How many roots and powers of nought or one, and factors of one, a line
+/// holds. A repair that adds one may be true, but it is not how anybody writes
+/// the answer.
 fn clumsy(line: &str) -> usize {
     let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
     let signs = ["+-", "-+", "--", "++"].iter().map(|run| compact.matches(run).count()).sum::<usize>();
     signs
+        + spare(line, '1')
         + ["sqrt(0)", "sqrt(1)", "^0", "^1", "^(0)", "^(1)"]
             .iter()
             .map(|form| {
@@ -226,6 +235,26 @@ fn clumsy(line: &str) -> usize {
                     .count()
             })
             .sum::<usize>()
+}
+
+/// How many noughts are added or multiplied in (`n-0`, `0t`), or how many ones
+/// multiplied in (`1t`, `1*3`).
+fn spare(line: &str, digit: char) -> usize {
+    let chars: Vec<char> = line.chars().collect();
+    let sign: &[char] = if digit == '0' { &['+', '-', '−', '–'] } else { &['*', '×'] };
+    numbers_in(&chars)
+        .into_iter()
+        .filter(|&(start, end)| {
+            let before = chars[..start].iter().rev().find(|c| !c.is_whitespace());
+            let after = chars[end..].iter().find(|c| !c.is_whitespace());
+            chars[start..end] == [digit]
+                && !matches!(before, Some('.' | '_' | '^'))
+                && after != Some(&'.')
+                && (chars.get(end).is_some_and(|c| c.is_alphabetic() || *c == '(')
+                    || before.is_some_and(|c| sign.contains(c))
+                    || digit == '1' && after.is_some_and(|c| sign.contains(c)))
+        })
+        .count()
 }
 
 struct Edit {
@@ -412,6 +441,12 @@ fn edits(
         for &v in pairs.iter().filter(|&&v| v != n).take(32) {
             out.extend(number_edit(chars, start, end, v, 5));
         }
+        // `3(k+7)` to `3k+7`: the 7 is 21.
+        if previous_numbers.contains(&n) {
+            for v in previous_numbers.iter().take(32).filter_map(|by| n.checked_mul(*by)).filter(|v| *v != n) {
+                out.extend(number_edit(chars, start, end, v, 5));
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for value in values {
             if seen.insert(value.clone()) {
@@ -589,13 +624,23 @@ mod tests {
             ("6(x+1)=48", "x+1=48", "x+1=8"),
             ("100x=4", "x=0.14", "x=0.04"),
             // No sign beside a sign.
-            ("8(x-4)=-16", "8x-4=-16", "8x-4=12"),
+            ("3x+4=16", "3x=-20", "3x=12"),
             ("x+5=5", "x=-5", "x=0"),
             // One change beats two: not `x-2=6`.
             ("sqrt(x+1)=3", "x+1=6", "x+1=9"),
+            // To nought is one change: not `t-8=-2`.
+            ("(t-6)/4=0", "t-6=-2", "t-6=0"),
+            ("(w-2)/3=0", "w-2=-2", "w-2=0"),
+            // No nought to take away and no `1t`.
+            ("(n-2)/7=-7", "n-2=-47", "n-2=-49"),
+            ("5(t+1)=0", "5t+1=0", "5t+5=0"),
+            ("3(k+7)=0", "3k+7=0", "3k+21=0"),
+            ("8(x-4)=-16", "8x-4=-16", "8x-32=-16"),
         ] {
             assert_eq!(repair(previous, current).apply(current).as_deref(), Some(fixed));
         }
+        // No small change makes this right but taking away nought.
+        assert_eq!(hint("8(k-4)=-88", "k-4=-7"), Some(Hint::Generic));
     }
 
     #[test]
@@ -605,6 +650,10 @@ mod tests {
             ("slope((1,2),(4,4)) = 3/2", "slope((1,2),(4,4)) = 2/3"),
         ] {
             assert_eq!(repair("", wrong).apply(wrong).as_deref(), Some(fixed));
+        }
+        // Under a line of its own it is turned over where that proves it.
+        for (previous, wrong, fixed) in [("2w=4", "w=1/2", "w=2"), ("3w=2", "w=3/2", "w=2/3"), ("w/2=3", "w=3/2", "w=3*2")] {
+            assert_eq!(repair(previous, wrong).apply(wrong).as_deref(), Some(fixed));
         }
     }
 
