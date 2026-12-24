@@ -706,7 +706,8 @@ fn check_exact_with_deps(
                     implicit.known.push(k);
                 }
             }
-            if let Some((state, used)) = implicit.judge(&implicit_scope, i) {
+            let held = |k: &usize| matches!(states[*k], LineState::Premise | LineState::Proven | LineState::Recovered);
+            if let Some((state, used)) = implicit.judge(&implicit_scope, i, &(0..i).filter(held).collect::<Vec<_>>()) {
                 bounded = None;
                 bounded_root = None;
                 chain_question = chain_question.filter(|&at| is_side_note(lines[at], line));
@@ -722,7 +723,10 @@ fn check_exact_with_deps(
             bounded = None;
             bounded_root = None;
             if let Some(var) = ChainContext::differential_letter(line) {
+                // `dv = e^(2x) dx` is given before `v` is worked out from it.
+                let given = chain_ctx.definition_line(var).is_some_and(|defined| defined > i);
                 match du_step(line, &chain_ctx) {
+                    ChainVerdict::Wrong(_) if given => states.push(LineState::Premise),
                     ChainVerdict::Right => states.push(LineState::Proven),
                     ChainVerdict::DomainOnly(evidence) => {
                         states.push(LineState::TrigDomainOnly { evidence })
@@ -740,6 +744,9 @@ fn check_exact_with_deps(
                         states.push(LineState::Unsupported(error))
                     }
                 }
+            } else if let Some((given, ChainVerdict::Wrong(counterexample))) = chain_ctx.v_step(lines, i) {
+                deps[i] = Some(vec![given]);
+                states.push(LineState::Wrong { counterexample });
             } else {
                 states.push(LineState::Premise);
             }
@@ -2542,11 +2549,11 @@ struct ImplicitRun {
 impl ImplicitRun {
     /// The line's state and the lines it rests on, or `None` when it is an
     /// exercise of another lane's.
-    fn judge(&mut self, scope: &crate::math::ImplicitScope, i: usize) -> Option<(LineState, Option<Vec<usize>>)> {
+    fn judge(&mut self, scope: &crate::math::ImplicitScope, i: usize, held: &[usize]) -> Option<(LineState, Option<Vec<usize>>)> {
         use crate::math::{ImplicitLine, ImplicitVerdictKind};
         let rate = scope.is_differentiated_at(i);
         let relation = scope.is_relation(i);
-        let verdict = match scope.judge(i, self.last, &self.known) {
+        let verdict = match scope.judge(i, self.last, &self.known, held) {
             ImplicitLine::NotMine => return None,
             ImplicitLine::Unsupported(error) => return Some((LineState::Unsupported(error), None)),
             ImplicitLine::Premise => {

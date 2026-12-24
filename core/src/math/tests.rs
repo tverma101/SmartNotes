@@ -10850,6 +10850,15 @@ fn parametric_elimination_is_exact() {
 }
 
 #[test]
+fn a_radius_and_an_angle_are_two_values() {
+    for (previous, current) in [("r = 6", "theta = pi/3"), ("theta = pi/3", "r = 6"), ("r = 4cos(theta)", "theta = pi/3"), ("r = 4cos(theta)", "r = 2")] {
+        assert!(matches!(check_step(previous, current), Step::Unsupported(_)), "{previous} -> {current}");
+    }
+    assert!(matches!(check_step("r = 6", "r = 5"), Step::Wrong { .. }));
+    assert!(matches!(check_step("r = 4cos(theta)", "r = 4sin(theta)"), Step::Wrong { .. }));
+}
+
+#[test]
 fn polar_randomised_cross_check() {
     // Seeded generator with known truth over 2000 cases: equivalent
     // names and conversions must be right; perturbed ones never right.

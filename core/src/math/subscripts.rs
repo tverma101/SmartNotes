@@ -175,6 +175,8 @@ struct Builder {
     /// Bases that already have a recurrence written with subscripts or
     /// function calls on the page.
     recurred: Vec<char>,
+    /// Bases numbered by Newton's method.
+    iterated: Vec<char>,
 }
 
 impl Builder {
@@ -317,18 +319,8 @@ impl Builder {
     /// Whether `claimed` is one Newton step on from the iterate `prev`, or
     /// from that iterate as the page rounded it, to the places written.
     fn newton_rounds(&self, func: &Func, prev: &SubName, claimed: &str) -> bool {
-        let Some(slope) = diff_expr(&func.expr) else {
-            return false;
-        };
         let starts = [self.values.get(prev), self.rounded.get(prev)];
-        starts.into_iter().flatten().filter_map(ExactConst::as_rational).any(|from| {
-            let from = Expr::Number(from);
-            let next = Expr::Sub(
-                Box::new(from.clone()),
-                Box::new(Expr::Div(Box::new(subst_x(&func.expr, &from)), Box::new(subst_x(&slope, &from)))),
-            );
-            super::definite::expr_rounds_to(&next, claimed)
-        })
+        starts.into_iter().flatten().filter_map(ExactConst::as_rational).any(|from| rounds_on(func, from, claimed))
     }
 
     /// The Newton pattern for this line, if it is written: the proved
@@ -390,6 +382,19 @@ impl Builder {
         None
     }
 
+}
+
+/// Whether `claimed` is the Newton step on from `from`, to the places written.
+fn rounds_on(func: &Func, from: Rational, claimed: &str) -> bool {
+    let Some(slope) = diff_expr(&func.expr) else {
+        return false;
+    };
+    let from = Expr::Number(from);
+    let next = Expr::Sub(
+        Box::new(from.clone()),
+        Box::new(Expr::Div(Box::new(subst_x(&func.expr, &from)), Box::new(subst_x(&slope, &from)))),
+    );
+    super::definite::expr_rounds_to(&next, claimed)
 }
 
 fn replace_bounded(text: &str, find: &str, replacement: &str) -> String {
@@ -632,7 +637,7 @@ impl Builder {
         // A Newton iterate: judged against the true sequence from the
         // starting value, so a wrong iterate does not poison the next.
         if let Some(step) = numeric_index(index) {
-            if step >= 1 {
+            if step >= 1 && self.iterated.contains(&base) {
                 let prev_name = (base, (step - 1).to_string());
                 if let Some(prev_value) = self.values.get(&prev_name).cloned() {
                     if let Some(func) = self.single_func() {
@@ -698,6 +703,52 @@ impl Builder {
         }
     }
 
+    /// The letters numbered by Newton's method on this page: its update is
+    /// written, or one number is the step on from those before it. Points of
+    /// a partition, of a table or two roots are numbered in the same way.
+    fn newton_letters(&self, lines: &[&str]) -> Vec<char> {
+        let mut out = Vec::new();
+        let mut stated: HashMap<(char, i64), &str> = HashMap::new();
+        for line in lines {
+            let Some((left, right)) = split_exact_equality(line.trim()) else { continue };
+            let Some((base, index)) = parse_subscript_name(left) else { continue };
+            if self.newton_pattern(base, &index, right).is_some() {
+                out.push(base);
+            }
+            if let Some(step) = numeric_index(&index) {
+                stated.entry((base, step)).or_insert(right.trim());
+            }
+        }
+        let Some(func) = self.single_func() else { return out };
+        let number = |text: &str| parse(text).ok().filter(|expr| !expr.names_x()).and_then(|expr| const_value(&expr));
+        let steps_on = |(base, first): (char, i64)| -> Option<()> {
+            let mut value = number(stated.get(&(base, first))?)?;
+            for step in first + 1..first + 8 {
+                let next = self.newton_step(func, &value);
+                let said = stated.get(&(base, step));
+                let claimed = said.and_then(|text| number(text)).filter(|claimed| *claimed != value);
+                let rounds = |text: &&str| text.contains('.') && value.as_rational().is_some_and(|from| rounds_on(func, from, text));
+                if claimed.is_some() && (claimed == next || said.is_some_and(rounds)) {
+                    return Some(());
+                }
+                value = next.or(claimed).filter(|next| *next != value)?;
+            }
+            None
+        };
+        // Numbers an equal way apart are a partition, whatever they meet.
+        let evenly = |(base, first): (char, i64)| -> Option<bool> {
+            let [a, b, c] = [first, first + 1, first + 2].map(|at| stated.get(&(base, at)).and_then(|text| number(text)));
+            let (a, b, c) = (a?, b?, c?);
+            Some(b.sub(&a)? == c.sub(&b)?)
+        };
+        for name in stated.keys() {
+            if !out.contains(&name.0) && steps_on(*name).is_some() && evenly(*name) != Some(true) {
+                out.push(name.0);
+            }
+        }
+        out
+    }
+
     fn single_func(&self) -> Option<&Func> {
         if self.funcs.len() == 1 && self.conflicted.is_empty() {
             self.funcs.values().next()
@@ -717,6 +768,7 @@ impl SubscriptScope {
             rounded: HashMap::new(),
             verdicts: HashMap::new(),
             recurred: Vec::new(),
+            iterated: Vec::new(),
         };
         for (at, line) in lines.iter().enumerate() {
             if line.trim().len() > 8192 {
@@ -741,6 +793,7 @@ impl SubscriptScope {
                 }
             }
         }
+        builder.iterated = builder.newton_letters(lines);
         for (at, line) in lines.iter().enumerate() {
             if line.trim().len() > 8192 {
                 continue;
