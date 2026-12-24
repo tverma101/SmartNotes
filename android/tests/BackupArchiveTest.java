@@ -120,9 +120,15 @@ public final class BackupArchiveTest {
             // rejected before ZipFile can allocate/read that directory.
             ByteArrayOutputStream metadata = new ByteArrayOutputStream();
             try (ZipOutputStream z = new ZipOutputStream(metadata)) {
-                for (int i = 0; i < 130; i++) {
+                z.putNextEntry(new ZipEntry("library.json"));
+                z.write(bytes("{}"));
+                z.closeEntry();
+                // Some JDKs limit the entire CEN record, including its
+                // name and header, to 65535 bytes. Use legal comments
+                // and enough entries to exceed the aggregate 8 MiB cap.
+                for (int i = 0; i < 270; i++) {
                     ZipEntry e = new ZipEntry("ignored-" + i);
-                    e.setComment("x".repeat(65535));
+                    e.setComment("x".repeat(32768));
                     z.putNextEntry(e);
                     z.closeEntry();
                 }
