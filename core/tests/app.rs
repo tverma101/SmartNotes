@@ -14093,6 +14093,104 @@ fn a_backup_with_pictures_comes_back_only_once() {
     std::fs::remove_dir_all(to).unwrap();
 }
 
+/// Copies the backup folder `from` to where a shell unpacks one.
+fn unpack_backup(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn a_restore_says_which_notes_did_not_come_back() {
+    let (from, to) = (folder("told-from"), folder("told-to"));
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    app.save();
+    let had = app.notes.len();
+    unpack_backup(&to, &from);
+    let backup = from.join("restore");
+    let restore = |app: &mut App| {
+        unpack_backup(&backup, &to);
+        app.restored();
+        app.shown_toast().unwrap_or_default().to_string()
+    };
+    assert_eq!(restore(&mut app), "You already have everything in that backup");
+
+    // One is only in the trash here.
+    app.notes[0].trashed = Some(smartnotes::store::now());
+    assert_eq!(restore(&mut app), "1 note in that backup is in Trash");
+    app.notes[0].trashed = None;
+
+    // A note cut short, and one from a newer version of the app.
+    std::fs::write(backup.join("note-900.bin"), b"\x01nonsense").unwrap();
+    assert_eq!(restore(&mut app), "1 note in that backup won't open");
+    std::fs::write(backup.join("note-901.bin"), b"\xffnewer").unwrap();
+    assert_eq!(restore(&mut app), "2 notes in that backup won't open");
+    assert_eq!(app.notes.len(), had);
+    app.notes.pop();
+    assert_eq!(restore(&mut app), "Brought back 1 note. 2 more won't open.");
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
+}
+
+#[test]
+fn a_damaged_backup_brings_back_what_it_still_holds() {
+    let (from, to) = (folder("cut-from"), folder("cut-to"));
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    stage_page(&from, 500, "1. Solve x + 2 = 3");
+    d.app.pages_ready(500, 1, "Sheet");
+    d.app.save();
+    let sheets = |a: &App| a.notes.iter().filter(|n| n.name == "Sheet").count();
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    let had = app.notes.len();
+    let cut = |app: &mut App, whole: bool| {
+        unpack_backup(&from, &to);
+        if whole {
+            return app.restored();
+        }
+        // The shell stopped before the pictures.
+        for e in std::fs::read_dir(to.join("restore")).unwrap().flatten() {
+            if e.file_name().to_string_lossy().starts_with("asset-") {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+        }
+        app.restored_partly();
+    };
+    cut(&mut app, false);
+    assert_eq!((app.notes.len(), sheets(&app)), (had + 1, 1));
+    assert_eq!(app.shown_toast(), Some("Brought back 1 note. The rest is damaged."));
+    cut(&mut app, false);
+    assert_eq!(app.notes.len(), had + 1);
+    assert_eq!(app.shown_toast(), Some("Part of that backup is damaged, and nothing new came back"));
+    // The whole backup still brings the pictures the damaged one lost, and
+    // after it the damaged one has nothing to add.
+    cut(&mut app, true);
+    assert_eq!(app.notes.len(), had + 2);
+    app.notes.retain(|n| n.name != "Sheet" || n.pages.iter().all(|p| p.back.is_none_or(|b| to.join(format!("asset-{b}.png")).exists())));
+    assert_eq!(sheets(&app), 1, "the copy with its pictures");
+    cut(&mut app, false);
+    assert_eq!(sheets(&app), 1, "no second copy without them");
+
+    // Nothing in it at all.
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    app.restored_partly();
+    assert_eq!(app.shown_toast(), Some("Couldn't read that backup"));
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
+}
+
+#[test]
+fn a_note_that_will_not_open_is_not_missing_in_silence() {
+    let dir = folder("shut");
+    App::load(1200.0, 750.0, 2.0, &dir);
+    assert_eq!(App::load(1200.0, 750.0, 2.0, &dir).shown_toast(), None);
+    std::fs::write(dir.join("note-900.bin"), b"\x01nonsense").unwrap();
+    assert_eq!(App::load(1200.0, 750.0, 2.0, &dir).shown_toast(), Some("1 note wouldn't open. Its file is kept."));
+    assert!(dir.join("note-900.unreadable").exists());
+    assert_eq!(App::load(1200.0, 750.0, 2.0, &dir).shown_toast(), None, "said once");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_box_scrolled_off_the_page_keeps_its_state_after_an_edit() {
     let mut d = Desk::with(|a| {

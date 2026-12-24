@@ -593,6 +593,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     match what as i64 {
                         KEYBOARD => a.keyboard_gone(),
                         PICTURE | CAMERA => a.picture_ready(id),
+                        RESTORE if count == 0 => a.restored_partly(),
                         RESTORE => a.restored(),
                         OWNER => a.owner_here(),
                         PDF => {

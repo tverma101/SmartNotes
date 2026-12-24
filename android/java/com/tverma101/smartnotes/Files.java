@@ -14,14 +14,18 @@ import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
@@ -32,10 +36,13 @@ final class Files {
     private static final int LARGEST_PICTURE = 2000;
     /** Ids Rust sets aside for one PDF. */
     private static final int MOST_PAGES = 1000;
-    /** Caps on backup zip decompression so a crafted archive cannot fill storage. */
-    private static final long MAX_RESTORE_BYTES = 512L * 1024 * 1024;
-    private static final int MAX_RESTORE_ENTRIES = 10_000;
+    /** The room one file takes at least, however small. */
+    private static final int BLOCK = 4096;
     private static final Object RESTORE_LOCK = new Object();
+    /** Whether a restore has begun since the app started, and so owns its folder. */
+    private static boolean restored;
+
+    private static final class NoRoom extends IOException {}
 
     static final class PrintJob {
         final String name;
@@ -248,6 +255,9 @@ final class Files {
         File[] all = c.getFilesDir().listFiles((d, n) -> KEPT.matcher(n).matches());
         try (OutputStream out = c.getContentResolver().openOutputStream(to, "wt"); ZipOutputStream z = new ZipOutputStream(out)) {
             if (all != null) {
+                // The folders go first, then the writing: a backup cut off on
+                // its way elsewhere then loses pictures or sound before those.
+                Arrays.sort(all, Comparator.comparingInt((File f) -> f.getName().endsWith(".json") ? 0 : f.getName().endsWith(".bin") ? 1 : 2));
                 for (File f : all) {
                     z.putNextEntry(new ZipEntry(f.getName()));
                     java.nio.file.Files.copy(f.toPath(), z);
@@ -261,37 +271,67 @@ final class Files {
         }
     }
 
-    /** Unpacks a backup into a clean "restore" dir with byte and entry caps. Aborts cleanly on error. */
+    /** Unpacks a backup into a clean "restore" dir. A damaged one gives what could be read. */
     static void restore(Context c, Uri from) {
         synchronized (RESTORE_LOCK) {
+            restored = true;
             File into = new File(c.getFilesDir(), "restore");
             ReaderDownload.deleteTree(into);
+            boolean whole;
             try (InputStream in = c.getContentResolver().openInputStream(from)) {
                 if (in == null) throw new IOException("no input stream");
-                try (ZipInputStream z = new ZipInputStream(in)) {
-                    if (!into.mkdirs() && !into.isDirectory()) throw new IOException("no restore dir");
-                    long totalBytes = 0;
-                    int entries = 0;
-                    byte[] buf = new byte[1 << 16];
-                    for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
-                        if (++entries > MAX_RESTORE_ENTRIES) throw new IOException("too many backup entries");
-                        if (e.isDirectory() || !KEPT.matcher(e.getName()).matches()) continue;
-                        File dst = new File(into, e.getName());
-                        try (OutputStream out = new FileOutputStream(dst)) {
-                            for (int n; (n = z.read(buf)) > 0; ) {
-                                totalBytes += n;
-                                if (totalBytes > MAX_RESTORE_BYTES) throw new IOException("backup too large");
-                                out.write(buf, 0, n);
-                            }
+                if (!into.mkdirs() && !into.isDirectory()) throw new IOException("no restore dir");
+                // Rust copies the notes out of here, so a backup may take
+                // half the free space. A crafted archive can't fill the rest.
+                whole = unpack(in, into, c.getFilesDir().getUsableSpace() / 2);
+                String[] got = into.list();
+                if (!whole && (got == null || got.length == 0)) throw new IOException("nothing readable");
+            } catch (IOException | RuntimeException e) {
+                ReaderDownload.deleteTree(into);
+                String why = e instanceof NoRoom ? "There isn't enough room to unpack that backup" : "Couldn't read that backup";
+                c.getMainExecutor().execute(() -> toast(c, why));
+                return;
+            }
+            Pad.done(Pad.RESTORE, 0, whole ? 1 : 0);
+        }
+    }
+
+    /** Deletes what a restore cut short by the app closing left behind. Rust
+     *  still reads the folder after a restore here, so then it stays. */
+    static void sweepRestore(Context c) {
+        synchronized (RESTORE_LOCK) {
+            if (!restored) ReaderDownload.deleteTree(new File(c.getFilesDir(), "restore"));
+        }
+    }
+
+    /** Unpacks a backup's own files, in at most this many bytes. False if it
+     *  breaks off or is damaged part way; the files before that are kept. A
+     *  backup that can't be read to its end just now, such as one in the
+     *  cloud, is not damaged: that throws, and trying again gets all of it. */
+    private static boolean unpack(InputStream in, File into, long room) throws IOException {
+        byte[] buf = new byte[1 << 16];
+        File dst = null;
+        try (ZipInputStream z = new ZipInputStream(in)) {
+            for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                if ((room -= BLOCK) < 0) throw new NoRoom();
+                if (e.isDirectory() || !KEPT.matcher(e.getName()).matches()) continue;
+                dst = new File(into, e.getName());
+                try (OutputStream out = new FileOutputStream(dst)) {
+                    for (int n; (n = z.read(buf)) > 0; ) {
+                        if ((room -= n) < 0) throw new NoRoom();
+                        try {
+                            out.write(buf, 0, n);
+                        } catch (IOException full) {
+                            throw new NoRoom();
                         }
                     }
                 }
-            } catch (IOException | RuntimeException e) {
-                ReaderDownload.deleteTree(into);
-                c.getMainExecutor().execute(() -> toast(c, "Couldn't read that backup"));
-                return;
+                dst = null;
             }
-            Pad.done(Pad.RESTORE, 0, 0);
+            return true;
+        } catch (EOFException | ZipException | RuntimeException e) {
+            if (dst != null) dst.delete();
+            return false;
         }
     }
 
