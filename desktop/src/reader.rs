@@ -242,7 +242,7 @@ mod imp {
                 let mut last_key: Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> = None;
                 let (lock, cv) = &*worker_slot;
                 loop {
-                    let (batch, pre_cancelled) = {
+                    let (mut batch, pre_cancelled) = {
                         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if s.stopped || worker_stop.load(Ordering::Acquire) {
@@ -360,6 +360,8 @@ mod imp {
                             reader = None;
                             line_cache.clear();
                             cache = smartnotes::check::CheckCache::new();
+                            // What was typed may be what the checker tripped on.
+                            batch.stated.clear();
                             let unsure = vec![Read::unsure(); batch.lines.len()];
                             outcome_from_batch_cached(&batch, &unsure, TextFormat::Latex, &mut cache)
                         }
@@ -500,7 +502,7 @@ mod imp {
         let mut reported_error = false;
         let (lock, cv) = &*slot;
         loop {
-            let (batch, pre_cancelled) = {
+            let (mut batch, pre_cancelled) = {
                 let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if s.stopped || stop.load(Ordering::Acquire) {
@@ -580,6 +582,8 @@ mod imp {
                     worker = None;
                     line_cache.clear();
                     cache = smartnotes::check::CheckCache::new();
+                    // What was typed may be what the checker tripped on.
+                    batch.stated.clear();
                     let unsure = vec![Read::unsure(); batch.lines.len()];
                     outcome_from_batch_cached(&batch, &unsure, format, &mut cache)
                 }
