@@ -161,7 +161,19 @@ public final class BackupArchiveTest {
             byte[] duplicate = zip("library.json", "{}", "note-1.bin", "a", "note-2.bin", "b");
             replace(duplicate, "note-2.bin", "note-1.bin");
             rejects(root, "duplicate entry", new ByteArrayInputStream(duplicate), 4096, 64, 10);
-            rejects(root, "missing library", new ByteArrayInputStream(zip("note-1.bin", "a")), 4096, 64, 10);
+            // Note-only legacy recovery is allowed, but assets alone or a
+            // filename that only resembles a note cannot trigger core.
+            byte[] noteOnly = zip("note-1.bin", "synthetic note", "clip-2.m4a", "sound");
+            stage = Files.createDirectory(root.resolve("restore"));
+            BackupArchive.unpack(new ByteArrayInputStream(noteOnly), stage.toFile(), 4096, 64, 10);
+            require(Files.readString(stage.resolve("note-1.bin")).equals("synthetic note"), "note-only recovery");
+            require(Files.readString(stage.resolve("clip-2.m4a")).equals("sound"), "recovery clip");
+            require(!Files.exists(stage.resolve("library.json")), "no fabricated library");
+            remove(stage);
+            rejects(root, "asset-only", new ByteArrayInputStream(zip("asset-1.png", "a", "clip-2.m4a", "b")), 4096, 64, 10);
+            rejects(root, "not a committed note", new ByteArrayInputStream(zip("note-1.bin.new", "a", "note-2.bin/", "")), 4096, 64, 10);
+            replace(noteOnly, "synthetic note", "synthetic nope");
+            rejects(root, "damaged note-only", new ByteArrayInputStream(noteOnly), 4096, 64, 10);
             rejects(root, "interrupted input", new InputStream() {
                 private boolean first = true;
                 @Override public int read() throws IOException { throw new IOException("interrupted"); }

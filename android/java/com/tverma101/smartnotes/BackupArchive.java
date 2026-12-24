@@ -58,6 +58,7 @@ final class BackupArchive {
                 long total = 0;
                 int count = 0;
                 HashSet<String> seen = new HashSet<>();
+                boolean hasCommittedNote = false;
                 Enumeration<? extends ZipEntry> entries = zip.entries();
                 while (entries.hasMoreElements()) {
                     if (++count > entriesLimit) throw new IOException("too many backup entries");
@@ -86,8 +87,13 @@ final class BackupArchive {
                     if (size != entry.getSize() || crc.getValue() != entry.getCrc()) {
                         throw new IOException("damaged backup entry");
                     }
+                    if (keep && entry.getName().startsWith("note-")) hasCommittedNote = true;
                 }
-                if (!new File(into, "library.json").isFile()) throw new IOException("no backup library");
+                // Older/recovery backups may have committed notes but no
+                // library. Core checks their contents and screen PIN, if any.
+                if (!hasCommittedNote && !new File(into, "library.json").isFile()) {
+                    throw new IOException("no backup library or notes");
+                }
             }
         } finally {
             java.nio.file.Files.deleteIfExists(archive.toPath());
