@@ -648,9 +648,21 @@ fn bare_word(node: &Node) -> bool {
     }
 }
 
-/// Whether a node is digits alone, as either half of `2 1` is.
-fn whole_number(node: &Node) -> bool {
-    matches!(peel(node), Node::Run(chars) if chars.iter().all(char::is_ascii_digit))
+/// The digits of a node that is digits alone, as either half of `2 1` is.
+fn whole_number(node: &Node) -> Option<&[char]> {
+    match peel(node) {
+        Node::Run(chars) if chars.iter().all(char::is_ascii_digit) => Some(chars),
+        _ => None,
+    }
+}
+
+/// Whether digits after a gap and over `under` go on with the number before
+/// the gap (`10 000/4`) rather than start the fraction of a mixed one. A
+/// mixed number has less over the bar than under it.
+fn thousands(digits: &[char], under: &[char]) -> bool {
+    let under: Vec<char> =
+        under.iter().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).copied().collect();
+    digits.len() == 3 && (digits[0] == '0' || under.len() < 3 || under.len() == 3 && digits >= under.as_slice())
 }
 
 impl Parser {
@@ -811,7 +823,8 @@ impl Parser {
                     while matches!(items.last().map(|i| &i.cls), Some(Cls::Ord | Cls::Tight | Cls::Unit)) {
                         let it = items.pop()?;
                         // `2 1/2` is a mixed number: the 2 stays outside.
-                        let whole = whole_number(&it.node) && items.last().is_some_and(|i| whole_number(&i.node));
+                        let whole = whole_number(&it.node).is_some_and(|digits| !thousands(digits, &self.s[self.at..]))
+                            && items.last().is_some_and(|i| whole_number(&i.node).is_some());
                         let tight = it.cls == Cls::Tight;
                         num.push(it);
                         if tight || whole {
@@ -1792,9 +1805,11 @@ mod tests {
             assert!(whole.x < bar.x1 && whole.y == 0.0, "{text}: {whole:?} bar {bar:?}");
             assert!(glyph(&l, '1').y <= 0.0 && glyph(&l, '3').y > bar.y1, "{text}");
         }
-        // No gap: every digit is over the bar.
-        let l = lay("21/3");
-        assert!(glyph(&l, '2').x >= l.rules[0].x1, "{l:?}");
+        // No gap, or one between thousands: every digit is over the bar.
+        for text in ["21/3", "x=20 000/4", "2 500/3", "2 000 000/7"] {
+            let l = lay(text);
+            assert!(glyph(&l, '2').x >= l.rules[0].x1, "{l:?}");
+        }
     }
 
     #[test]
