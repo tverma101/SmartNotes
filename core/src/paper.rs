@@ -997,6 +997,7 @@ impl App {
                                         err,
                                         crate::math::StepError::Unreadable
                                             | crate::math::StepError::AmbiguousReading
+                                            | crate::math::StepError::TornRow
                                             | crate::math::StepError::WeakReading
                                             | crate::math::StepError::IsolatedWrong
                                     );
@@ -1044,6 +1045,7 @@ impl App {
                                         false
                                     };
                                     if !answered {
+                                        self.verdict_at(mx, my);
                                         self.scene.over.fill(rect(mx - 5.0, my - 1.0, 10.0, 2.0), c);
                                     }
                                 }
@@ -1656,8 +1658,18 @@ impl App {
         }
     }
 
+    /// A line's verdict is drawn here, and a tap on it opens its tip.
+    fn verdict_at(&mut self, x: f32, y: f32) {
+        self.verdicts.push(self.camera.to_screen(rect(x - 7.0, y - 7.0, 14.0, 14.0)));
+    }
+
     /// A shape for right, wrong, carried, domain-only, pending or unavailable, independent of colour.
     fn live_marker(&mut self, mark: LiveMark, x: f32, y: f32, c: Rgba) {
+        // A line still waiting has no verdict yet, and the hand's next
+        // multiplication dot may go right where it waits.
+        if !matches!(mark, LiveMark::Pending | LiveMark::Unavailable) {
+            self.verdict_at(x, y);
+        }
         let l = &mut self.scene.over;
         match mark {
             LiveMark::Check => l.path(&[[x - 7.0, y], [x - 2.0, y + 5.0], [x + 7.0, y - 7.0]], 2.2, c),
@@ -1962,11 +1974,11 @@ impl App {
     /// and the note still holds the transcripts the answer came from.
     fn live_answer(&self, id: usize, q: usize, l: usize) -> Option<String> {
         let note = self.notes.get(id)?;
-        let (texts, answers) = self.live_answers.get(&(note.id, q))?;
-        if note.line_texts.get(&q) != Some(texts) {
+        let heard = self.heard.get(&(note.id, q))?;
+        if note.line_texts.get(&q) != Some(&heard.texts) {
             return None;
         }
-        answers.get(l).cloned().flatten()
+        heard.answers.get(l).cloned().flatten()
     }
 
     /// A live answer after a bare '=': soft grey text just past the ink,

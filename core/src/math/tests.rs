@@ -2426,6 +2426,93 @@ fn squaring_and_the_like_may_add_a_root_but_an_answer_may_not() {
 }
 
 #[test]
+fn a_step_may_add_a_root_with_no_true_one_to_keep_or_with_the_logarithms_still_there() {
+    for (before, after) in [
+        ("log_2(x) + log_2(x-2) = 3", "log_2(x(x-2)) = 3"),
+        ("2log_3(x) = 2", "log_3(x^2) = 2"),
+        ("2x/(x-3) = 6/(x-3)", "2x = 6"),
+        ("1/(x-2) = 3/(x+2) - 6x/(x^2-4)", "x+2 = 3(x-2) - 6x"),
+        ("sqrt(2x+3) = -3", "2x+3 = 9"),
+        ("2sqrt(x) = -6", "4x = 36"),
+        ("sqrt(x-3) = sqrt(2x-1)", "x-3 = 2x-1"),
+    ] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before} ;; {after}");
+    }
+    // The same moves with a slip, and an answer that was never tried.
+    for (before, after) in [
+        ("log_2(x) + log_2(x-2) = 3", "log_2(x+x-2) = 3"),
+        ("log_2(x) - log_2(x-3) = 0", "x(x-3) = 18"),
+        ("2x/(x-3) = 6/(x-3)", "x = 3"),
+        ("1/(x-2) = 3/(x+2) - 6x/(x^2-4)", "x+2 = 3x - 2 - 6x"),
+        ("sqrt(2x+3) = -3", "2x+3 = -9"),
+        ("sqrt(x^2+9) = 5", "x+3 = 5"),
+        ("sqrt(x^2+7) = 4", "2x+7 = 16"),
+        // A lost sign with nothing squared.
+        ("sqrt(x+1)+5 = 2", "sqrt(x+1) = 3"),
+        ("2sqrt(x) = -6", "sqrt(x) = 3"),
+        ("x sqrt(x+1) = -2x", "x sqrt(x+1) = 2x"),
+    ] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
+    }
+}
+
+#[test]
+fn a_line_with_no_root_is_wrong_under_one_that_has_some() {
+    for (before, after) in [
+        ("e^x = 5", "e^x = -5"),
+        ("sqrt(x^2+7) = 4", "x^2+7 = 4"),
+        ("ln(x+3) = ln(x) + ln(2)", "x+3 = x+2"),
+    ] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
+    }
+    let Step::Wrong { counterexample } = check_step("e^x = 5", "e^x = -5") else { panic!() };
+    assert_eq!(counterexample.algebraic(), Some(&AlgebraicEvidence::Root { at: "ln(5)".to_string(), missing: true }));
+    assert_eq!(check_step("sqrt(x^2+9) = 5", "x = 4"), Step::Unsupported(StepError::IncompleteSolutions));
+}
+
+#[test]
+fn answers_side_by_side_are_two_answers() {
+    for (before, after) in [
+        ("x^2-5x+6=0", "x=2 x=3"),
+        ("x^2-5x+6=0", "x=2x=3"),
+        ("t^2-9=0", "t=3t=-3"),
+        ("y^2-5y=0", "y=0 y=5"),
+        ("x^2=2", "x=sqrt(2) x=-sqrt(2)"),
+        // Still one value carried by equals signs.
+        ("x=2", "x=2=2"),
+        ("x=1", "2x=x+1=2"),
+        ("x=3", "6=2 x=6"),
+    ] {
+        assert_eq!(check_step(before, after), Step::Right, "{before} ;; {after}");
+    }
+    for (before, after) in [("x^2-5x+6=0", "x=2 x=4"), ("|x-3|=x-5", "x=8/3 x=4")] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
+    }
+    for (before, after) in [("x^2-5x+6=0", "x-2=0 x-3=0"), ("(x-2)^2=36", "x-2=6 x-2=-6"), ("(2x-1)^2=25", "2x-1=52x-1=-5"), ("x^2-5x+6=0", "2x=4 3x=9")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ManyEquals), "{before} ;; {after}");
+    }
+}
+
+#[test]
+fn y_is_an_unknown_like_x() {
+    for (before, after) in [("y^2=9", "y=±3"), ("y=±3", "y=3 or y=-3"), ("y=2±1", "y=3, 1"), ("y^2-4y+3=0", "y=(4±2)/2"), ("t=(-4±sqrt(40))/4", "t(2t+4)=3")] {
+        assert_eq!(check_step(before, after), Step::Right, "{before} ;; {after}");
+    }
+    for (before, after) in [("sqrt(y+6)=y", "y+6=y^2"), ("y^2/(y-1)=1/(y-1)", "y^2=1")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before}");
+    }
+    assert!(matches!(check_step("y^2=9", "y=±4"), Step::Wrong { .. }));
+}
+
+#[test]
+fn both_answers_of_a_plus_minus_may_be_joined_by_and() {
+    for (before, after) in [("y-1=±6", "y=-5 and y=7"), ("x-1=±6", "x=7 and x=-5"), ("x=3 and x=-3", "x=±3")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::MixedBranches), "{before} ;; {after}");
+    }
+    assert!(matches!(check_step("y-1=±6", "y=-5 and y=8"), Step::Wrong { .. }));
+}
+
+#[test]
 fn a_limit_of_an_unknown_function_is_never_judged() {
     for line in ["lim_{x->3} f(x) = 1", "lim_{x->1^-} g(x) = 2", "lim_{x->2} f(x) = f(2)", "lim_{x->3} (f(x) + 1) = 4", "lim_{x->3} p(x) = 3p"] {
         assert!(limit_claim(line).is_err(), "{line}");
@@ -6321,6 +6408,39 @@ fn absolute_value_relations_compare_both_exact_branches() {
 }
 
 #[test]
+fn bars_around_numbers_are_judged_on_their_values() {
+    for line in ["|-5| = 5", "4 = |3-7|", "|-7| < 10", "|-3| = |3|", "|1-sqrt(2)| = sqrt(2)-1"] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in ["|-5| = -5", "|3-7| = 10", "-3 = |-3|", "|5| < 3", "|1/2-3/4| = 3/4", "|1-sqrt(2)| = 1-sqrt(2)"] {
+        assert!(matches!(check_step(line, line), Step::Wrong { .. }), "{line}");
+    }
+    // A check of an answer stands on its own under the equation it came from.
+    let work = crate::check::check(&["|x-1| = 3", "x = 4 or x = -2", "|-2-1| = 3", "|-2-1| = -3"]);
+    assert_eq!(work.lines[2], crate::check::LineState::Proven);
+    assert!(matches!(work.lines[3], crate::check::LineState::Wrong { .. }));
+}
+
+#[test]
+fn a_logarithm_of_bars_never_loses_its_negative_root() {
+    for (before, after) in [("ln|x| = 0", "x = 1"), ("ln|x| = 0", "x = 1 or x = -1"), ("x = 2", "ln|x| = ln(2)")] {
+        assert!(matches!(check_step(before, after), Step::Unsupported(_)), "{before} ;; {after}");
+    }
+    assert_eq!(check_step("ln(x) = 0", "x = 1"), Step::Right);
+}
+
+#[test]
+fn opening_bars_into_two_cases_may_add_a_root_but_an_answer_may_not() {
+    for after in ["x-1 = 2x or x-1 = -2x", "(x-1)^2 = 4x^2"] {
+        assert_eq!(check_step("|x-1| = 2x", after), Step::Unsupported(StepError::ExtraSolutions), "{after}");
+    }
+    // A sign slip loses the root, and a case of its own never came from the bars.
+    for after in ["x = -1 or x = 1/3", "x-1 = 2x", "x-1 = 2x or x-1 = -3x", "1-x = 2x or x-7 = 0"] {
+        assert!(matches!(check_step("|x-1| = 2x", after), Step::Wrong { .. }), "{after}");
+    }
+}
+
+#[test]
 fn absolute_equations_with_interval_solutions_are_exact() {
     // A linear bound can make one branch an identity, so the solution is a
     // half-line rather than a finite list of roots.
@@ -7056,6 +7176,32 @@ fn infinite_sums_bind_any_admissible_index_letter() {
         series_claim("sum_{k=1}^2 e^k = 7"),
         Err(StepError::UnsupportedSeries)
     );
+}
+
+#[test]
+fn a_sequence_leaves_sums_quartiles_and_other_quantities_alone() {
+    let last = |lines: &[&str]| {
+        let at = lines.len() - 1;
+        SequenceScope::new(lines).check_at(at, lines[at])
+    };
+    for lines in [
+        &["2, 5, 8, 11", "S_10 = 155"][..],
+        &["2, 4, 6, 8", "Q_1 = 3"],
+        &["2, 5, 8, 11", "a_10 = 29", "b_3 = 7"],
+        &["r = 3", "m_1 = 5", "m_2 = 10"],
+        &["d = 50", "v_1 = 10", "v_2 = 20"],
+    ] {
+        assert_eq!(last(lines), Ok(SequenceVerdict::Context), "{lines:?}");
+    }
+    for lines in [
+        &["2, 5, 8, 11", "a_10 = 30"][..],
+        &["2, 5, 8, 11", "u_2 = 6"],
+        &["d = 4", "a_1 = 3", "a_2 = 8"],
+        &["d = 3", "t_1 = 1", "t_10 = 29"],
+        &["d = 3", "t_1 = 1", "t_n = 3n"],
+    ] {
+        assert!(matches!(last(lines), Ok(SequenceVerdict::Wrong { .. })), "{lines:?}");
+    }
 }
 
 #[test]
@@ -10701,6 +10847,15 @@ fn parametric_elimination_is_exact() {
         check_step(&deep, "y = x^2"),
         Step::Unsupported(_)
     ));
+}
+
+#[test]
+fn a_radius_and_an_angle_are_two_values() {
+    for (previous, current) in [("r = 6", "theta = pi/3"), ("theta = pi/3", "r = 6"), ("r = 4cos(theta)", "theta = pi/3"), ("r = 4cos(theta)", "r = 2")] {
+        assert!(matches!(check_step(previous, current), Step::Unsupported(_)), "{previous} -> {current}");
+    }
+    assert!(matches!(check_step("r = 6", "r = 5"), Step::Wrong { .. }));
+    assert!(matches!(check_step("r = 4cos(theta)", "r = 4sin(theta)"), Step::Wrong { .. }));
 }
 
 #[test]

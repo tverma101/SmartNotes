@@ -391,6 +391,7 @@ fn preprocess(text: &str) -> (String, Vec<Spec>) {
     while i < chars.len() {
         // `\frac{dX}{dY}` written raw.
         if chars.get(i) == Some(&'\\') {
+            let from = i;
             let rest: String = chars[i..].iter().collect();
             for cmd in ["\\frac", "\\dfrac"] {
                 if let Some(after) = rest.strip_prefix(cmd) {
@@ -425,14 +426,12 @@ fn preprocess(text: &str) -> (String, Vec<Spec>) {
                     }
                 }
             }
-            if i < chars.len() && chars.get(i) == Some(&'\\') && !out.ends_with(&[SPEC_END]) {
+            // Any other command is kept as written.
+            if i == from {
                 out.push(chars[i]);
                 i += 1;
-                continue;
             }
-            if out.last() == Some(&SPEC_END) {
-                continue;
-            }
+            continue;
         }
         // Parenthesized `(dX)/(dY)` fraction form.
         if chars.get(i) == Some(&'(') && boundary_before(&chars, i) {
@@ -1690,13 +1689,75 @@ struct Relation {
     elim: Option<char>,
 }
 
+/// Whether dividing by the polynomial in this letter keeps to its curve.
+/// What the coefficients share is lost: in `x`, `x y^2 - 4x` keeps the line
+/// `x = 0` and loses `y = 2` and `y = -2`, and everything divides there. A
+/// letter they share (`y x - y^3`) is only an axis, and in any letter but
+/// the one the rates are taken in only upright lines are lost.
+fn keeps_curve(num: &Poly, letter: char) -> bool {
+    if !matches!(letter, 'x' | 't') {
+        return true;
+    }
+    let parts: Vec<Poly> = split_poly_elim(num, &Atom::Var(letter))
+        .into_values()
+        .filter(|part| !part.terms.is_empty())
+        .map(|part| without_shared_letters(&part))
+        .collect();
+    parts.iter().any(|part| part.terms.len() == 1)
+        || parts.iter().enumerate().any(|(i, a)| parts[i + 1..].iter().any(|b| never_both_zero(a, b)))
+}
+
+/// Whether the axis and upright lines are all there is: `4y = -2x y` is `y = 0`
+/// or `x = -2`. Nobody means either as the curve, and a line that holds on
+/// one of them says nothing about the working.
+fn only_lines(num: &Poly) -> bool {
+    let rest = without_shared_letters(num);
+    ['x', 't'].iter().any(|&letter| names_other_letter(num, letter) && !names_other_letter(&rest, letter))
+}
+
+/// Whether a letter other than this one stands in the polynomial, alone or
+/// inside a sine, root or power.
+fn names_other_letter(poly: &Poly, letter: char) -> bool {
+    let other = |text: &str| {
+        text.split(|c: char| !c.is_alphabetic()).any(|word| word.len() == 1 && word != "e" && !word.starts_with(letter))
+    };
+    poly.terms.keys().flat_map(|mono| mono.keys()).any(|atom| match atom {
+        Atom::Var(c) => *c != letter,
+        Atom::Pi | Atom::Eu => false,
+        Atom::Ln(text) | Atom::Pow(text) | Atom::Root(text, _) | Atom::Sin(text) | Atom::Cos(text) => other(text),
+    })
+}
+
+/// A polynomial divided by the letters every one of its terms has.
+fn without_shared_letters(poly: &Poly) -> Poly {
+    let mut shared = poly.terms.keys().next().cloned().unwrap_or_default();
+    shared.retain(|atom, by| {
+        *by = poly.terms.keys().map(|mono| mono.get(atom).copied().unwrap_or(0)).min().unwrap_or(0);
+        *by > 0
+    });
+    let terms = poly.terms.iter().map(|(mono, coeff)| {
+        let mut mono = mono.clone();
+        for (atom, by) in &shared {
+            if let Some(power) = mono.get_mut(atom) {
+                *power -= by;
+            }
+        }
+        mono.retain(|_, power| *power > 0);
+        (mono, *coeff)
+    });
+    Poly { terms: terms.collect() }
+}
+
 /// The elimination letter: smallest positive degree in the polynomial,
-/// ties to the last letter written.
+/// ties to the last letter written. None where only lines are left.
 fn choose_elim(vars: &[char], num: &Poly) -> Option<char> {
+    if only_lines(num) {
+        return None;
+    }
     let mut best: Option<(u32, char)> = None;
     for v in vars {
         let deg = num.degree_in(&Atom::Var(*v));
-        if deg == 0 {
+        if deg == 0 || !keeps_curve(num, *v) {
             continue;
         }
         match best {
@@ -1735,6 +1796,9 @@ fn relation_from_sides(lhs: Ast, rhs: Ast) -> Option<Relation> {
 }
 
 fn parse_relation(text: &str) -> Option<Relation> {
+    if speaks_of_events(text) {
+        return None;
+    }
     let (lhs_t, rhs_t) = split_exact_equality(text)?;
     let lhs = parse_ast(lhs_t).ok()?;
     let rhs = parse_ast(rhs_t).ok()?;
@@ -3069,6 +3133,14 @@ fn defines_function(text: &str) -> bool {
     matches!(t.as_slice(), [f, '(', v, ')', '=', ..] if f.is_ascii_alphabetic() && v.is_ascii_alphabetic())
 }
 
+/// A probability: `P(A and B) = 0.15`, `P(A') = 0.7`. Its prime is the other
+/// event and `and` is a word.
+fn speaks_of_events(text: &str) -> bool {
+    let t: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let word = text.split(|c: char| !c.is_ascii_alphabetic()).any(|word| matches!(word, "and" | "or" | "not" | "given"));
+    t.windows(4).any(|w| matches!(w, ['P', '(', event, next] if event.is_ascii_uppercase() && (word || matches!(next, '\'' | '\u{2032}' | ')' | '|' | '^'))))
+}
+
 /// A second derivative, `y''` or `d^2y/dx^2`. This lane reads first
 /// rates only.
 fn is_second_derivative(text: &str) -> bool {
@@ -3312,6 +3384,7 @@ fn find_exercises(lines: &[&str], claims: &[Vec<String>]) -> (Vec<Exercise>, BTr
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut speaks: BTreeMap<usize, usize> = BTreeMap::new();
     let mut budget = 200usize;
+    let values = super::givens::unknown_values(lines);
     for (i, parts) in claims.iter().enumerate() {
         let Some(claim) = parts.first() else { continue };
         let floor = lines[..i].iter().rposition(|line| defines_function(line)).map_or(0, |at| at + 1);
@@ -3321,7 +3394,11 @@ fn find_exercises(lines: &[&str], claims: &[Vec<String>]) -> (Vec<Exercise>, BTr
         let is_rate = is_differentiated_line(claim) && !has_operator_one_side(claim);
         if !is_rate {
             // Every rate left out starts the lane too, right under its
-            // relation, so it can be shown what it lost.
+            // relation, so it can be shown what it lost. A value `y(0) = -3`
+            // lost none.
+            if values[i] {
+                continue;
+            }
             if let Some(at) = candidates.iter().copied().find(|at| {
                 (*at + 1..i).all(|k| stated(k, &[])) && equations[*at].as_ref().is_some_and(|rel| rel.vars.len() > 1 && is_missing_factor_line(rel, claim))
             }) {
@@ -4432,7 +4509,8 @@ pub enum ImplicitLine {
 impl ImplicitScope {
     /// Judges line `at`. `previous` is the last differentiated line that
     /// holds, and `known` are the lines of letters and numbers above that do.
-    pub fn judge(&self, at: usize, previous: Option<usize>, known: &[usize]) -> ImplicitLine {
+    /// `held` are all the lines of the page above that stand.
+    pub fn judge(&self, at: usize, previous: Option<usize>, known: &[usize], held: &[usize]) -> ImplicitLine {
         let Some(e) = self.exercise(at) else { return ImplicitLine::NotMine };
         let differentiated = self.is_differentiated_at(at);
         if at == e.relation {
@@ -4445,13 +4523,26 @@ impl ImplicitScope {
             if let Some(line) = self.stated_value(e, at, known) {
                 return line;
             }
-            return match self.derivation(e, at, previous, known) {
+            return match self.derivation(e, at, previous, known, held) {
                 Some(Ok(verdict)) => ImplicitLine::Verdict(verdict),
                 _ => ImplicitLine::Premise,
             };
         }
+        let finished = (e.relation + 1..at).any(|k| self.is_differentiated_at(k));
+        let working = self.working(at);
         if differentiated {
-            return match self.derivation(e, at, previous, known) {
+            // `y = ln(u)` below finished work on `y = e^u` is the next curve,
+            // and not its logarithm taken wrongly. What is under a next curve
+            // is that one's.
+            let curve = |rel: &Relation| matches!((&rel.lhs, &e.rel.lhs), (Ast::Var(now), Ast::Var(before)) if now == before && rel.vars.len() > 1);
+            let of = self.speaks.get(&at).copied().unwrap_or(e.relation);
+            let above = |k: usize| self.working(k).as_ref().is_some_and(curve) && (e.relation + 1..k).any(|k| self.is_differentiated_at(k));
+            // So is `y' = 10x - 6` what `y'' = 10` leads to.
+            let named = |k: usize, order: &str| self.claims[k].first().and_then(|claim| claim.split_once('=')?.0.trim().strip_suffix(order)?.chars().next());
+            let second = |k: usize| named(k, "''").is_some_and(|name| named(at, "'") == Some(name));
+            let next = || finished && (working.as_ref().is_some_and(curve) || (of + 1..at).any(|k| above(k) || second(k)));
+            return match self.derivation(e, at, previous, known, held) {
+                Some(Ok(verdict)) if matches!(verdict.kind, ImplicitVerdictKind::Wrong(_)) && (next() || self.of_another(e, at, held)) => ImplicitLine::Unsupported(StepError::UnsupportedImplicit),
                 Some(Ok(verdict)) => ImplicitLine::Verdict(verdict),
                 Some(Err(error)) => ImplicitLine::Unsupported(error),
                 None => ImplicitLine::NotMine,
@@ -4464,7 +4555,7 @@ impl ImplicitScope {
             return ImplicitLine::NotMine;
         };
         if previous == Some(e.relation) && is_missing_factor_line(&e.rel, line) {
-            if let Some(Ok(verdict)) = self.derivation(e, at, previous, known) {
+            if let Some(Ok(verdict)) = self.derivation(e, at, previous, known, held) {
                 return ImplicitLine::Verdict(verdict);
             }
         }
@@ -4477,11 +4568,39 @@ impl ImplicitScope {
         if at < e.relation {
             return ImplicitLine::Premise;
         }
-        if self.working(at).is_some() {
+        // `r = 2t` under `A = pi r^2`: a letter given by one the page has not
+        // used yet, so nothing above can speak against it. Once the relation
+        // is differentiated it may be the next exercise's instead.
+        if !finished && working.as_ref().is_some_and(|rel| {
+            let new = |v: &char| !(0..at).any(|k| self.working(k).is_some_and(|above| above.vars.contains(v)));
+            matches!(rel.lhs, Ast::Var(letter) if rel.vars.len() > 1 && rel.vars.iter().all(|v| *v == letter || new(v)))
+        }) {
+            return ImplicitLine::Premise;
+        }
+        if working.is_some() {
             ImplicitLine::Unsupported(StepError::UnsupportedImplicit)
         } else {
             ImplicitLine::NotMine
         }
+    }
+
+    /// Whether line `at` speaks of something the relation does not: `dy/dx =
+    /// 3y` below `A = pi r^2` shares no letter with it, and `dy/y = 3dx` ties
+    /// `y` to another one below a rate that `y = u^4` could not give.
+    fn of_another(&self, e: &Exercise, at: usize, held: &[usize]) -> bool {
+        let left_open = (e.relation + 1..at).rev().find(|k| self.is_differentiated_at(*k)).is_some_and(|k| !held.contains(&k));
+        self.claims.get(at).into_iter().flatten().any(|claim| {
+            let words: Vec<&str> = claim.split(|c: char| !is_letter(c)).filter(|word| !matches!(*word, "" | "e" | "pi" | "ln" | "sin" | "cos" | "sqrt")).collect();
+            let named = words.iter().map(|word| match word.strip_prefix('d').unwrap_or(word).chars().collect::<Vec<_>>()[..] {
+                [letter] => Some(letter),
+                _ => None,
+            });
+            // Another word, such as `xy`, may name any.
+            let Some(named) = named.collect::<Option<Vec<char>>>() else { return false };
+            let own = |letter: &char| e.rel.vars.contains(letter);
+            let tied = left_open && !claim.contains("/d") && (claim.contains("ln") || words.iter().any(|word| word.len() == 2));
+            !named.iter().any(own) || tied && !named.iter().all(own)
+        })
     }
 
     /// Solving beside the derivation: `y^2 = 16`, then `y = 4 or y = -4`.
@@ -4584,6 +4703,12 @@ impl ImplicitScope {
         if !no_letters(&here) || at < e.relation || rounded(claim) || !bounds::value_not_zero(&here) {
             return None;
         }
+        // `r = 3t` is no longer said once the relation is given again under
+        // finished work.
+        let again = |k: usize| self.working(k).is_some_and(|rel| (&rel.lhs, &rel.rhs) == (&e.rel.lhs, &e.rel.rhs));
+        if (from + 1..at).any(|k| again(k) && (from + 1..k).any(|k| self.is_differentiated_at(k))) {
+            return None;
+        }
         let put = |side: &Ast| subst_ratfun(&to_rat(side).ok()?, &at_numbers).ok().map(|v| render_ratfun(&v));
         let evidence = ImplicitEvidence {
             at: Vec::new(),
@@ -4635,10 +4760,12 @@ impl ImplicitScope {
             for chosen in 0u32..1 << usable.len() {
                 let mut value = base.clone();
                 let mut used = vec![from];
+                let mut put_in = false;
                 for (i, (letter, v, line)) in usable.iter().enumerate() {
                     if chosen & (1 << i) == 0 {
                         continue;
                     }
+                    put_in |= [&value.num, &value.den].iter().any(|p| p.degree_in(&Atom::Var(*letter)) > 0);
                     let map = BTreeMap::from([(*letter, v.clone())]);
                     let Ok(next) = subst_ratfun(&value, &map) else { break };
                     value = next;
@@ -4652,8 +4779,9 @@ impl ImplicitScope {
                     return Some(ImplicitVerdict { kind: ImplicitVerdictKind::Right, used, determined: false });
                 }
                 // Both give the same letter by a formula in the same other
-                // letters, so only one of them can be right.
-                if clash.is_none() && chosen != 0 {
+                // letters, so only one of them can be right. With nothing put
+                // in, or under finished rates, it is stated anew instead.
+                if clash.is_none() && put_in && !(used.iter().min().unwrap() + 1..at).any(|k| self.is_differentiated_at(k)) {
                     clash = formula_clash(&target, &value, &source).map(|evidence| ImplicitVerdict {
                         kind: ImplicitVerdictKind::Wrong(Box::new(evidence)),
                         used,
@@ -4665,6 +4793,137 @@ impl ImplicitScope {
         clash
     }
 
+    /// `dy/dx` where the page gives `x` and `y` by another letter (`x = t^2`,
+    /// `y = t^3`), or `y` by a letter that `x` gives (`y = u^5`,
+    /// `u = x^2 + 1`). Both are written in the one letter they come down to.
+    /// `held` are the lines above that stand, of this exercise or another, and
+    /// `under` is the nearest relation above, with its line.
+    fn through_a_letter(&self, (relation, under): (usize, &Relation), rel: &Relation, claim: &str, at: usize, known: &[usize], held: &[usize]) -> Option<Result<ImplicitVerdict, StepError>> {
+        let (left, right) = split_exact_equality(claim)?;
+        let Ast::Deriv { dep, ind } = parse_ast(left).ok()? else { return None };
+        let value = parse_ast(right).ok()?;
+        let (mut letters, mut inds) = (Vec::new(), BTreeSet::new());
+        collect_vars(&value, &mut letters);
+        collect_inds(&value, &mut inds);
+        let own = |v: &char| rel.vars.contains(v);
+        // Rates in the same letter, or none and nothing but the relation's
+        // own letters: that is differentiated as it stands.
+        if inds.iter().all(|i| *i == ind) && (ast_contains_atom(&value) || own(&ind) && letters.iter().all(own)) {
+            return None;
+        }
+        // The nearest formula for each letter, and the letters whose nearest
+        // one does not stand: an older one may belong to work now finished.
+        let mut formulas: BTreeMap<char, (Ast, usize)> = BTreeMap::new();
+        let mut open: BTreeSet<char> = BTreeSet::new();
+        // `r = 8` under this exercise's relation is nearer than what `r` was
+        // in the work before.
+        let mut given: BTreeSet<char> = BTreeSet::new();
+        let mut page: Vec<char> = Vec::new();
+        for k in (0..at).rev() {
+            let Some(line) = self.working(k) else { continue };
+            let stands = held.contains(&k);
+            if let Ast::Var(letter) = line.lhs {
+                if line.vars.len() == 1 && k > relation && under.vars.contains(&letter) {
+                    given.insert(letter);
+                } else if line.vars.len() > 1 && !(k < relation && given.contains(&letter)) {
+                    if stands && !open.contains(&letter) {
+                        formulas.entry(letter).or_insert((line.rhs, k));
+                    } else if !stands && !formulas.contains_key(&letter) {
+                        open.insert(letter);
+                    }
+                }
+            }
+            if stands {
+                page.extend(line.vars);
+            }
+        }
+        let grey = Some(Err(StepError::UnsupportedImplicit));
+        // The letters the claim comes down to, as far as `ind`, or to the end.
+        let reached = |ind: Option<char>| {
+            let mut reached = [&[dep], &letters[..]].concat();
+            reached.extend(inds.iter());
+            let mut next = 0;
+            while let Some(letter) = reached.get(next).copied() {
+                next += 1;
+                if let Some((by, _)) = formulas.get(&letter).filter(|_| ind != Some(letter)) {
+                    collect_vars(by, &mut reached);
+                }
+            }
+            reached
+        };
+        // `dy/dx = 6x` below other rates, of `V` say, is the next question.
+        let whole = reached(None);
+        if formulas.get(&dep).is_some_and(|(_, k)| *k < relation) && ind != dep && !whole.iter().any(|v| *v != ind && under.vars.contains(v)) {
+            return grey;
+        }
+        // Nor is anything settled by one of those open letters, unless the
+        // claim comes down to `ind` without it.
+        let direct = reached(Some(ind)).iter().all(|v| *v == ind || formulas.contains_key(v) && !open.contains(v));
+        if !direct && whole.iter().chain([&ind]).any(|v| open.contains(v)) {
+            return grey;
+        }
+        let bases = std::iter::once(ind).chain(page.iter().copied());
+        let Some(base) = bases.into_iter().find(|base| [dep, ind].iter().all(|v| in_letter(*v, *base, &formulas, 0).is_some())) else {
+            // The other letter is on the page, tied to these in another way.
+            let left = |k: usize, rel: &Relation| k < relation && matches!(rel.lhs, Ast::Var(letter) if given.contains(&letter));
+            let tied = known.iter().any(|k| {
+                *k < at && self.working(*k).is_some_and(|rel| rel.vars.len() > 1 && rel.vars.contains(&ind) && !left(*k, &rel))
+            });
+            return if !own(&ind) && tied { grey } else { None };
+        };
+        let slope = |v: char| super::same::slope(&in_letter(v, base, &formulas, 0)?);
+        let rate = |d: char, i: char| {
+            Some(match in_letter(d, i, &formulas, 0).and_then(|text| super::same::slope(&text)) {
+                Some(slope) => super::substitute_var(&format!("({slope})"), 'x', &format!("({})", in_letter(i, base, &formulas, 0)?)),
+                None => format!("(({})/({}))", slope(d)?, slope(i)?),
+            })
+        };
+        let written = in_x(&value, &|v| in_letter(v, base, &formulas, 0), &rate);
+        let (Some(rise), Some(run), Some(claimed)) = (slope(dep), slope(ind), written) else { return grey };
+        let mut used: Vec<usize> = formulas.values().map(|(_, k)| *k).collect();
+        let wrong = |expected: String, claimed: String| {
+            let said = |side: String| format!("d{dep}/d{ind} = {side}");
+            ImplicitVerdictKind::Wrong(Box::new(ImplicitEvidence { at: Vec::new(), expected: said(expected), claimed: said(claimed) }))
+        };
+        let kind = if letters.is_empty() && inds.is_empty() {
+            // A number is the slope at the value stated for that letter.
+            let stated = self.assignments_for(at, known, &[]).into_iter().find(|(key, ..)| *key == AssignKey::Var(base));
+            let (_, point, line) = stated?;
+            let Some(point) = ratfun_const_rational(&point) else { return grey };
+            used.push(line);
+            let there = super::substitute_var(&format!("({rise})/({run})"), 'x', &format!("({})", rational_text(point)));
+            let left_behind = whole.iter().filter_map(|v| formulas.get(v)).any(|(_, k)| *k < relation && (*k + 1..relation).any(|k| self.is_differentiated_at(k)));
+            let number = |text: &str| parse(text).ok()?.constant();
+            match (number(&there), number(&claimed)) {
+                (Some(a), Some(b)) if a == b => ImplicitVerdictKind::Right,
+                // `dr/dt = 5` for a relation given since is the next exercise's,
+                // and `t = 2` was where the finished one stood.
+                (Some(_), Some(_)) if line < relation && left_behind => return None,
+                (Some(a), Some(b)) if !right.contains('.') => wrong(rational_text(a), rational_text(b)),
+                _ if same_number(&there, &claimed) => ImplicitVerdictKind::Right,
+                _ => return grey,
+            }
+        } else {
+            use super::same::{functions, Same};
+            // `3t/2` is the slope where both rates are nought too.
+            if matches!(functions(&format!("({claimed})*({run})"), &rise), Same::Yes) {
+                ImplicitVerdictKind::Right
+            } else {
+                match functions(&format!("({rise})/({run})"), &claimed) {
+                    Same::Yes => ImplicitVerdictKind::Right,
+                    // `dy/dx = 5x` under a curve in `t` may be the next question.
+                    Same::No(_) if base != ind && letters.iter().all(|v| *v == dep || *v == ind) => return grey,
+                    Same::No(IntegralEvidence::MethodSymbolic { expected, claimed }) => {
+                        let named = |side: &str| super::substitute_var(side, 'x', &base.to_string());
+                        wrong(named(&expected), named(&claimed))
+                    }
+                    _ => return grey,
+                }
+            }
+        };
+        Some(Ok(ImplicitVerdict { kind, used, determined: true }))
+    }
+
     /// Judges one differentiated line fresh, never through the pair cache:
     /// the verdict depends on the relation and on any stated numbers.
     fn derivation(
@@ -4673,6 +4932,7 @@ impl ImplicitScope {
         at: usize,
         previous: Option<usize>,
         known: &[usize],
+        held: &[usize],
     ) -> Option<Result<ImplicitVerdict, StepError>> {
         let relation = self.speaks.get(&at).copied().unwrap_or(e.relation);
         let rel = self.relations.get(&relation).unwrap_or(&e.rel);
@@ -4688,8 +4948,11 @@ impl ImplicitScope {
         // the next line is worked from.
         let previous = previous.and_then(|at| self.claims.get(at)?.last()).map(String::as_str);
         let mut out: Option<ImplicitVerdict> = None;
+        // The numbers of the next exercise may be read with the last answer.
+        let nearest = if e.relation < at { (e.relation, &e.rel) } else { (relation, rel) };
         for claim in self.claims.get(at)? {
-            let mut next = match derivation_step_inner(self, Some(rel.clone()), previous, previous_is_relation, claim, at, known)? {
+            let through = self.through_a_letter(nearest, rel, claim, at, known, held);
+            let mut next = match through.or_else(|| derivation_step_inner(self, Some(rel.clone()), previous, previous_is_relation, claim, at, known))? {
                 Ok(next) => next,
                 Err(error) => return Some(Err(error)),
             };
@@ -4725,6 +4988,37 @@ impl ImplicitScope {
             Ok(verdict)
         })
     }
+}
+
+/// `letter` written in `base` by the formulas above, with `x` for `base`.
+fn in_letter(letter: char, base: char, formulas: &BTreeMap<char, (Ast, usize)>, depth: usize) -> Option<String> {
+    if letter == base {
+        return Some("x".into());
+    }
+    let inner = |v: char| in_letter(v, base, formulas, depth + 1);
+    formulas.get(&letter).filter(|_| depth < 4).and_then(|(by, _)| in_x(by, &inner, &|_, _| None))
+}
+
+/// An expression as the one-variable checks read it, each letter and rate
+/// put in as given.
+fn in_x(ast: &Ast, letter: &dyn Fn(char) -> Option<String>, rate: &dyn Fn(char, char) -> Option<String>) -> Option<String> {
+    let go = |a: &Ast| in_x(a, letter, rate);
+    Some(match ast {
+        Ast::Var(v) => format!("({})", letter(*v)?),
+        Ast::Deriv { dep, ind } => rate(*dep, *ind)?,
+        Ast::Prime { .. } | Ast::Diff { .. } => return None,
+        Ast::Num(_) | Ast::Pi | Ast::Eu => render_ast(ast),
+        Ast::Neg(a) => format!("(-{})", go(a)?),
+        Ast::Add(a, b) => format!("({}+{})", go(a)?, go(b)?),
+        Ast::Sub(a, b) => format!("({}-{})", go(a)?, go(b)?),
+        Ast::Mul(a, b) => format!("({}*{})", go(a)?, go(b)?),
+        Ast::Div(a, b) => format!("({}/{})", go(a)?, go(b)?),
+        Ast::Pow(a, n) => format!("({})^({n})", go(a)?),
+        Ast::Exp(a, b) => format!("({})^({})", go(a)?, go(b)?),
+        Ast::Ln(a) => format!("ln({})", go(a)?),
+        Ast::Sin(a) => format!("sin({})", go(a)?),
+        Ast::Cos(a) => format!("cos({})", go(a)?),
+    })
 }
 
 /// An expression as one exact fraction.
@@ -4813,6 +5107,11 @@ pub(super) fn step_pair(
 ) -> Option<Result<Step, StepError>> {
     if is_derivative(previous) || !is_differentiated_line(current) {
         return None;
+    }
+    // `dx = 0.1` or `dx/dt = 3` beside `x = 4` is another number given: the
+    // letter still changes.
+    if parse_assignment_line(previous, &[]).is_some() || speaks_of_events(previous) || speaks_of_events(current) {
+        return Some(Err(StepError::UnsupportedImplicit));
     }
     // A pair with no derivative, differential or variable-logarithm atom
     // in the current line (a constant log fold like `ln(2) + ln(3) =

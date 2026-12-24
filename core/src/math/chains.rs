@@ -176,6 +176,18 @@ impl ChainContext {
         substitution_shape(line).is_some_and(|(var, _, _)| self.used.contains(&var))
     }
 
+    /// Whether a line turns a substitution round: `x = u - 1` under
+    /// `u = x + 1`.
+    pub fn undoes_substitution(&self, line: &str) -> bool {
+        let Some((left, back)) = split_exact_equality(line.trim()) else { return false };
+        self.defs.iter().any(|def| {
+            left.trim() == "x"
+                && names_var(back, def.var)
+                && self.substitution(def.var).is_some()
+                && matches!(same::functions(&substitute_var(back, def.var, &format!("({})", def.body)), "x"), same::Same::Yes)
+        })
+    }
+
     /// The letter of a `du = ... dx` line, however it is turned round.
     pub fn differential_letter(line: &str) -> Option<char> {
         substitution_shape(line).and_then(|(var, is_du, _)| is_du.then_some(var))
@@ -197,6 +209,16 @@ impl ChainContext {
     /// The line index of the definition of `var`, when one stands.
     pub fn definition_line(&self, var: char) -> Option<usize> {
         self.substitution(var).map(|def| def.line)
+    }
+
+    /// Judges `v = e^(2x)/2` on line `at` against a `dv = e^(2x) dx` above
+    /// it, with only such lines between, and returns that line with the
+    /// verdict.
+    pub fn v_step(&self, lines: &[&str], at: usize) -> Option<(usize, ChainVerdict)> {
+        // `y = 4` under `dy = 6x dx` is a value and not what was integrated.
+        let def = self.defs.iter().find(|def| def.line == at && names_var(&def.body, 'x'))?;
+        let given = def.du_line.filter(|given| *given < at && lines[given + 1..at].iter().all(|line| self.is_context_line(line)))?;
+        Some((given, du_step(lines[given], self)))
     }
 }
 
@@ -997,6 +1019,21 @@ pub fn chain_continues_after(lines: &[&str], index: usize, ctx: &ChainContext) -
         .is_some_and(|next| is_chain_continuation(lines[next]))
 }
 
+/// Whether `= 12` is the value of the `A = 2*6` right above it, where the two
+/// are that.
+pub fn repeats_sum(above: &str, line: &str) -> Option<bool> {
+    let number = |text: &str| {
+        let plain = text.len() <= 128 && !text.contains(|c: char| c.is_alphabetic() || c == '=');
+        parse(text).ok().filter(|_| plain)?.constant()
+    };
+    let (left, sum) = above.split_once('=')?;
+    let mut name = left.trim().chars();
+    let named = name.next().is_some_and(char::is_alphabetic) && name.next().is_none();
+    let unworked = sum.trim().trim_start_matches('-').contains(['+', '-', '*', '/', '^']);
+    let said = line.trim().strip_prefix('=').filter(|_| named && unworked)?;
+    Some(number(sum)? == number(said)?)
+}
+
 /// The right side of a plain one-equals line, as the value a following
 /// `= ...` line goes on from: `f'(x) = 2x + 2` then `= 2(x + 1)`.
 pub fn carried_value(text: &str) -> Option<ChainValue> {
@@ -1016,6 +1053,39 @@ pub fn same_letters(from: &ChainValue, rest: &str) -> bool {
     let letters = |text: &str| -> Vec<char> { ('a'..='z').filter(|v| *v != 'e' && names_var(text, *v)).collect() };
     let of = letters(&norm_text(from));
     split_top_equals(rest.trim()).is_some_and(|parts| parts.iter().all(|part| letters(part) == of))
+}
+
+/// Whether a line under a question only prepares its answer: a letter or a
+/// rate named, a partial fraction set up, a part of the question written
+/// another way, or an identity. An equation to solve is work of its own.
+pub fn is_side_note(question: &str, line: &str) -> bool {
+    let Some((left, right)) = split_exact_equality(line) else { return false };
+    let name: Vec<char> = left.chars().filter(|c| !matches!(c, ' ' | '\'' | '(' | ')')).collect();
+    let identity = || {
+        let value = value_of(left)?;
+        let claim = continuation_claim(&value, &value, right, &ChainContext::default()).0;
+        matches!(claim, ChainVerdict::Right | ChainVerdict::DomainOnly(_)).then_some(())
+    };
+    matches!(name[..], [a] | ['d', a, '/', 'd', _] if a.is_ascii_alphabetic())
+        || parse_partial_context(line, None).is_some()
+        || question.replace(' ', "").contains(&left.replace(' ', ""))
+        || identity().is_some()
+}
+
+/// Whether line `at` gives a letter of the formula above it, as `x = 3` does
+/// under `y = 2x + 1`: `= ...` then goes on with the formula. And a bare
+/// number has no other way to be written.
+pub fn fills_in(lines: &[&str], at: usize) -> bool {
+    let parts = |at: usize| split_exact_equality(lines[at]).map(|(left, right)| (left.trim(), right.trim()));
+    let letter = |name: &str| name.chars().next().filter(|c| c.is_alphabetic() && name.chars().count() == 1);
+    let Some((Some(given), value)) = parts(at).map(|(name, value)| (letter(name), value)) else { return false };
+    let number = |at: usize| parts(at).is_some_and(|(name, value)| letter(name).is_some() && is_arithmetic_value(value));
+    let formula = || (0..at).rev().find(|&above| !number(above));
+    value.parse::<f64>().is_ok()
+        || formula().is_some_and(|above| match parts(above) {
+            Some((name, rule)) => (letter(name).is_some() || name.ends_with(')')) && rule.contains(given),
+            None => lines[above].contains(given),
+        })
 }
 
 /// Whether a line carries several equals signs, or an operator on both
@@ -1310,6 +1380,11 @@ enum Known {
 }
 
 impl Known {
+    /// A value in a free letter, whose spelling says nothing about its size.
+    fn is_symbolic(&self) -> bool {
+        matches!(self, Known::Limit { value: LimitValue::Symbolic(_), .. })
+    }
+
     fn limit_value(&self) -> Option<LimitValue> {
         match self {
             Known::Limit { value, .. } => Some(*value),
@@ -2287,6 +2362,16 @@ fn limit_link(text: &str, claimed: &str) -> Link {
     }
 }
 
+/// A limit with a free letter against what follows it, another limit or an
+/// expression in that letter, as on a page of steps.
+fn free_limit_link(text: &str, next: &str) -> Link {
+    match super::limit_page_step(text, next) {
+        Some(step) if step.holds => Link::Right,
+        Some(step) => step.counterexample.map_or(Link::Grey, Link::Wrong),
+        None => Link::Grey,
+    }
+}
+
 /// An identity of two plain readings through the identity lane.
 /// A domain-only difference is grey when `soft_domain` holds.
 fn identity_link(left: &str, right: &str, soft_domain: bool) -> Link {
@@ -2341,6 +2426,9 @@ fn compare_known(left: &Known, right: &Known) -> Link {
             };
             if a_limit == b_limit {
                 return Link::Right;
+            }
+            if left.is_symbolic() || right.is_symbolic() {
+                return Link::Grey;
             }
             let continuity = match (left, right) {
                 (Known::Limit { continuity, .. }, _) => *continuity,
@@ -2640,9 +2728,15 @@ fn prove_equal(
             ChainValue::Limit { text: a_text, .. },
             ChainValue::Limit { text: b_text, .. },
         ) if unit(left_coeff) && unit(right_coeff) => {
+            let step = super::limit_page_step(a_text, b_text);
             match (known_limit_value(a_text), known_limit_value(b_text)) {
-                (Some(ka), Some(kb)) => compare_known(&ka, &kb),
-                _ => Link::Grey,
+                (Some(ka), Some(kb)) if !ka.is_symbolic() && !kb.is_symbolic() => match compare_known(&ka, &kb) {
+                    // One value, but not by a step that leads there.
+                    Link::Right if step.is_some_and(|step| !step.holds) => return Link::Grey,
+                    link => link,
+                },
+                _ if step.as_ref().is_some_and(|step| !step.holds && step.counterexample.is_none()) => return Link::Grey,
+                _ => free_limit_link(a_text, b_text),
             }
         }
         (ChainValue::Limit { text, .. }, ChainValue::Expr(plain))
@@ -2651,7 +2745,7 @@ fn prove_equal(
             if parse_limit_value(plain).is_ok() {
                 limit_link(text, plain)
             } else {
-                Link::Grey
+                free_limit_link(text, plain)
             }
         }
         (ChainValue::Expr(plain), ChainValue::Limit { text, .. })
@@ -2660,7 +2754,7 @@ fn prove_equal(
             if parse_limit_value(plain).is_ok() {
                 limit_link(text, plain)
             } else {
-                Link::Grey
+                free_limit_link(text, plain)
             }
         }
         (

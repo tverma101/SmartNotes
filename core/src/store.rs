@@ -232,6 +232,8 @@ fn read_note(path: &Path) -> Option<Note> {
         (1, rest) => postcard::from_bytes::<old::Note>(rest).ok().map(Note::from),
         _ => None,
     }?;
+    // Older notes let typed lines run past the last page.
+    note.cover();
     // A damaged, older or hand-made file can point ink at a question that
     // is not there. Keep the ink and leave it unassigned, as `place` does
     // for a stroke outside every frame, rather than losing the note.
@@ -246,6 +248,7 @@ fn read_note(path: &Path) -> Option<Note> {
     if note.pages.is_empty() {
         note.pages.push(Default::default());
     }
+    crate::reading::know_ink(&mut note);
     Some(note)
 }
 
@@ -287,10 +290,20 @@ fn read_shelf(dir: &Path) -> (Option<Shelf>, bool) {
     (shelf, true)
 }
 
-pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
+/// What opening a folder of notes could not read.
+#[derive(Clone, Copy, Debug)]
+pub struct Opened {
+    /// Everything there was read, so a file no note names is an orphan.
+    pub complete: bool,
+    /// Notes that would not open. Their files are kept, set aside.
+    pub shut: usize,
+}
+
+pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, Opened)>> {
     fs::create_dir_all(dir)?;
     recover_new(dir);
     let (shelf, mut complete) = read_shelf(dir);
+    let mut shut = 0;
     let mut notes = Vec::new();
     let mut highest = 0;
     for e in fs::read_dir(dir)? {
@@ -346,6 +359,7 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
                 }
                 None => {
                     complete = false;
+                    shut += 1;
                     let _ = set_aside(&path);
                 }
             }
@@ -364,7 +378,7 @@ pub fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
         .max(max_folder)
         .min(MOST_IDS - 1);
     shelf.next = shelf.next.min(MOST_IDS).max(highest + 1);
-    Ok(Some((shelf, notes, complete)))
+    Ok(Some((shelf, notes, Opened { complete, shut })))
 }
 
 pub fn save_shelf(dir: &Path, s: &Shelf) -> io::Result<()> {
@@ -417,21 +431,11 @@ impl Serialize for Save<'_> {
     }
 }
 
-/// The statements whose ink is still on this note, for saving. The live
-/// note keeps the rest for undo.
-fn live_corrections(n: &Note) -> Vec<crate::reading::Correction> {
-    if n.corrections.is_empty() {
-        return Vec::new();
-    }
-    let keys = crate::reading::live_keys(n);
-    n.corrections.iter().filter(|c| keys.contains(&c.key)).cloned().collect()
-}
-
 /// Saves a note file atomically without fsyncing the parent directory.
 /// Callers saving a batch of notes should follow up with [`sync_dir`].
 pub fn save_note_nosync_dir(dir: &Path, n: &Note) -> io::Result<()> {
     let mut bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
-    bytes.extend_from_slice(&crate::reading::trailer(&live_corrections(n)));
+    bytes.extend_from_slice(&crate::reading::trailer(&crate::reading::to_save(n)));
     write_no_dir_sync(&note_file(dir, n.id), &bytes)
 }
 
@@ -647,11 +651,27 @@ struct Content<'a> {
     pages: Vec<crate::model::Page>,
     items: Vec<crate::model::Item>,
     questions: Vec<crate::model::Question>,
+}
+
+/// A note's [`Content`], ready to compare.
+#[derive(Debug, PartialEq)]
+struct Told {
+    key: u64,
+    bytes: Vec<u8>,
     /// A hash of each recording's bytes, in the note's own clip order.
     clips: Vec<u64>,
     /// The bytes of each picture, in `picture_order`, so two notes that
     /// differ only in which picture they show are not called the same note.
     pictures: Vec<u64>,
+}
+
+impl Told {
+    /// Whether `here` has everything this backup note has. A picture or
+    /// recording missing from the backup (0) can't tell the two apart.
+    fn kept_in(&self, here: &Told) -> bool {
+        let all = |a: &[u64], b: &[u64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| *a == 0 || a == b);
+        self.bytes == here.bytes && all(&self.clips, &here.clips) && all(&self.pictures, &here.pictures)
+    }
 }
 
 fn hash_file(path: &Path) -> u64 {
@@ -674,7 +694,7 @@ fn content_key(n: &Note) -> u64 {
     h.finish()
 }
 
-fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
+fn content(dir: &Path, n: &Note) -> Option<Told> {
     use crate::model::Body;
     let mut c = n.tidy();
     let pics = picture_order(&c);
@@ -713,8 +733,8 @@ fn content(dir: &Path, n: &Note) -> Option<(u64, Vec<u8>)> {
     let key = content_key(&c);
     let items = std::mem::take(c.items_mut());
     let questions = std::mem::take(&mut c.questions);
-    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items, questions, clips: clip_hashes, pictures }).ok()?;
-    Some((key, bytes))
+    let bytes = postcard::to_stdvec(&Content { name: &c.name, pages: c.pages, items, questions }).ok()?;
+    Some(Told { key, bytes, clips: clip_hashes, pictures })
 }
 
 /// The destination folder for a backup folder, making it and the folders
@@ -763,36 +783,51 @@ impl From<io::Error> for RestoreError {
     }
 }
 
+/// What came of a restore.
+#[derive(Debug, Default)]
+pub struct Restored {
+    /// The notes that are new here.
+    pub notes: Vec<Note>,
+    /// Notes in the backup that would not open.
+    pub shut: usize,
+    /// Notes already here, but only in the trash.
+    pub trashed: usize,
+}
+
 /// Brings notes from a backup unpacked in `from` into `dir`, beside the ones
-/// already there. Returns the ones that are new.
-pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) -> Result<Vec<Note>, RestoreError> {
+/// already there.
+pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) -> Result<Restored, RestoreError> {
     use crate::model::Body;
     // Work on a copy: a restore that fails must leave the shelf as it was.
     let mut shelf = shelf_out.clone();
-    let (theirs, notes, _) = load(from)?.ok_or(RestoreError::NotBackup)?;
+    let (theirs, notes, opened) = load(from)?.ok_or(RestoreError::NotBackup)?;
     // Compare content, not file numbers: a note restored once has new
     // picture and recording numbers, so a second restore of the same
     // backup must still see it as the note it already has. Each note here
     // is canonicalised once, not once per backup note.
-    let have: Vec<Option<(u64, Vec<u8>)>> = have.iter().map(|n| content(dir, n)).collect();
+    let trash: Vec<bool> = have.iter().map(|n| n.trashed.is_some()).collect();
+    let have: Vec<Option<Told>> = have.iter().map(|n| content(dir, n)).collect();
     // A bucket per key, so a backup note is only compared with the notes
     // that could be it. Without this every backup note is compared with
     // every existing one, which is quadratic in the library size.
     let mut by_key: HashMap<u64, Vec<usize>> = HashMap::new();
     for (i, c) in have.iter().enumerate() {
-        if let Some((key, _)) = c {
-            by_key.entry(*key).or_default().push(i);
+        if let Some(c) = c {
+            by_key.entry(c.key).or_default().push(i);
         }
     }
     let mut folders: Vec<(Id, Id)> = Vec::new();
-    let mut made = Vec::new();
+    let mut made = Restored { shut: opened.shut, ..Default::default() };
     let mut copied: Vec<PathBuf> = Vec::new();
     for mut n in notes {
         let same = content(from, &n);
-        let known = same.as_ref().is_some_and(|(key, bytes)| {
-            by_key.get(key).is_some_and(|ids| ids.iter().any(|&i| have[i].as_ref().is_some_and(|(_, b)| b == bytes)))
+        let known: Vec<usize> = same.as_ref().map_or_else(Vec::new, |same| {
+            let ids = by_key.get(&same.key).into_iter().flatten().copied();
+            ids.filter(|&i| have[i].as_ref().is_some_and(|h| same.kept_in(h))).collect()
         });
-        if known {
+        if !known.is_empty() {
+            // Trashed in the backup too is where the writer left it.
+            made.trashed += (n.trashed.is_none() && known.iter().all(|&i| trash[i])) as usize;
             continue;
         }
         let fresh = |shelf: &mut Shelf| fresh_id(shelf, dir);
@@ -872,7 +907,7 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
         n.folder = n.folder.and_then(|f| bring_folder(&mut shelf, &mut folders, &theirs, f, dir, &mut Vec::new()));
         n.id = fresh(&mut shelf);
         n.unsaved = true;
-        made.push(n);
+        made.notes.push(n);
     }
     *shelf_out = shelf;
     Ok(made)
@@ -1541,6 +1576,14 @@ mod tests {
     use super::*;
     use crate::draw::Rect;
     use crate::model::{Clip, Item, Nib, Point, Question, Script, Template};
+
+    fn load(dir: &Path) -> io::Result<Option<(Shelf, Vec<Note>, bool)>> {
+        Ok(super::load(dir)?.map(|(shelf, notes, opened)| (shelf, notes, opened.complete)))
+    }
+
+    fn restore(dir: &Path, from: &Path, shelf: &mut Shelf, have: &[Note]) -> Result<Vec<Note>, RestoreError> {
+        super::restore(dir, from, shelf, have).map(|r| r.notes)
+    }
 
     // The version 3 note shape, as files written before formatting existed.
     #[derive(Serialize)]

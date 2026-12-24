@@ -95,9 +95,9 @@ pub enum AlgebraicEvidence {
     /// One exact point where the two solution sets differ, and whether the
     /// proven line has it while the written one does not.
     Point { at: Surd, missing: bool },
-    /// A written root, in exact text such as `e^(1/2)`, that the line above
-    /// does not have.
-    Root { at: String },
+    /// A root in exact text, such as `e^(1/2)`, that only one of the two lines
+    /// has, and whether it is the line above.
+    Root { at: String, missing: bool },
 }
 
 /// The written domain on which a derivative claim was proven. `Excludes` is
@@ -1653,6 +1653,8 @@ pub enum StepError {
     /// Plausible readings of the line exist, but they do not all get the
     /// same verdict, so no mark may be shown.
     AmbiguousReading,
+    /// The line is one piece of a written row, so it says nothing alone.
+    TornRow,
     /// The checker proved the line wrong, but the reading (or the line it
     /// was judged against) was not certain enough to show red, so no mark
     /// may be shown.

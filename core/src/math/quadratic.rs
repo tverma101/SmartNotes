@@ -15,12 +15,21 @@ const MAX_POWER: i32 = 8;
 
 /// An exact number `a + b*sqrt(d)` with a square-free integer `d` above one,
 /// or a rational when `d` is one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Surd {
     a: Rational,
     b: Rational,
     d: u128,
 }
+
+/// With no root left the radicand says nothing: `0/sqrt(3)` is `0`.
+impl PartialEq for Surd {
+    fn eq(&self, other: &Self) -> bool {
+        self.a == other.a && self.b == other.b && (self.b.is_zero() || self.d == other.d)
+    }
+}
+
+impl Eq for Surd {}
 
 impl Surd {
     pub(super) const ZERO: Surd = Surd {

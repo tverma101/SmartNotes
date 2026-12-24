@@ -212,6 +212,7 @@ fn pass_on(asks: Vec<Ask>) {
                     Keys::Off => 0,
                     Keys::Text => 1,
                     Keys::Literal => 2,
+                    Keys::Address => 3,
                 },
             ),
             Ask::Picture(id) => (PICTURE, id),
@@ -592,6 +593,7 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     match what as i64 {
                         KEYBOARD => a.keyboard_gone(),
                         PICTURE | CAMERA => a.picture_ready(id),
+                        RESTORE if count == 0 => a.restored_partly(),
                         RESTORE => a.restored(),
                         OWNER => a.owner_here(),
                         PDF => {
@@ -715,6 +717,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         let Some(a) = &mut app else { continue };
         pass_on(std::mem::take(&mut a.asks));
         let Some((screen, _)) = &mut out else {
+            // Nothing is drawn out of view, so no frame saves what just came
+            // in, and Android may end the process at any time.
+            a.save_pending();
             continue;
         };
         let t = now();

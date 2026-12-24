@@ -6,7 +6,7 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
+    application_claim, check_step, derivative_claim, discrete_claim, glued_factorial_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
@@ -20,13 +20,13 @@ use crate::math::{
     same_trig_equation, is_taylor_claim, is_trig_claim, is_unit_claim, percent_claim,
     is_sequence_claim, limit_claim, series_claim, DiscreteScope, GivenScope, ProbabilityScope,
     QuantityLine, QuantityScope, SequenceScope, SequenceVerdict, StatsScope,
-    FunctionScope, FunctionVerdict, SignChartScope, TriangleScope,
+    FunctionScope, FunctionVerdict, NameUses, SignChartScope, TriangleScope,
     taylor_claim, trig_claim, unit_claim, ApplicationCheck, Continuity, Counterexample,
     DerivativeCheck, DerivativeDomain, DiscreteCheck, ImproperCheck, ImproperVerdict,
     IntegralCheck, IntegralEvidence, LimitValue, SeriesCheck, SeriesResult, StatsCheck, Step,
     StepError, TrigCheck, TrigEvidence, TrigProof, UnitCheck, MAX_LINE_BYTES,
-    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step,
-    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, same_letters, value_of,
+    carried_value, chain_claim, chain_continues_after, chain_elements, continuation_claim, du_step, fills_in, repeats_sum,
+    is_arithmetic_value, is_bare_chain_question, is_chain_claim, is_chain_continuation, is_side_note, same_letters, value_of,
     ChainContext,
     ChainValue, ChainVerdict,
 };
@@ -210,7 +210,7 @@ fn line_flags(line: &str) -> u32 {
         (STATS_CLAIM, is_stats_claim(line)),
         (APPLICATION, is_application_claim(line)),
         (DISCRETE_SET, is_discrete_set_claim(line)),
-        (DISCRETE_CLAIM, is_discrete_claim(line)),
+        (DISCRETE_CLAIM, is_discrete_claim(line) || glued_factorial_claim(line).is_some()),
         (BOUNDED, is_bounded_trig_equation(line)),
         (TRIG, is_trig_claim(line)),
         (COMPLEX, is_complex_claim(line)),
@@ -398,7 +398,10 @@ fn check_inner_with_deps(
     quantities: Option<QuantityScope>,
     freeform: bool,
 ) -> (Derivation, Vec<Option<Vec<usize>>>) {
-    let Some(unknown) = crate::math::one_unknown(lines) else {
+    // The `f` of `f(1) = 2` is a function's name, not the unknown.
+    let values = crate::math::unknown_values(lines);
+    let rest: Vec<&str> = lines.iter().zip(&values).filter(|(_, value)| !**value).map(|(line, _)| *line).collect();
+    let Some(unknown) = crate::math::one_unknown(&rest) else {
         return check_named_with_deps(lines, cache, quantities, freeform);
     };
     let quantities = quantities.unwrap_or_else(|| quantity_scope(lines));
@@ -411,11 +414,12 @@ fn check_inner_with_deps(
         .iter()
         .enumerate()
         .map(|(at, line)| {
-            // A one-sided unit line is not an algebra equation. A quantity
+            // A one-sided unit line is not an algebra equation, and nor is a
+            // value of a function. A quantity
             // or trig line is judged by its own lane, and so is a polar line
             // in `theta`. Keep them written so the lane sees the student's
             // name instead of a rewritten `x`.
-            if is_one_sided_unit_line(line) || quantities.owns(at) || (!trig_page && crate::math::is_polar_relation_line(line)) {
+            if values[at] || is_one_sided_unit_line(line) || quantities.owns(at) || (!trig_page && crate::math::is_polar_relation_line(line)) {
                 line.to_string()
             } else {
                 crate::math::rewrite(line, unknown)
@@ -448,8 +452,8 @@ fn check_named_with_deps(
     }
     let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
     let (mut found, deps) = check_exact_with_deps(&written, &opens, cache, quantities, freeform);
-    for (state, _) in found.lines.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
-        crate::rounding::settle(state);
+    for ((state, _), line) in found.lines.iter_mut().zip(&rounded).zip(lines).filter(|((_, r), _)| r.is_some()) {
+        crate::rounding::settle(state, line);
     }
     (found, deps)
 }
@@ -476,6 +480,27 @@ fn opens_work(line: &str) -> bool {
         }
     };
     line.contains('=') && !line.split(" or ").flat_map(|part| part.split([',', ';'])).all(solved)
+}
+
+/// Whether a line such as `14 = 14` repeats the value of the true sum above
+/// it, or what an equation comes to at the answer just proven.
+fn ends_a_check(above: &[&str], last_proven: Option<usize>, line: &str) -> bool {
+    let Some((value, again)) = line.split_once('=') else { return false };
+    if value.trim() != again.trim() || !crate::math::parse(value).is_ok_and(|e| !e.names_x()) {
+        return false;
+    }
+    let holds = |claim: &str| {
+        matches!(plain_arithmetic_claim(claim), Some(Step::Right))
+            || (is_constant_claim(claim) || is_radical_claim(claim)) && check_step(claim, claim) == Step::Right
+    };
+    let comes_to = |sum: &str| sum.split_once('=').is_some_and(|(side, _)| holds(sum) && holds(&format!("{side} = {value}")));
+    let at_answer = || {
+        let last = last_proven?;
+        let answers = above[last].split(" or ").filter_map(|answer| answer.trim().strip_prefix("x")?.trim().strip_prefix('='));
+        let mut found = answers.flat_map(|answer| above[..last].iter().map(move |line| crate::math::substitute_var(line, 'x', &format!("({answer})"))));
+        Some(found.any(|sum| comes_to(&sum)))
+    };
+    above.last().is_some_and(|sum| comes_to(sum)) || at_answer().unwrap_or(false)
 }
 
 fn check_exact_with_deps(
@@ -510,6 +535,10 @@ fn check_exact_with_deps(
     // page itself establishes.
     let subscript_scope = crate::math::SubscriptScope::new(lines);
     let mut implicit = ImplicitRun::default();
+    // The functions once a name on the page is used again for another one.
+    let mut next_scope: Option<FunctionScope> = None;
+    let mut name_uses = NameUses::default();
+    let function_lines = implicit_scope.function_view(lines);
     // Premise lines of a consecutive-line system (CHK-51): linear equations
     // joined so far, judged as one context by the lines that follow them.
     let mut system_premises: Vec<usize> = Vec::new();
@@ -581,8 +610,8 @@ fn check_exact_with_deps(
     // belonging to the run. Substitution definitions scope the run.
     let chain_ctx = ChainContext::new(lines);
     let mut chain_question: Option<usize> = None;
-    // The last line of an open limit page, and the index of its first
-    // wrong step when there is one.
+    // The last line of an open limit page that holds, and the index of
+    // the page's first wrong step when there is one.
     let mut limit_page_prev: Option<usize> = None;
     let mut limit_root: Option<usize> = None;
     // The line a mean value page is solving, `f'(c) = (f(b) - f(a))/(b - a)`.
@@ -594,10 +623,24 @@ fn check_exact_with_deps(
     // Bare function statements scope every claim that names them in this
     // box, exactly as a `given` does in a typed box.
     let function_scope = FunctionScope::new(&implicit_scope.function_view(lines));
+    let values = crate::math::unknown_values(lines);
     for (i, line) in lines.iter().enumerate() {
         if opens[i] {
             (last_proven, root, broken, claimed, squared, mean_value) = (None, None, false, false, None, None);
             system_premises.clear();
+        }
+        if let Some(scope) = name_uses.go_on(next_scope.as_ref().unwrap_or(&function_scope), &function_lines, i, line) {
+            next_scope = Some(scope.worked_out());
+        }
+        let function_scope = next_scope.as_ref().unwrap_or(&function_scope);
+        // `= 12` below `A = 2*6` says that sum, whatever run they are under.
+        let sum_above = i.checked_sub(1).and_then(|above| repeats_sum(lines[above], line));
+        if let Some(right) = sum_above {
+            let under_other = chain_question.take().is_some() | limit_page_prev.take().is_some();
+            if !right && under_other {
+                states.push(LineState::Unsupported(StepError::NoContext));
+                continue;
+            }
         }
         // Past the per-line input budget a line is grey, never parsed, so no
         // single line can force unbounded checker work. Context lines are
@@ -624,13 +667,37 @@ fn check_exact_with_deps(
             }
             continue;
         }
+        // `14 = 14` can end the check of an answer: it repeats the value just
+        // worked out, and drops nothing.
+        if ends_a_check(&lines[..i], last_proven, line) {
+            states.push(LineState::Proven);
+            arith_flags[i] = true;
+            continue;
+        }
         // Substitution context lines: `u = ...` is context, never marked,
         // and `du = ... dx` is judged against its definition. Neither
         // supplies nor breaks algebra context, exactly as a declaration.
         // An equation with a logarithm is this page's algebra when it has only
         // the one unknown, and so is the answer it solves to.
         let solving = crate::math::solves_alone(line) || last_proven.is_some_and(|last| !broken && crate::math::solves(lines[last], line));
-        if !solving && !partial_page && implicit_scope.owns(i) {
+        // Below notes on the side (`v' = cos(x)`, `sin(x)^2 = ...`), `= ...`
+        // still answers the question they are for. Until that has an answer,
+        // a line that does not visibly give one says nothing of the note's
+        // value either.
+        let noted = is_chain_continuation(line)
+            && chain_question.is_some_and(|question| {
+                let asks = value_of(lines[question]).is_some() || is_chain_claim(lines[question]);
+                asks && (chain_tail + 1..i).all(|at| {
+                    let judged = !matches!(states[at], LineState::Premise | LineState::Unsupported(_));
+                    judged || chain_ctx.is_context_line(lines[at]) || is_side_note(lines[question], lines[at])
+                })
+            });
+        let answers = |at: usize| {
+            let value = lines[at].trim_start().strip_prefix('=').and_then(value_of);
+            matches!(value, Some(ChainValue::Expr(_)))
+        };
+        let unanswered = noted && !matches!(chain_last, Some(ChainValue::Expr(_))) && !answers(chain_tail);
+        if !solving && !partial_page && !unanswered && implicit_scope.owns(i) {
             if implicit_scope.starts(i) {
                 implicit = ImplicitRun::default();
             }
@@ -639,10 +706,11 @@ fn check_exact_with_deps(
                     implicit.known.push(k);
                 }
             }
-            if let Some((state, used)) = implicit.judge(&implicit_scope, i) {
+            let held = |k: &usize| matches!(states[*k], LineState::Premise | LineState::Proven | LineState::Recovered);
+            if let Some((state, used)) = implicit.judge(&implicit_scope, i, &(0..i).filter(held).collect::<Vec<_>>()) {
                 bounded = None;
                 bounded_root = None;
-                chain_question = None;
+                chain_question = chain_question.filter(|&at| is_side_note(lines[at], line));
                 last_proven = None;
                 root = None;
                 system_premises.clear();
@@ -655,7 +723,10 @@ fn check_exact_with_deps(
             bounded = None;
             bounded_root = None;
             if let Some(var) = ChainContext::differential_letter(line) {
+                // `dv = e^(2x) dx` is given before `v` is worked out from it.
+                let given = chain_ctx.definition_line(var).is_some_and(|defined| defined > i);
                 match du_step(line, &chain_ctx) {
+                    ChainVerdict::Wrong(_) if given => states.push(LineState::Premise),
                     ChainVerdict::Right => states.push(LineState::Proven),
                     ChainVerdict::DomainOnly(evidence) => {
                         states.push(LineState::TrigDomainOnly { evidence })
@@ -673,6 +744,9 @@ fn check_exact_with_deps(
                         states.push(LineState::Unsupported(error))
                     }
                 }
+            } else if let Some((given, ChainVerdict::Wrong(counterexample))) = chain_ctx.v_step(lines, i) {
+                deps[i] = Some(vec![given]);
+                states.push(LineState::Wrong { counterexample });
             } else {
                 states.push(LineState::Premise);
             }
@@ -728,28 +802,42 @@ fn check_exact_with_deps(
             // This lane runs before the function-page lane: when it can
             // decide a step it agrees with that lane, and when it
             // cannot it returns nothing and the page lane decides.
-            let prev_ok = limit_page_prev.is_some_and(|prev_at| {
-                (prev_at + 1..i).all(|idx| chain_ctx.is_context_line(lines[idx]))
+            // The page's own wrong and open lines are stepped over: the next
+            // line is compared with the last one that holds.
+            let page_prev = limit_page_prev.filter(|&prev_at| {
+                (prev_at + 1..i).all(|idx| {
+                    chain_ctx.is_context_line(lines[idx])
+                        || lines[idx].trim_start().starts_with('=')
+                            && matches!(
+                                states[idx],
+                                LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(StepError::UnsupportedLimit)
+                            )
+                })
             });
-            if prev_ok {
-                if let Some(step) =
-                    crate::math::limit_page_step(lines[limit_page_prev.unwrap()], rest)
-                {
+            if let Some(prev_at) = page_prev {
+                if let Some(step) = crate::math::limit_page_step(lines[prev_at], rest) {
                     bounded = None;
                     bounded_root = None;
+                    // The page's question may have a chain open too, whose
+                    // checks found a wrong line this one follows.
+                    let page_root = limit_root.or(chain_root.filter(|_| chain_question.is_some()));
                     if step.holds {
-                        states.push(if limit_root.is_some() {
+                        states.push(if page_root.is_some() {
                             LineState::Recovered
                         } else {
                             LineState::Proven
                         });
+                        limit_page_prev = Some(i);
+                    } else if step.counterexample.is_none() {
+                        states.push(LineState::Unsupported(StepError::UnsupportedLimit));
                     } else {
+                        deps[i] = Some(std::iter::once(prev_at).chain(page_root.filter(|&at| at != prev_at)).collect());
                         let counterexample = step
                             .counterexample
                             .unwrap_or_else(|| {
                                 Counterexample::identity(crate::math::Rational::ZERO)
                             });
-                        if let Some(carried) = limit_root {
+                        if let Some(carried) = page_root {
                             states.push(LineState::Carried {
                                 root: carried,
                                 counterexample,
@@ -757,9 +845,11 @@ fn check_exact_with_deps(
                         } else {
                             states.push(LineState::Wrong { counterexample });
                             limit_root = Some(i);
+                            if chain_question.is_some() {
+                                chain_root = Some(i);
+                            }
                         }
                     }
-                    limit_page_prev = Some(i);
                     chain_tail = i;
                     continue;
                 }
@@ -772,23 +862,32 @@ fn check_exact_with_deps(
         if is_chain_continuation(line) && !function_scope.claims_limit_continuation(i) {
             bounded = None;
             bounded_root = None;
-            let spliced = (chain_tail + 1..i).all(|between| {
+            let mut spliced = (chain_tail + 1..i).all(|between| {
                 chain_ctx.is_context_line(lines[between])
                     || stats_scope.is_declaration(between)
                     || triangle_scope.is_given_line(between)
                     || (discrete_scope.is_definition(between)
                         && discrete_scope.definition_error(between).is_none())
+                    || chain_ctx.undoes_substitution(lines[between])
             });
             let rest = line.trim().strip_prefix('=').unwrap_or("");
+            if !spliced && noted {
+                let (question, last) = (chain_value.as_ref().unwrap(), chain_last.as_ref().unwrap());
+                spliced = matches!(continuation_claim(question, last, rest, &chain_ctx).0, ChainVerdict::Right | ChainVerdict::DomainOnly(_));
+                if !spliced && unanswered {
+                    states.push(LineState::Unsupported(StepError::NoContext));
+                    continue;
+                }
+            }
             // With no run going, the right side of the line above starts one:
             // its own verdict stands, and this line says that side again.
             if !(chain_question.is_some() && spliced) {
                 chain_question = None;
-                let above = (0..i).rev().find(|&at| !chain_ctx.is_context_line(lines[at]));
+                let above = (0..i).rev().find(|&at| sum_above.is_some() || !chain_ctx.is_context_line(lines[at]));
                 let holds = |at: usize| {
                     !matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
                 };
-                if let Some((at, value)) = above.filter(|&at| holds(at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
+                if let Some((at, value)) = above.filter(|&at| holds(at) && !fills_in(lines, at)).and_then(|at| Some((at, carried_value(lines[at])?))) {
                     if same_letters(&value, rest) {
                         chain_question = Some(at);
                         chain_value = Some(value.clone());
@@ -907,6 +1006,7 @@ fn check_exact_with_deps(
             states.push(LineState::Premise);
             if is_limit(line) {
                 limit_page_prev = Some(i);
+                limit_root = None;
             }
             chain_question = Some(i);
             chain_last = Some(value.clone());
@@ -1180,11 +1280,12 @@ fn check_exact_with_deps(
                 },
                 Err(error) => LineState::Unsupported(error),
             });
+            // A new question: no earlier page's mistake or chain reaches it.
+            limit_root = None;
+            chain_question = None;
             if matches!(state, LineState::Wrong { .. }) {
                 deps[i] = Some(Vec::new());
-                if limit_root.is_none() {
-                    limit_root = Some(i);
-                }
+                limit_root = Some(i);
             }
             states.push(state);
             limit_page_prev = Some(i);
@@ -1614,7 +1715,7 @@ fn check_exact_with_deps(
         if flags & DISCRETE_CLAIM != 0 {
             bounded = None;
             bounded_root = None;
-            match discrete_claim(line) {
+            match glued_factorial_claim(line).unwrap_or_else(|| discrete_claim(line)) {
                 Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
                 Ok(DiscreteCheck::Wrong { evidence }) => {
                     deps[i] = Some(Vec::new());
@@ -1764,6 +1865,16 @@ fn check_exact_with_deps(
             states.push(state);
             continue;
         }
+        // Rounding to a whole number that the value does not round to: it may
+        // be to tens, or a rough guess. It says nothing about the work around
+        // it.
+        if crate::rounding::to_whole(line) && matches!(cached_step(&mut cache, line, line), Step::Unsupported(_)) {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::UnclearPrecision));
+            arith_flags[i] = true;
+            continue;
+        }
         // A constant radical or exact constant claim, such as
         // `sqrt(2) = 1.414`, `ln(2) + ln(3) = ln(6)` or `pi*3^2 = 9pi`, is a
         // self-contained exercise too: it names no variable, so it is judged
@@ -1780,6 +1891,15 @@ fn check_exact_with_deps(
                 deps[i] = Some(Vec::new());
             }
             states.push(state);
+            continue;
+        }
+        // A value of a function that nothing on the page defines is given, as
+        // in a typed box. It leaves the algebra around it alone.
+        if partial_ctx.is_none() && values[i] {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::UnknownGiven));
+            arith_flags[i] = true;
             continue;
         }
         // The first supported algebra line is the premise, wherever it
@@ -1877,6 +1997,22 @@ fn check_exact_with_deps(
             // Any unrelated line leaves the partial-fraction context cleanly.
             partial_ctx = None;
         }
+        // On a blank page `3 = 5` ends its work, as nothing solves it. The next
+        // equation is a new exercise.
+        let ended = last_proven.filter(|&last| matches!(plain_arithmetic_claim(lines[last]), Some(Step::Wrong { .. })));
+        if freeform && opens_work(line) && ended.is_some_and(|last| cached_step(&mut cache, lines[last], line) != Step::Right) {
+            last_proven = None;
+            root = None;
+        }
+        // A false line can also be the right next step of an equation that
+        // nothing solves, such as `x+3=x+5` under `(x+3)/(x+5) = 1`.
+        let nothing_solves = |cache: &mut Option<&mut CheckCache>| {
+            last_proven.is_some_and(|last| {
+                plain_polynomial_claim(lines[last]).is_none()
+                    && plain_arithmetic_claim(lines[last]).is_none()
+                    && matches!(cached_step(cache, lines[last], line), Step::Right)
+            })
+        };
         // On blank freeform pages, check standalone plain numeric relations
         // (`6+2=6`, `3+2=6`, `4+4=8`, `2+2=4`) and standalone polynomial
         // identities/contradictions (`3(x+2)=3x+6`, `3(x+2)=3x+3`) independently
@@ -1917,7 +2053,7 @@ fn check_exact_with_deps(
                     .is_some_and(|last| {
                         matches!(step, Step::Wrong { .. })
                             && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
-                    });
+                    }) || matches!(step, Step::Wrong { .. }) && nothing_solves(&mut cache);
                 if !continues_contradiction {
                     let state = match step {
                         Step::Right => LineState::Proven,
@@ -1944,7 +2080,7 @@ fn check_exact_with_deps(
                         && diff.numer().unsigned_abs() == prev_diff.numer().unsigned_abs()
                         && diff.denom() == prev_diff.denom()
                         && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
-                });
+                }) || matches!(step, Step::Wrong { .. }) && nothing_solves(&mut cache);
                 let starts_contradiction_derivation = last_proven.is_none()
                     && !broken
                     && matches!(step, Step::Wrong { .. })
@@ -2015,7 +2151,7 @@ fn check_exact_with_deps(
                             chain_root = None;
                             chain_tail = i;
                         }
-                        None => chain_question = None,
+                        None => chain_question = chain_question.filter(|&at| is_side_note(lines[at], line)),
                     }
                     // A linear equation first line may be the first equation
                     // of a consecutive-line system; later lines decide.
@@ -2048,6 +2184,46 @@ fn check_exact_with_deps(
             }
             continue;
         }
+        // A line about a function on the page starts its own work too: where
+        // it is nought, once the work above has its answer. Under an equation
+        // still being solved it is a step of that, as any other line.
+        let left_open = |at: usize| {
+            matches!(states[at], LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Unsupported(_))
+                && lines[at].contains('=')
+                && !is_chain_continuation(lines[at])
+                && !function_scope.claims_at(at, lines[at])
+        };
+        let answered = (last_proven.unwrap_or(0)..i)
+            .rev()
+            .take_while(|&at| !function_scope.is_definition(at))
+            .find(|&at| function_scope.is_answer(at) || left_open(at))
+            .map_or(last_proven.is_none(), |at| function_scope.is_answer(at));
+        // The first equation under a function given since then is one too.
+        let stated = (last_proven.unwrap_or(0)..i).rev().find(|&at| function_scope.is_definition(at));
+        let answered = answered || stated.is_some_and(|given| (given + 1..i).all(|at| function_scope.claims_at(at, lines[at])));
+        if !partial_page && answered && function_scope.asks_for_zero(i) && !last_proven.is_some_and(|last| matches!(cached_step(&mut cache, lines[last], line), Step::Right)) {
+            states.push(LineState::Premise);
+            (last_proven, root, broken) = (Some(i), None, false);
+            system_premises.clear();
+            continue;
+        }
+        if last_proven.is_some_and(|last| function_scope.turns_away(last, i) && matches!(cached_step(&mut cache, lines[last], line), Step::Right)) {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            (last_proven, root, broken) = (None, None, true);
+            continue;
+        }
+        // `(x+3)^2 = x^2 + 6x + 9` below the integral it rewrites is a note on
+        // that, and no step from an equation solved before it.
+        let mut rewrites = |question: usize| {
+            let asked = is_derivative(lines[question]) || is_integral_claim(lines[question]);
+            let before = last_proven.filter(|&last| last < question);
+            let follows = before.is_none_or(|last| matches!(cached_step(&mut cache, lines[last], line), Step::Right));
+            asked && !follows && !function_scope.is_answer(i) && is_side_note(lines[question], line)
+        };
+        if chain_question.is_some_and(&mut rewrites) && matches!(cached_step(&mut cache, line, line), Step::Right) {
+            states.push(LineState::Premise);
+            continue;
+        }
         // A curve that cannot be compared with the work above starts its own:
         // the next graph in a list, or the second equation of a system.
         let fresh = |line: &str| {
@@ -2069,6 +2245,21 @@ fn check_exact_with_deps(
             states.push(LineState::Unsupported(StepError::NoContext));
             continue;
         };
+        // `u = 3x + 3` with a slope between it and `u = 3x + 1` gives `u` anew.
+        let given = |line: &str| {
+            let (left, right) = line.split_once('=')?;
+            let mut letter = left.trim().chars();
+            let name = letter.next().filter(|c| c.is_alphabetic() && letter.next().is_none())?;
+            right.contains(char::is_alphabetic).then_some(name)
+        };
+        if given(line).is_some_and(|name| given(lines[last]) == Some(name))
+            && (last + 1..i).any(|at| implicit_scope.is_differentiated_at(at))
+            && !matches!(cached_step(&mut cache, lines[last], line), Step::Right)
+        {
+            states.push(LineState::Unsupported(StepError::NoContext));
+            (last_proven, root, broken) = (None, None, true);
+            continue;
+        }
         // A run of consecutive linear-equation lines can be one system
         // written over several lines (CHK-51): while the lines joined so
         // far do not determine their variables, a further equation that
@@ -2249,7 +2440,17 @@ fn check_exact_with_deps(
             }
         }
         any_system_premises.clear();
-        match cached_step(&mut cache, lines[last], line) {
+        // Two lines of arithmetic with different values are two sums, such as
+        // `12 × 3 = 36` and then `36 + 4 = 40`. The second is wrong only if it
+        // is false on its own.
+        let new_sum = |line: &str| [lines[last], line].into_iter().all(|line| {
+            crate::numeric::is_relation(line) && crate::numeric::check(line, line) == Ok(Step::Right)
+        });
+        let step = match cached_step(&mut cache, lines[last], line) {
+            Step::Wrong { .. } if new_sum(line) => Step::Right,
+            step => step,
+        };
+        match step {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
                 last_proven = Some(i);
@@ -2348,11 +2549,11 @@ struct ImplicitRun {
 impl ImplicitRun {
     /// The line's state and the lines it rests on, or `None` when it is an
     /// exercise of another lane's.
-    fn judge(&mut self, scope: &crate::math::ImplicitScope, i: usize) -> Option<(LineState, Option<Vec<usize>>)> {
+    fn judge(&mut self, scope: &crate::math::ImplicitScope, i: usize, held: &[usize]) -> Option<(LineState, Option<Vec<usize>>)> {
         use crate::math::{ImplicitLine, ImplicitVerdictKind};
         let rate = scope.is_differentiated_at(i);
         let relation = scope.is_relation(i);
-        let verdict = match scope.judge(i, self.last, &self.known) {
+        let verdict = match scope.judge(i, self.last, &self.known, held) {
             ImplicitLine::NotMine => return None,
             ImplicitLine::Unsupported(error) => return Some((LineState::Unsupported(error), None)),
             ImplicitLine::Premise => {
@@ -2441,6 +2642,81 @@ mod tests {
             check(&["x=1", "sqrt(2) < 3/2", "2x=2"]).lines,
             vec![LineState::Premise, LineState::Proven, LineState::Proven]
         );
+    }
+
+    #[test]
+    fn a_fraction_before_a_unit_is_read_whole() {
+        for line in ["30 min = 1/2 h", "1/4 mi = 1320 ft", "10 m / 4 s = 5/2 m/s", "1/2 h * 60 km/h = 30 km", "2*3/4 m = 150 cm"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
+        }
+        for line in ["1/2 m * 1/4 m = 1/8 m^2", "60 km/h * 1/2 h = 30 km", "2 m * 3/2 m = 3 m^2"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
+        }
+        assert_eq!(check(&["100 km / 2 h = 50 km/h"]).lines, [LineState::Unit]);
+        for line in ["30 min = 1/3 h", "100 km/2 h = 50 km h", "1/2 m * 1/4 m = 1/6 m^2"] {
+            assert!(matches!(check(&[line]).lines[0], LineState::Wrong { .. }), "{line}");
+        }
+        // Half an hour, or a rate divided by two hours.
+        assert_eq!(check(&["60 km / 1/2 h = 120 km/h"]).lines, [LineState::Unsupported(StepError::UnitForm)]);
+    }
+
+    #[test]
+    fn a_number_over_a_quantity_is_right_only_when_spaced_as_one() {
+        for line in ["0.693 / 5 h = 0.1386 h^-1", "10 / 2 s = 5 s^-1", "4 m * 3 / 2 h = 6 m/h"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
+        }
+        for line in ["1/4 s = 0.25 s^-1", "4 m * 3/2 h = 6 m/h", "4 m * 3 / 2 h = 6 m h"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unsupported(StepError::UnitForm)], "{line}");
+        }
+        assert!(matches!(check(&["10 / 2 s = 6 s^-1"]).lines[0], LineState::Wrong { .. }));
+    }
+
+    #[test]
+    fn a_unit_letter_beside_a_bare_number_can_be_an_unknown() {
+        for line in ["3 m + 6 = 5 m", "12 m = 4 m + 24", "2 g + 4 = 6 g"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unsupported(StepError::UnsupportedQuantity)], "{line}");
+        }
+        for line in ["3 cm + 6 = 9 cm", "1 m + 1 s = 2 m", "3 m + 6 m = 8 m"] {
+            assert!(matches!(check(&[line]).lines[0], LineState::Wrong { .. }), "{line}");
+        }
+    }
+
+    #[test]
+    fn values_of_a_function_the_page_does_not_define_are_never_wrong() {
+        let unknown = LineState::Unsupported(StepError::UnknownGiven);
+        for page in [
+            &["n(S) = 36", "n(E) = 6"][..],
+            &["n(A) = 5", "n(A and B) = 2"],
+            &["f(c) = 0", "f(0) = -1", "f(1) = 2"],
+            &["f(1) = 2", "f(2) = 5"],
+            &["T(0) = 70"],
+            &["x(0) = 2"],
+            &["y(1) = 3", "y(2) = 5"],
+            &["y(0) = -3", "y(2) = -7"],
+        ] {
+            let mut cache = CheckCache::new();
+            for lines in [check(page).lines, check_freeform_with_cache_and_deps(page, &mut cache).0.lines] {
+                assert!(lines.iter().all(|state| *state == unknown), "{page:?}: {lines:?}");
+            }
+            let typed = crate::words::checks(&page.join("\n"));
+            assert!(typed.iter().flatten().all(|state| *state == unknown), "{page:?}: {typed:?}");
+        }
+        // The algebra around them carries on.
+        assert_eq!(
+            check(&["2x+6=14", "f(1) = 2", "x=4", "x=5"]).lines,
+            [LineState::Premise, unknown.clone(), LineState::Proven, wrong(5)]
+        );
+        // A rule on the page still judges its values, a constant one too.
+        for page in [&["h(t) = 5t", "h(2) = 11"][..], &["f(x) = 5", "f(2) = 6"]] {
+            assert!(matches!(check(page).lines[1], LineState::Wrong { .. }), "{page:?}");
+        }
+        // Nor is `y` one number that gives both.
+        for page in [["y = 2x+3", "y(1) = 5", "y(2) = 7"], ["y = -2x-3", "y(0) = -3", "y(2) = -7"]] {
+            assert_eq!(check(&page).lines, [LineState::Premise, unknown.clone(), unknown.clone()], "{page:?}");
+        }
+        assert!(matches!(check(&["y = x^2", "y' = 2x", "y(1) = 1", "y(2) = 5"]).lines[3], LineState::Wrong { .. }));
+        // A letter that stands alone multiplies.
+        assert_eq!(check(&["n(n+1) = 12", "n = 3 or n = -4"]).lines, [LineState::Premise, LineState::Proven]);
     }
 
     #[test]
@@ -2962,6 +3238,16 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    /// Typed, `!=` is also how not equal is spelled.
+    #[test]
+    fn a_typed_factorial_with_no_space_is_right_or_grey() {
+        let grey = LineState::Unsupported(StepError::DiscreteForm);
+        assert_eq!(check(&["4!=24", "0!=1", "5!=5*4!"]).lines, vec![LineState::Discrete; 3]);
+        assert_eq!(check(&["4!=16", "3!=9", "2x+6=14", "2x=8"]).lines, vec![grey.clone(), grey.clone(), LineState::Premise, LineState::Proven]);
+        assert_eq!(check_freeform_with_cache_and_deps(&["4!=16"], &mut CheckCache::new()).0.lines, vec![grey]);
+        assert_eq!(check(&["x!=2", "x<2 or x>2"]).lines, vec![LineState::Premise, LineState::Proven]);
     }
 
     #[test]

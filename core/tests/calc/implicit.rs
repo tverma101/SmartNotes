@@ -194,6 +194,111 @@ fn related_rates_lines() {
 }
 
 #[test]
+fn a_rate_through_another_letter() {
+    let curve = ["x = t^2", "y = t^3", "dx/dt = 2t", "dy/dt = 3t^2"];
+    let under = |rest: &[&'static str]| [&curve[..], rest].concat();
+    assert_true(&under(&["dy/dx = (dy/dt)/(dx/dt)", "dy/dx = 3t^2/(2t)", "dy/dx = 3t/2", "t = 1", "dy/dx = 3/2"]));
+    assert_wrong_at(&under(&["dy/dx = 2t/(3t^2)"]), 4);
+    assert_wrong_at(&under(&["dy/dx = 3t/2", "t = 1", "dy/dx = 5/2"]), 6);
+    assert_true(&["x = cos(t)", "y = sin(t)", "dx/dt = -sin(t)", "dy/dt = cos(t)", "dy/dx = -cos(t)/sin(t)"]);
+    let chain = ["y = (x^2+1)^5", "u = x^2+1", "y = u^5", "dy/du = 5u^4", "du/dx = 2x"];
+    let under = |rest: &[&'static str]| [&chain[..], rest].concat();
+    assert_true(&under(&["dy/dx = dy/du * du/dx", "dy/dx = 5u^4 * 2x", "dy/dx = 10x(x^2+1)^4"]));
+    assert_wrong_at(&under(&["dy/dx = 5u^4 * 2"]), 5);
+    assert_wrong_at(&under(&["dy/dx = 5u^4 * 2x", "dy/dx = 5(x^2+1)^4"]), 6);
+    assert_true(&["A = pi r^2", "r = 2t", "dA/dt = 2pi r * 2", "dA/dt = 8pi t"]);
+    // Nothing gives `r` by the time, so its rate cannot be left out.
+    assert_wrong_at(&["A = pi r^2", "dA/dt = 2pi r"], 1);
+}
+
+#[test]
+fn a_curve_under_finished_work_is_the_next_exercise() {
+    for page in [
+        ["y = x^2 + 1", "dy/dx = 2x", "x = 2t", "y = 5t^2", "dy/dx = 5t"],
+        ["y = x^2 + 1", "y' = 2x", "x = 2t", "y = 5t^2", "dy/dx = 5t"],
+        ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 2t", "dA/dt = 8pi t", "dA/dt = 8pi t"],
+    ] {
+        let got = states(&page);
+        assert!(!got.iter().any(wrong), "{page:?}: {got:?}");
+    }
+    assert_wrong_at(&["y = x^2 + 1", "dy/dx = 3x", "x = 2t"], 1);
+    let got = states(&["x = 2t", "y = t^2", "dy/dx = t", "dy/dx = 5x"]);
+    assert!(!proved(&got[3]) && !wrong(&got[3]), "{got:?}");
+    let got = states(&["y = u^3", "u = x^2+1", "dy/dx = 3u^2*2x", "V = pi r^3", "dV/dt = 3pi r^2 dr/dt", "dy/dx = 6x"]);
+    assert!(proved(&got[2]) && proved(&got[4]) && !wrong(&got[5]), "{got:?}");
+    // Numbers under the next relation are its own.
+    let curve = ["x = t^2 + 3t", "y = t^3 + 1", "dy/dx = 3t^2/(2t+3)", "t = 1", "dy/dx = 3/5"];
+    let next = ["z^2 = x^2 + y^2", "2z dz/dt = 2x dx/dt + 2y dy/dt", "x = 3", "y = 4", "dx/dt = 1", "dy/dt = 2", "z = 5", "dz/dt = 11/5"];
+    assert_true(&[&curve[..], &next[..]].concat());
+    // A letter given anew under finished work does not clash with the old one.
+    let got = states(&["y = u^2", "u = x^2+3", "dy/dx = 2u*2x", "y = u^3", "u = x^2+1", "dy/dx = 3u^2*2x"]);
+    assert!(proved(&got[2]) && !got.iter().any(wrong), "{got:?}");
+    let got = states(&["A = pi r^2", "r = 2t", "dA/dt = 8pi t", "A = pi r^2", "r = 3t", "dA/dt = 18pi t"]);
+    assert!(proved(&got[2]) && !got.iter().any(wrong), "{got:?}");
+    for page in [["y = t^2", "x = 2t", "dy/dx = 2t/2", "y = ln(u)"], ["y = e^u", "u = 5x+1", "dy/dx = e^u*5", "y = ln(u)"]] {
+        let got = states(&page);
+        assert!(!wrong(&got[3]), "{got:?}");
+    }
+    let got = states(&["u = x^2+2", "y = u^4", "dy/dx = 4u^3*2x", "y = u^5", "u = 4x+5", "dy/dx = 5u^4*4", "dy/dx = 4x", "dy = 4x dx"]);
+    assert!(!got.iter().any(wrong), "{got:?}");
+    assert_wrong_at(&["A = pi r^2", "dA/dt = 2pi r dr/dt", "dA = 2pi r dt"], 2);
+    let got = states(&["y = t^2", "x = 2t", "dy/dx = t", "y = x^4 + 3", "dy/dx = 4x^3", "y = u^3", "u = x^2+5", "dy/dx = 3u^2*2x", "dy/dx = 3(x^2+5)^2*2x"]);
+    assert!(!got.iter().any(wrong), "{got:?}");
+    let got = states(&["y = sin(u)", "u = 2x+1", "dy/dx = cos(u)*2", "V = x^3", "x = 2t", "dV/dt = 3x^2*2", "dy/dx = 4x"]);
+    assert!(proved(&got[2]) && proved(&got[5]) && !wrong(&got[6]), "{got:?}");
+    for work in [&["y = e^u", "u = 5x+1", "dy/dx = e^u*5"][..], &["A = pi r^2", "r = 4t", "dA/dt = 32pi t"]] {
+        let got = states(&[work, &["dy/dx = 3y", "dy/y = 3dx", "ln(y) = 3x + C"]].concat());
+        assert!(proved(&got[2]) && !wrong(&got[4]) && !wrong(&got[5]), "{got:?}");
+    }
+    let page = ["A = pi r^2", "r = 3t", "dA/dt = 18pi t", "A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 8", "dr/dt = 4", "t = 2", "dA/dt = 64pi"];
+    assert!(!states(&page).iter().any(wrong), "{:?}", states(&page));
+    assert_wrong_at(&["A = pi r^2", "r = 3t", "dA/dt = 18pi t", "r = 6", "t = 3"], 4);
+    let page = ["A = pi r^2", "r = 4t", "dA/dt = 32pi t", "A = pi r^2", "r = 2t", "A = pi(2t)^2", "A = 4pi t^2"];
+    assert!(!states(&page).iter().any(wrong), "{:?}", states(&page));
+    // The last rate still speaks of the relation it was found from.
+    let rates = ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 9", "dr/dt = 4"];
+    assert_true(&[&rates[..], &["dA/dt = 72pi", "x^2 + y^2 = 16", "2x + 2y dy/dx = 0"]].concat());
+    assert_wrong_at(&[&rates[..], &["dA/dt = 71pi", "x^2 + y^2 = 16", "2x + 2y dy/dx = 0"]].concat(), 4);
+    // Before anything is differentiated `r = 2t` still belongs to `A`.
+    assert_wrong_at(&["A = pi r^2", "r = 2t", "dA/dt = 4pi t"], 2);
+}
+
+#[test]
+fn rates_given_for_the_next_exercise_are_its_own() {
+    for page in [
+        &["x=5t^2", "y=5t^3", "dy/dx=15t^2/(10t)", "t=2", "dy/dx=3", "P=2x+2y", "dx/dt=6", "dy/dt=6", "dP/dt=2dx/dt+2dy/dt", "dP/dt=24"][..],
+        &["r=3t", "A=pi r^2", "A=9pi t^2", "dA/dt=18pi t", "t=2", "dA/dt=36pi", "V=4/3pi r^3", "dr/dt=5", "r=2", "dV/dt=4pi r^2 dr/dt", "dV/dt=80pi"],
+    ] {
+        let got = states(page);
+        assert!(!got.iter().any(wrong) && proved(&got[page.len() - 1]), "{got:?}");
+    }
+    // Without a relation in between the number is still this curve's.
+    assert_wrong_at(&["x=5t^2", "y=5t^3", "dy/dx=15t^2/(10t)", "t=2", "dy/dx=4"], 4);
+}
+
+#[test]
+fn a_rate_by_x_is_not_the_rate_by_u() {
+    let page = |last| ["y=u^4", "u=2x+1", "dy/du=4u^3", "du/dx=2", "dy/dx=8u^3", "x=2", "u=5", last];
+    let got = states(&page("dy/dx=1000"));
+    assert!(!got.iter().any(wrong), "{got:?}");
+    assert!(!proved(&states(&page("dy/dx=500"))[7]));
+}
+
+#[test]
+fn a_time_beside_the_numbers_changes_nothing() {
+    let page = |last| ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 8", "dr/dt = 5", "t = 2", last];
+    assert_true(&page("dA/dt = 80pi"));
+    assert_wrong_at(&page("dA/dt = 60pi"), 5);
+}
+
+#[test]
+fn a_number_and_a_probability_have_no_rate_to_take() {
+    for page in [&["f(x) = sqrt(x)", "x = 4", "dx = 0.1"][..], &["x = 4", "dx/dt = 3"], &["P(A and B) = 0.15", "P(A') = 0.7"]] {
+        assert!(!states(page).iter().any(wrong), "{page:?}");
+    }
+}
+
+#[test]
 fn differentials() {
     assert_true(&["y = x^2", "dy = 2x dx"]);
     assert_true(&["x^2 + y^2 = 25", "2x dx + 2y dy = 0"]);
@@ -304,6 +409,14 @@ fn implicit_deps_list_the_lines_a_red_verdict_used() {
 }
 
 #[test]
+fn a_command_right_after_a_raw_derivative_ends_the_read() {
+    for line in [r"\frac{dy}{dx}\cdot 2 = 4", r"2x + 2y dy/dx\text{ } = 0"] {
+        assert!(matches!(states(&[line])[0], LineState::Unsupported(_)), "{line}");
+    }
+    assert_true(&["x^2 + y^2 = 25", r"2x + 2y\frac{dy}{dx} = 0"]);
+}
+
+#[test]
 fn implicit_verdicts_do_not_depend_on_the_cache() {
     // Derivation verdicts here are fresh, never pair-cached: warming the
     // cache on the same pair in another box changes nothing.
@@ -342,4 +455,34 @@ fn implicit_hostile_lines_stay_grey_without_hanging() {
     assert!(!proved(&got[1]) && !wrong(&got[1]), "{got:?}");
     let got = states(&["y = x^x", "ln(y) = x ln(x)", "y'/y = ln(x) + 1", "y' = x^(10^10) (ln(x) + 1)"]);
     assert!(!proved(&got[3]), "{got:?}");
+}
+
+/// A relation that factors is zero along more than one curve, and dividing
+/// by it in the wrong letter would prove anything.
+#[test]
+fn a_relation_with_a_common_factor_proves_only_what_follows() {
+    let got = states(&["x*y^2 = 4x", "y^2 + 2x y y' = 4"]);
+    assert!(proved(&got[1]), "{got:?}");
+    let got = states(&["x*y^2 = 4x", "y^2 + 2x y y' = 7"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    let got = states(&["(x+1)y^2 = 4(x+1)", "y^2 + 2(x+1) y y' = 7"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    let got = states(&["x^2 y + 3y = 0", "2x y + (x^2 + 3) y' = 2"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    // Take the axis away and only upright lines are left. On the axis itself
+    // the slip `2y` for `-2y` would hold too.
+    for (relation, right, slip) in [
+        ("4y = -2x y", "4y' = -2y - 2x y'", "4y' = -2y - 2x y' + 1"),
+        ("4y = -2x y", "4y' + 2x y' = -2y", "4y' = 2y - 2x y'"),
+        ("y sin(x) = x y", "y' sin(x) + y cos(x) = y + x y'", "y' sin(x) + y cos(x) = y + x y' + 1"),
+        ("x sin(y) = 3sin(y)", "sin(y) + x cos(y) y' = 3cos(y) y'", "sin(y) + x cos(y) y' = 3cos(y) y' + 1"),
+    ] {
+        let got = states(&[relation, right]);
+        assert!(proved(&got[1]), "{got:?}");
+        let got = states(&[relation, slip]);
+        assert!(!proved(&got[1]), "{got:?}");
+    }
+    // Leaving out only the axis `y = 0` is what everyone does.
+    let got = states(&["y^3 = x y", "2y y' = 1"]);
+    assert!(proved(&got[1]), "{got:?}");
 }

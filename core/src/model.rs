@@ -599,6 +599,9 @@ pub struct Note {
     /// payload, never inside it (see `reading`).
     #[serde(skip)]
     pub corrections: Vec<crate::reading::Correction>,
+    /// The ink those corrections are about. Never saved.
+    #[serde(skip)]
+    pub(crate) known_ink: crate::reading::KnownInk,
     /// Goes up when reader verdicts change, so page copies redraw.
     #[serde(skip)]
     states: u32,
@@ -1323,12 +1326,14 @@ impl Note {
     }
 
     /// Enough pages for everything on them.
-    fn cover(&mut self) {
+    pub(crate) fn cover(&mut self) {
         let items = self.live_items().map(|i| i.middle()[1]);
         let low = self
             .alive()
             .map(|q| self.questions[q].frame.bottom() - PAGE_GAP)
             .chain(items)
+            // Typed lines run on, so the last of them needs its page too.
+            .chain(self.live_items().filter(|i| matches!(i.body, Body::Words { .. })).map(|i| i.bounds.bottom() - PAGE_GAP / 2.0))
             .filter(|y| y.is_finite())
             .fold(0.0, f32::max);
         while self.pages.len() <= page_at(low).min(MAX_PAGES) {
@@ -1407,18 +1412,22 @@ impl Note {
         if self.alive().any(|q| !self.questions[q].auto && self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        let page = page_at(r.y);
-        for q in &mut self.questions {
-            if q.alive && q.auto && page_at(q.frame.y) == page {
-                q.alive = false;
-            }
-        }
+        self.retire_auto(page_at(r.y));
         self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
         self.record(Undo::Frame(q));
         Some(q)
+    }
+
+    /// Puts away the invisible freeform region on `page`.
+    fn retire_auto(&mut self, page: usize) {
+        for q in &mut self.questions {
+            if q.alive && q.auto && page_at(q.frame.y) == page {
+                q.alive = false;
+            }
+        }
     }
 
     /// True when `page` has a user-created (or worksheet) question box.
@@ -1582,6 +1591,19 @@ impl Note {
     /// Whether anything is written in a question yet. Says nothing about right or wrong.
     pub fn answered(&self, q: usize) -> bool {
         self.in_question(q).next().is_some()
+    }
+
+    /// Where box `q` is, to tell whether its number still means the same
+    /// box. Its height is left out: that grows with the writing.
+    pub(crate) fn box_place(&self, q: usize) -> Option<[f32; 3]> {
+        self.questions.get(q).filter(|q| q.alive).map(|q| [q.frame.x, q.frame.y, q.frame.w])
+    }
+
+    /// The print behind box `q` and the writing in it. Boxes on two pages
+    /// can sit at the same spot, and only these tell them apart.
+    pub(crate) fn box_holds(&self, q: usize) -> Option<(Option<Id>, Vec<Body>)> {
+        let page = page_at(self.questions.get(q)?.frame.y);
+        Some((self.pages.get(page)?.back, self.in_question(q).map(|i| i.body.clone()).collect()))
     }
 
     /// Whether the writer marked this question done. Never inferred from ink,
@@ -1879,7 +1901,11 @@ impl Note {
                 items[*item].question = items[*item].alive.then_some(*question);
             }
             Undo::Frame(q) => {
-                self.questions[*q].alive ^= true;
+                let back = !self.questions[*q].alive;
+                if back {
+                    self.retire_auto(page_at(self.questions[*q].frame.y));
+                }
+                self.questions[*q].alive = back;
                 self.adopt();
             }
             // An undo stack can hold a question index a later swap has
@@ -1952,6 +1978,9 @@ impl Note {
         let mut origin: Vec<usize> = Vec::new();
         let mut moved_by_to: Vec<Vec<Option<usize>>> = Vec::with_capacity(order.len());
         let mut question_moves: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); old.questions.len()];
+        // What hangs below the last page goes where that page goes.
+        let last = old.pages.len().saturating_sub(1);
+        let home = |y: f32| page_at(y).min(last);
         for (to, from) in order.iter().enumerate() {
             let mut moved = vec![None; old.questions.len()];
             let Some(from) = *from else {
@@ -1961,7 +1990,7 @@ impl Note {
             };
             self.pages.push(old.pages[from].clone());
             let dy = (to as f32 - from as f32) * STRIDE;
-            for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && page_at(q.frame.y) == from) {
+            for (k, q) in old.questions.iter().enumerate().filter(|(_, q)| q.alive && home(q.frame.y) == from) {
                 let mut q = q.clone();
                 q.frame.y += dy;
                 // A premise follows its page and print: it stays bound
@@ -1990,7 +2019,7 @@ impl Note {
             let dy = (to as f32 - from as f32) * STRIDE;
             let shift = to as isize - from as isize;
             let moved = &moved_by_to[to];
-            for i in old.items.iter().filter(|i| i.alive && page_at(i.middle()[1]) == from) {
+            for i in old.items.iter().filter(|i| i.alive && home(i.middle()[1]) == from) {
                 let mut i = i.clone();
                 i.shift(0.0, dy);
                 i.question = i.question.and_then(|q| {
@@ -2030,6 +2059,11 @@ impl Note {
         }
         if !states.is_empty() || !texts.is_empty() || !old_sigs.is_empty() {
             self.states_changed();
+        }
+        // A page can't go while lines typed above it still run onto it.
+        let end = page_rect(self.pages.len()).y;
+        if self.live_items().any(|i| matches!(i.body, Body::Words { .. }) && i.bounds.bottom() > end) {
+            self.cover();
         }
         self.record(Undo::All(Box::new(old)));
     }

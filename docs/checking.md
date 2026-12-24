@@ -239,7 +239,12 @@ named givens, drawings, bare unit expressions and a mass-to-volume conversion
 stay grey: mass and volume differ by a density that the claim does not state.
 Write a space between a number and its unit: `2m = 10` is ambiguous with
 `2*m = 10`, and `1 m = 1` could be a variable equation, so both stay grey
-instead of becoming a false dimensional mismatch. A degree sign cannot start
+instead of becoming a false dimensional mismatch. So does `3 m + 6 = 5 m`,
+where one letter is the only unit and stands beside a bare number. A fraction
+before a unit is read whole, so `30 min = 1/2 h` and `60 km/h * 1/2 h = 30 km`
+are green. With a space beside its bar it can also be a number over a quantity,
+so `10 / 2 s = 5 s^-1` is green. A line that is right only in the reading its
+spaces do not suggest is grey, and so is `60 km / 1/2 h`. A degree sign cannot start
 a variable, so `100°C` is read as one quantity. `m = 2` is likewise not
 classified as a unit claim.
 
@@ -861,7 +866,11 @@ forms. A listed start is a line of comma-separated exact rationals, as in
 `2, 5, 8, 11`, whose first listed value is the first term. A stated term is a
 point line `a_s = value`; stated terms at index 0 or 1 together with the
 common difference line `d = value` state an arithmetic sequence, and together
-with the ratio line `r = value`, with `r` nonzero, state a geometric one. A
+with the ratio line `r = value`, with `r` nonzero, state a geometric one. The
+list gives the terms of the first name written with a subscript, never of `S`
+or `Q`, which are sums and quartiles. A stated term of a name other than `a` or
+`u` needs that list, a general claim or a point claim from index 4 on beside
+it: `m_1`, `m_2` and `r = 3` can be two masses and a distance. A
 `given a(p) = body` definition with parameter `p` states the general term
 directly when the body is an exact polynomial or geometric form in `p`. Every
 context source in the box must state the same exact general term: disagreement
@@ -1054,13 +1063,17 @@ A rounded line uses `≈` and writes the approximation as a plain decimal. The
 written decimal places define the precision, and the rule is round to nearest
 with a tie going away from zero. Thus `1/3 ≈ 0.333` and `1/8 ≈ 0.13` are
 proven; `1/3 ≈ 0.334` is wrong with the exact sides `1/3` and `167/500`;
-`1/3 ≈ 1/3` stays grey because no decimal states a precision. At most one `≈`
+`1/3 ≈ 1/3` stays grey because no decimal states a precision. A whole number
+is proven when the value rounds to it, as in `2.7 ≈ 3`; any other stays grey,
+because `347 ≈ 350` may be to the nearest ten or a rough guess. At most one `≈`
 is accepted per line. A rounded line is valid evidence for its own claim, but
 it cannot supply exact context to a later exact line: the next line stays
 grey. Repeating decimals or expressions such as `1/3 ≈ 1 ÷ 3` do not define
 precision and stay grey.
 
 A wrong numeric claim reports its two exact sides, for example `1/2 ≠ 3/5`.
+A true line with another value than the line above is a new sum, so
+`36 + 4 = 40` under `12 × 3 = 36` is proven.
 Undefined operations, bare integer tautologies that belong to the equation
 solver, mixing a numeric claim with a variable equation, and forms outside this
 arithmetic stay grey. Numeric checking changes verdict meaning, so cached
@@ -1421,6 +1434,10 @@ because the other branch's condition fails there. The endpoint belongs to a
 closed half-line, so `|x| = x` against `x > 0` is red at `x = 0`. Nested or
 multiple absolute values, a quadratic inside the bars, a variable denominator
 on either side, and bounds containing unsupported special functions stay grey.
+Bars around numbers alone are an exact constant claim instead, judged on their
+values: `|3-7| = 4` is green and `|3-7| = 10` is red. Opening the bars into both
+signs, or squaring both sides, may add a root the first line cannot take, so
+`x-1 = 2x or x-1 = -2x` under `|x-1| = 2x` is grey until the answers are tried.
 Absolute-value and rational lines are reconciled with ordinary solution-set
 and interval lines through the same exact representations, so a correct
 solution written as plain equations is still compared, while an equation and
@@ -1545,7 +1562,10 @@ instead of wrapping, so `34!` is grey while `C(5,2) = 10` is green and
 `C(5,2) = 12` is red with both exact values. A second consecutive postfix
 `!`, as in `3!!`, stays grey rather than claiming either the double-factorial
 or the iterated reading; write `(3!)!` for the iteration, and `0^0` stays
-grey here as everywhere else in the checker.
+grey here as everywhere else in the checker. Typed with no space, as in
+`4!=24`, a line of numbers is green when it is right as a factorial and
+otherwise grey, since `!=` also spells not equal; handwriting always means
+the factorial.
 
 Big-O claims are written `f ∈ O(g)` or `f in O(g)` where both sides are
 polynomials or rational functions in one variable, written `n` or `x` and
@@ -1757,7 +1777,9 @@ in. A page offers nothing when its text cannot be proven exactly — scanned
 or image-only pages, OCR or otherwise invisible layers, glyphs that cannot
 be mapped to Unicode, unknown widths, rotated or mirrored text, and rows
 whose extraction is ambiguous (overlapping rows, or one baseline carrying
-columns far apart) are all rejected row by row.
+columns far apart), and rows that are not plain running text (a stacked
+fraction, a raised or lowered script, a root or integral sign set apart from
+its line) are all rejected row by row.
 
 Role is verified only by the writer's explicit act: tapping a printed row
 inside a question frame and choosing "use as premise". Rows labelled
@@ -1942,6 +1964,8 @@ division is the typed claim above).
 | `A = pi*r^2`, `r = 3`, then `A = C*r^2` | Grey: one unknown and no earlier formula for `C` |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `n(S) = 36`, then `n(E) = 6` | Grey: neither line gives a rule for `n` |
+| `y = 2x+3`, `y(1) = 5`, then `y(2) = 7` | Grey: values of `y`, as no one number times 1 and 2 gives both |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = 3` | Green: the branch makes the inverse unique |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = -3` | Red: `-3` is outside the written branch |
 | `given f(x) = x^2`, then `f^-1(4) = 2` | Grey: two branches, so no unique inverse |
@@ -1959,6 +1983,7 @@ division is the typed claim above).
 | `x^(1/2)=2`, then `x=4` | Green: half power through the principal square root |
 | `x!=2`, then `x<2 or x>2` | Green: exact complement |
 | `x=2=2`, then `x=2` | Green: equality chain intersects |
+| `x^2-5x+6=0`, then `x=2 x=3` | Green: two answers side by side, never the chain `x = 2x = 3` |
 | `x<1 and x>0`, then `0<x<1` | Green: conjunction intersects |
 | `|2x-3| = 5`, then `x = 4 or x = -1` | Green: both absolute-value branches |
 | `|2x-3| = 5`, then `x = 4` | Grey: incomplete, the `-1` branch is missing but nothing written is false |

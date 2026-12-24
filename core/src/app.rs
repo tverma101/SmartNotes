@@ -264,9 +264,9 @@ struct Scan {
     note: Option<Id>,
 }
 
-type WrongSpan = Option<(String, (usize, usize))>;
-type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
+type FeedbackCache = ((Id, u32, u32), HashMap<(usize, usize), LiveFeedback>);
 
+#[derive(Clone)]
 pub(crate) struct LiveFeedback {
     pub(crate) message: String,
     answer: Option<String>,
@@ -691,8 +691,14 @@ impl Area {
     }
 }
 
-/// A question's transcripts and the answers worked out from them.
-pub(crate) type LiveAnswers = (Vec<String>, Vec<Option<String>>);
+/// What a question's lines were last checked from: the exact ink, the
+/// transcripts, the answers worked out from them and the reads behind them.
+pub(crate) struct Heard {
+    pub stamp: u64,
+    pub texts: Vec<String>,
+    pub answers: Vec<Option<String>>,
+    pub reads: Vec<crate::reader::Read>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screen {
@@ -710,6 +716,10 @@ pub enum Keys {
     /// Taken exactly as typed, such as an equation: no suggestions,
     /// corrections or capitals.
     Literal,
+    /// A web address, a model name or an API key: exactly as typed, and
+    /// nothing the keyboard may learn. Most are pasted, so its clipboard
+    /// has to stay.
+    Address,
 }
 
 /// Something only the shell can do.
@@ -1124,9 +1134,9 @@ pub struct App {
     /// The handwritten line whose reading is being typed over.
     pub(crate) reading_target: Option<crate::reading::ReadingTarget>,
     /// What handwritten sums ending in '=' come to, per question, with the
-    /// transcripts they were worked out from. Drawn only while the note
+    /// transcripts they were worked out from. Used only while the note
     /// still holds those same transcripts; never saved.
-    pub(crate) live_answers: std::collections::HashMap<(Id, usize), LiveAnswers>,
+    pub(crate) heard: HashMap<(Id, usize), Heard>,
     /// The open answer-and-hint panel, where it was drawn, and how far its
     /// content can scroll.
     pub(crate) qpanel: Option<crate::question_panel::QPanel>,
@@ -1195,7 +1205,7 @@ pub struct App {
     /// How tall the library's list and the page panel are.
     pub(crate) tall: f32,
     pub(crate) panel_tall: f32,
-    travel: Option<(Camera, Camera, f64)>,
+    pub(crate) travel: Option<(Camera, Camera, f64)>,
     pub(crate) chrome: Ease,
     pub(crate) chrome_at: Option<f64>,
     pub(crate) dock: Dock,
@@ -1221,9 +1231,9 @@ pub struct App {
     /// How far the open tip is being pulled: up to 1 down (the next level
     /// shows through), down to -1 up (the tip fades toward closing).
     pub(crate) tip_pull: f32,
-    /// Per-verdict cache of `(wrong_text, wrong_span)` for drawing direct
-    /// handwritten character highlights without re-running repairs every frame.
-    wrong_span_cache: WrongSpanCache,
+    /// Feedback per wrong line, for drawing its highlight and the question
+    /// panel without re-running repairs every frame.
+    feedback_cache: FeedbackCache,
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
@@ -1272,9 +1282,11 @@ pub struct App {
     /// The pointer, the button under it, where it went down, and that
     /// button's index in `hits`.
     pub(crate) pressed: Option<(i32, Hit, f32, f32, usize)>,
-    /// Path of a press inside an unjudged line, kept until it is clear
-    /// whether the press is a tap or the start of a stroke.
-    pressed_path: Vec<[f32; 2]>,
+    /// The samples of the press in `pressed`, the one that went down first,
+    /// kept until it is clear whether it is a tap or a stroke.
+    pressed_path: Vec<Pointer>,
+    /// Where a line's verdict is drawn on screen, for taps on it.
+    pub(crate) verdicts: Vec<Rect>,
     held: Option<(i32, f32, f32, f64)>,
     touches: Touches,
     pinch: Option<PinchRoom>,
@@ -1296,7 +1308,7 @@ pub struct App {
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
     export_rx: Option<std::sync::mpsc::Receiver<ExportDone>>,
-    read: crate::read::Scheduler,
+    pub(crate) read: crate::read::Scheduler,
     read_cache: crate::reader::Cache,
     reader_queue: VecDeque<crate::read::Job>,
     reader_flight: Option<ReaderFlight>,
@@ -1365,7 +1377,8 @@ struct ReaderFlight {
     premise: Option<String>,
     scaffold: Option<crate::reader::ScaffoldBatch>,
     freeform: bool,
-    freeform_blocks: Option<Vec<usize>>,
+    freeform_blocks: Option<crate::lines::Layout>,
+    stated: Vec<Option<String>>,
     deadline: f64,
 }
 
@@ -1558,7 +1571,7 @@ impl App {
             topic_y: 0.0,
             topic_tall: 0.0,
             reading_target: None,
-            live_answers: Default::default(),
+            heard: HashMap::new(),
             qpanel: None,
             qpanel_rect: rect(0.0, 0.0, 0.0, 0.0),
             qpanel_max: 0.0,
@@ -1596,6 +1609,7 @@ impl App {
             imports: Vec::new(),
             exports: 0,
             hits: Vec::new(),
+            verdicts: Vec::new(),
             spent: None,
             now: 0.0,
             camera: Camera { x: 0.0, y: 0.0, zoom: 1.0 },
@@ -1618,7 +1632,7 @@ impl App {
             dismissed_tips: std::collections::HashSet::new(),
             tip_drag: None,
             tip_pull: 0.0,
-            wrong_span_cache: ((0, 0, 0), HashMap::new()),
+            feedback_cache: ((0, 0, 0), HashMap::new()),
             premise_pick: None,
             reader_seen: false,
             reader_note: None,
@@ -1693,11 +1707,16 @@ impl App {
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
         let mut app = App::blank(w, h, density);
         match store::load(dir) {
-            Ok(Some((shelf, notes, complete))) => {
+            Ok(Some((shelf, notes, opened))) => {
                 (app.shelf, app.notes) = (shelf, notes);
+                match opened.shut {
+                    0 => {}
+                    1 => app.say("1 note wouldn't open. Its file is kept."),
+                    n => app.say(&format!("{n} notes wouldn't open. Their files are kept.")),
+                }
                 // Opening is the one safe moment to collect orphaned
                 // picture files: no undo history survives it, so the
-                if complete {
+                if opened.complete {
                     store::collect_orphans(dir, &app.notes);
                 }
             }
@@ -1729,17 +1748,34 @@ impl App {
         app
     }
 
+    /// The window's size. It comes again, often unchanged, each time the app
+    /// returns to view, so the note keeps its place: the same writing stays
+    /// at the top, as large against the window's width as it was. A window
+    /// with no size, as while it is minimised, has no place to keep.
     pub fn resize(&mut self, w: f32, h: f32, density: f32) {
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
         if (w >= ROOMY) != (self.w >= ROOMY) {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
+        self.end_travel();
+        let same = (w, h) == (self.w, self.h);
+        let (fit, top, c) = (self.fit(), self.head() + MARGIN, self.camera);
+        let [x, y] = c.to_world(self.w / 2.0, top);
         (self.w, self.h, self.scene.density) = (w, h, density);
         self.live_ribbon = None;
-        self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
-        self.camera = self.rest();
+        if self.note().is_none() {
+            self.camera = self.rest();
+        } else if !same {
+            let zoom = c.zoom * self.fit() / fit;
+            self.camera = Camera { x: w / 2.0 - x * zoom, y: top - y * zoom, zoom };
+            self.settle_view();
+            self.end_travel();
+        }
         self.dirty = true;
         self.ink_stale = true;
     }
@@ -1817,10 +1853,11 @@ impl App {
         self.cancel_aid();
         // The library and settings keep their header.
         self.full = false;
+        // Before the readings go: a line being typed over is compared to them.
+        self.stop_typing(true);
         if let Screen::Note(i) = self.screen {
             self.notes[i].forget_verdicts();
         }
-        self.stop_typing(true);
         self.stop_recording();
         self.stop_playing();
         self.focus = None;
@@ -1831,7 +1868,7 @@ impl App {
         self.live_tip = None;
         self.tip_shown = None;
         self.tip_drag = None;
-        self.wrong_span_cache.1.clear();
+        self.feedback_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
@@ -1904,6 +1941,14 @@ impl App {
         if failed {
             self.say("Couldn't save. Is the tablet full?");
             self.save_at = Some(self.now + 10.0);
+        }
+    }
+
+    /// Saves now what a later frame would have saved. For a shell with
+    /// nothing on screen: no frame will come.
+    pub fn save_pending(&mut self) {
+        if self.save_at.is_some() {
+            self.save();
         }
     }
 
@@ -2061,11 +2106,9 @@ impl App {
                 continue;
             };
             let outcome = self.read_cache.read_question_with_text(note, q, reader);
-            let outcome = self.corrected_outcome(id, q, outcome);
-            let crate::reader::Outcome { states, texts, answers } = outcome;
+            let crate::reader::Outcome { states, texts, answers, reads } = outcome;
             if self.apply_read(&job, states) {
-                self.live_answers.insert((self.notes[i].id, q), (texts.clone(), answers));
-                self.notes[i].line_texts.insert(q, texts);
+                self.hear(i, q, texts, answers, reads);
                 self.maybe_auto_open_live_tip(q);
                 read = true;
             }
@@ -2090,21 +2133,29 @@ impl App {
         self.notes[i].line_sigs.insert(job.question, sig);
         self.notes[i].line_texts.remove(&job.question);
         self.notes[i].set_line_states(job.question, states);
-        // A verdict can settle a question just as ink does, so the closing
-        // animation follows it too.
-        let settled = {
-            let n = &self.notes[i];
-            n.questions[job.question].alive && n.solved(job.question)
-        };
-        if settled {
-            self.solved.entry(job.question).or_insert(self.now);
+        self.verdicts_changed(i, job.question);
+        true
+    }
+
+    /// Question `q` was just judged. A verdict can settle a question just as
+    /// ink does, so the closing animation follows it too.
+    pub(crate) fn verdicts_changed(&mut self, i: usize, q: usize) {
+        if self.notes[i].questions[q].alive && self.notes[i].solved(q) {
+            self.solved.entry(q).or_insert(self.now);
         } else {
-            self.solved.remove(&job.question);
+            self.solved.remove(&q);
         }
         self.live_tip = None;
         self.ink_stale = true;
         self.dirty = true;
-        true
+    }
+
+    /// Keeps the transcripts behind the verdicts question `q` now shows.
+    pub(crate) fn hear(&mut self, i: usize, q: usize, texts: Vec<String>, answers: Vec<Option<String>>, reads: Vec<crate::reader::Read>) {
+        let note = &mut self.notes[i];
+        let stamp = crate::read::stamp(note, q);
+        note.line_texts.insert(q, texts.clone());
+        self.heard.insert((note.id, q), Heard { stamp, texts, answers, reads });
     }
 
     /// Drops waiting reader work whose ink is no longer on screen. A batch
@@ -2487,11 +2538,11 @@ impl App {
                 self.requeue_reader_job(&job);
                 continue;
             }
-            let (lines, scaffold, freeform_blocks) = match crate::reader::scaffold_batch(note, job.question) {
-                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold), None),
+            let (lines, scaffold, freeform_blocks, stated) = match crate::reader::scaffold_batch(note, job.question) {
+                Some((cell_inputs, scaffold)) => (cell_inputs, Some(scaffold), None, Vec::new()),
                 None => {
                     let Some((lines, blocks)) = crate::reader::inputs_and_blocks(note, job.question) else { continue };
-                    (lines, None, blocks)
+                    (lines, None, blocks, note.stated(job.question))
                 }
             };
             let missing: Vec<bool> = lines.iter().map(|l| l.is_none()).collect();
@@ -2508,9 +2559,10 @@ impl App {
                 scaffold: scaffold.clone(),
                 freeform,
                 freeform_blocks: freeform_blocks.clone(),
+                stated: stated.clone(),
                 deadline: self.now + READER_FLIGHT_TIMEOUT_SECS,
             });
-            return Some(crate::reader::Batch { id, lines, premise, scaffold, freeform, freeform_blocks });
+            return Some(crate::reader::Batch { id, lines, premise, scaffold, freeform, freeform_blocks, stated });
         }
     }
 
@@ -2542,13 +2594,14 @@ impl App {
         let Some(flight) = self.reader_flight.as_ref().filter(|flight| flight.id == id) else {
             return false;
         };
-        let (missing, format, premise, scaffold, freeform, freeform_blocks) = (
+        let (missing, format, premise, scaffold, freeform, freeform_blocks, stated) = (
             flight.missing.clone(),
             flight.format,
             flight.premise.clone(),
             flight.scaffold.clone(),
             flight.freeform,
             flight.freeform_blocks.clone(),
+            flight.stated.clone(),
         );
         if reads.len() != missing.len() {
             reads = vec![crate::reader::Read::unsure(); missing.len()];
@@ -2560,16 +2613,17 @@ impl App {
             }
         }
         // A scaffold question is judged cell by cell (CHK-10); every other
-        // question goes through the derivation, with its accepted premise.
+        // question goes through the derivation, with its accepted premise and
+        // the lines the writer typed.
         let outcome = match scaffold {
             Some(scaffold) => crate::reader::scaffold_outcome(&reads, format, &scaffold),
             None => crate::reader::outcome_with_options_and_blocks_cached(
-                &reads,
-                format,
+                &crate::reader::with_stated(&reads, format, &stated),
+                crate::reader::TextFormat::Exact,
                 &mut crate::check::CheckCache::new(),
                 premise.as_deref(),
                 freeform,
-                freeform_blocks.as_deref(),
+                freeform_blocks.as_ref(),
             ),
         };
         self.apply_checked_batch(id, outcome)
@@ -2596,14 +2650,18 @@ impl App {
             self.reader_flight = None;
             return false;
         }
-        let ReaderFlight { job, .. } = self.reader_flight.take().expect("the batch in flight");
+        let ReaderFlight { job, stated, scaffold, .. } = self.reader_flight.take().expect("the batch in flight");
         let Some(job) = job else { return false };
-        let outcome = self.corrected_outcome(job.note, job.question, outcome);
-        let crate::reader::Outcome { states, texts, answers } = outcome;
+        // A line typed over, or cleared, since the batch was taken: these
+        // verdicts were made without it.
+        if scaffold.is_none() && self.note().is_some_and(|n| n.id == job.note && n.stated(job.question) != stated) {
+            self.requeue_reader_job(&job);
+            return false;
+        }
+        let crate::reader::Outcome { states, texts, answers, reads } = outcome;
         if self.apply_read(&job, states) {
             if let Screen::Note(i) = self.screen {
-                self.live_answers.insert((self.notes[i].id, job.question), (texts.clone(), answers));
-                self.notes[i].line_texts.insert(job.question, texts);
+                self.hear(i, job.question, texts, answers, reads);
                 self.maybe_auto_open_live_tip(job.question);
             }
             true
@@ -2682,6 +2740,7 @@ impl App {
 
     fn lay_out(&mut self) {
         self.hits.clear();
+        self.verdicts.clear();
         self.spent = None;
         let d = self.scene.density;
         self.scene.ui.clear(d, true);
@@ -2755,8 +2814,16 @@ impl App {
     /// Gives the page the whole window, or brings the header and the
     /// system's bars back.
     pub(crate) fn set_full(&mut self, on: bool) {
+        let head = self.head();
         (self.full, self.panel, self.menu) = (on, false, None);
         self.chrome.go(1.0, self.now, 0.2);
+        // What was just under the header stays at the top, not behind it. A
+        // stroke being drawn keeps the page still under the pen.
+        if self.note().is_some() && self.live.as_ref().is_none_or(|l| l.0 < 0) {
+            self.end_travel();
+            self.camera.y += self.head() - head;
+            self.settle_view();
+        }
         self.ink_stale = true;
         self.dirty = true;
     }
@@ -2832,6 +2899,9 @@ impl App {
             self.forget_touches();
             self.dirty = true;
         }
+        if p.phase == Phase::Down && !finger {
+            self.forget_palm(p.id);
+        }
         if self.aid_pointer(p) {
             return;
         }
@@ -2858,37 +2928,16 @@ impl App {
                 // keep its path, so once it moves like a stroke it can begin
                 // where the pointer came down. A tap that stays put still
                 // opens the line's feedback.
-                let on_line = matches!(self.pressed, Some((id, Hit::LiveStep(..) | Hit::LiveFix(..), ..)) if id == p.id);
-                let on_print =
-                    matches!(self.pressed, Some((id, Hit::PrintLine(..), ..)) if id == p.id);
-                let write = self.pointer_writes_ink(p.kind) && (on_line || on_print);
+                let pressed = self.pressed.filter(|h| h.0 == p.id).map(|h| (h.1, h.2, h.3));
+                let write = pressed.is_some_and(|(h, ..)| self.press_may_write(h, p.kind));
                 if write {
-                    self.pressed_path.push([p.x, p.y]);
+                    self.pressed_path.push(*p);
                 }
-                if self.pressed.is_some_and(|(id, _, x, y, _)| id == p.id && far(x, y, 18.0)) {
-                    let at = self.pressed.map(|(_, _, x, y, _)| (x, y));
+                if pressed.is_some_and(|(h, x, y)| far(x, y, self.tap_slop(h, p.kind))) {
                     self.pressed = None;
                     self.dirty = true;
                     if write {
-                        if let Some((x, y)) = at {
-                            let mut start = *p;
-                            start.x = x;
-                            start.y = y;
-                            self.begin(&start);
-                            if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
-                                self.dock.low = self.under_dock(start.x, start.y);
-                                if self.dock.low {
-                                    self.dock.tuck.go(1.0, self.now, 0.16);
-                                }
-                            }
-                            for [x, y] in std::mem::take(&mut self.pressed_path) {
-                                let mut pt = *p;
-                                pt.x = x;
-                                pt.y = y;
-                                pt.phase = Phase::Move;
-                                self.extend(&pt);
-                            }
-                        }
+                        self.write_press();
                     }
                 }
                 if self.held.is_some_and(|(id, x, y, _)| id == p.id && far(x, y, 10.0)) {
@@ -2930,6 +2979,12 @@ impl App {
                 if finger && self.pinch.is_some() {
                     self.pressed = None;
                     self.touch_up(p);
+                } else if self.pressed.is_some_and(|(id, h, x, y, _)| id == p.id && self.press_is_ink(h, [x, y], p)) {
+                    self.pressed = None;
+                    self.touches = Touches::default();
+                    self.pinch = None;
+                    self.write_press();
+                    self.lift(p);
                 } else if let Some((_, h, _, _, k)) = self.pressed.filter(|h| h.0 == p.id) {
                     self.pressed = None;
                     if finger && self.touches.most > 1 && matches!(h, Hit::ExplainSend | Hit::ExplainCancel) {
@@ -2952,10 +3007,7 @@ impl App {
                         self.tap(h);
                     }
                 } else if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
-                    self.extend(p);
-                    // Only tuck the bottom dock when the stroke actually ran under it.
-                    self.dock.tuck.go(self.dock.low as u8 as f32, self.now, 0.22);
-                    self.end();
+                    self.lift(p);
                 } else {
                     self.touch_up(p);
                 }
@@ -3007,25 +3059,133 @@ impl App {
         if self.reading || (kind == Kind::Finger && !self.shelf.kit.finger) {
             return false;
         }
-        let tool = match (kind, self.shelf.prefs.button) {
+        let tool = self.tool_of(kind);
+        matches!(tool, Tool::Pen | Tool::Marker | Tool::Eraser)
+            || (tool == Tool::Shape && self.shelf.kit.shape == Shape::Any)
+    }
+
+    fn tool_of(&self, kind: Kind) -> Tool {
+        match (kind, self.shelf.prefs.button) {
             (Kind::Eraser, _) | (Kind::Button, crate::settings::Button::Erase) => Tool::Eraser,
             (Kind::Button, crate::settings::Button::Select) => Tool::Lasso,
             (Kind::Button, crate::settings::Button::Highlight) => Tool::Marker,
             _ => self.tool,
-        };
-        matches!(tool, Tool::Pen | Tool::Marker | Tool::Eraser)
-            || (tool == Tool::Shape && self.shelf.kit.shape == Shape::Any)
+        }
+    }
+
+    /// Whether a press on `h` can still turn into ink or rubbing out.
+    fn press_may_write(&self, h: Hit, kind: Kind) -> bool {
+        matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::PrintLine(..)) && self.pointer_writes_ink(kind)
+    }
+
+    /// How far a press on `h` may wander and still be a tap. Where writing
+    /// goes it is only a hand's tremble: a minus or a small exponent is a
+    /// few dp long, and the pen draws it like any other stroke.
+    fn tap_slop(&self, h: Hit, kind: Kind) -> f32 {
+        match kind {
+            _ if matches!(h, Hit::LiveFix(..)) || !self.press_may_write(h, kind) => 18.0,
+            Kind::Finger => 8.0,
+            _ => 4.0,
+        }
+    }
+
+    /// Whether the press on `h` that `p` now lifts was ink all along: a
+    /// decimal point or the dot of an i beside a line's ink. Only a tap on
+    /// the ink itself, or on the line's verdict, asks for its feedback, and
+    /// an eraser never asks.
+    fn press_is_ink(&self, h: Hit, [x, y]: [f32; 2], p: &Pointer) -> bool {
+        if !self.press_may_write(h, p.kind) || matches!(h, Hit::LiveFix(..)) {
+            return false;
+        }
+        if (p.x - x).hypot(p.y - y) > self.tap_slop(h, p.kind) {
+            return true;
+        }
+        // On print, only a dot beside handwriting is more of that writing. A
+        // typeset line hides its ink, so there is none to add to.
+        let line = self.hits.iter().rev().find_map(|(a, h)| match h {
+            Hit::LiveStep(q, l) if a.has(x, y) => Some((*q, *l)),
+            _ => None,
+        });
+        if line.is_none_or(|(q, l)| self.shows_typeset(q, l)) {
+            return false;
+        }
+        if self.tool_of(p.kind) == Tool::Eraser {
+            return true;
+        }
+        let reach = if p.kind == Kind::Finger { 5.0 } else { 3.0 };
+        !self.verdicts.iter().any(|r| r.grow(reach).has(x, y)) && !self.on_writing(x, y, reach)
+    }
+
+    /// Whether handwriting is drawn within `reach` of here on screen.
+    fn on_writing(&self, x: f32, y: f32, reach: f32) -> bool {
+        let ([wx, wy], gap) = (self.camera.to_world(x, y), self.gap());
+        self.note().is_some_and(|n| {
+            n.live_items().filter(|i| i.is_writing()).any(|i| {
+                let [mx, my] = i.middle();
+                i.touches(wx, wy - gap.shift(i.question, mx, my), reach / self.camera.zoom)
+            })
+        })
+    }
+
+    /// Writes what a press has drawn so far, from where it went down.
+    fn write_press(&mut self) {
+        let path = std::mem::take(&mut self.pressed_path);
+        let Some(start) = path.first() else { return };
+        // A palm never takes the page from the pen.
+        if start.kind == Kind::Finger && self.live.as_ref().is_some_and(|l| l.0 >= 0 && l.0 != start.id) {
+            return;
+        }
+        self.begin(start);
+        if self.live.as_ref().is_some_and(|l| l.0 == start.id) {
+            self.dock.low = self.under_dock(start.x, start.y);
+            if self.dock.low {
+                self.dock.tuck.go(1.0, self.now, 0.16);
+            }
+            path[1..].iter().for_each(|p| self.extend(p));
+        }
+    }
+
+    /// The pen landed. A palm already resting on the page, on a row or a tip,
+    /// asked for nothing: drifting or lifting, it no longer taps, holds,
+    /// scrolls or writes. A finger on a button still presses it.
+    fn forget_palm(&mut self, pen: i32) {
+        let on_button = self.pressed.is_some_and(|(id, h, ..)| {
+            id != pen && !matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::LiveTipGhost(..) | Hit::LiveTipCard(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..))
+        });
+        if self.note().is_none() || on_button {
+            return;
+        }
+        self.dirty |= self.pressed.is_some() || self.tip_drag.is_some();
+        self.forget_touches();
+        self.tip_drag = None;
+        self.tip_pull = 0.0;
+    }
+
+    /// Whether the pen, not a finger, is on the page: drawing, or about to.
+    fn pen_writes(&self) -> bool {
+        let finger = |id: i32| self.touches.down.iter().any(|d| d.0 == id);
+        self.live.as_ref().is_some_and(|l| l.0 >= 0 && !finger(l.0))
+            || self.pressed.is_some_and(|(_, h, ..)| self.pressed_path.first().is_some_and(|p| p.kind != Kind::Finger && self.press_may_write(h, p.kind)))
+    }
+
+    /// The pointer drawing on the page came off it.
+    fn lift(&mut self, p: &Pointer) {
+        if self.live.as_ref().is_some_and(|l| l.0 == p.id) {
+            self.extend(p);
+            // Only tuck the bottom dock when the stroke actually ran under it.
+            self.dock.tuck.go(self.dock.low as u8 as f32, self.now, 0.22);
+            self.end();
+        }
     }
 
     fn down(&mut self, p: &Pointer) {
         let finger = p.kind == Kind::Finger;
         // A palm resting beside the pen is not a gesture.
-        if finger && (self.live.as_ref().is_some_and(|l| l.0 >= 0) && !self.shelf.kit.finger || self.now - self.last_pen < 0.35) {
+        if finger && (self.live.as_ref().is_some_and(|l| l.0 >= 0) && !self.shelf.kit.finger || self.pen_writes() || self.now - self.last_pen < 0.35) {
             return;
         }
         self.player = None;
         self.fling = None;
-        self.pressed_path.clear();
         self.dirty = true;
         let hit = self
             .hits
@@ -3046,6 +3206,8 @@ impl App {
             // The layout has not changed, but the button has already acted;
             // the press still starts so a hold on it can open its menu.
             self.pressed = Some((p.id, h, p.x, p.y, k));
+            self.pressed_path.clear();
+            self.pressed_path.push(*p);
             if matches!(h, Hit::Hue | Hit::Shade | Hit::Weight) {
                 return self.slide_on(h, p.x, p.y);
             }
@@ -3160,6 +3322,13 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
+        // A palm lifting off a line or its tip while the pen is on the page
+        // asks for nothing, and never cuts the pen short.
+        let line = matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::LiveTipGhost(..) | Hit::LiveTipCard(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..));
+        if line && self.live.as_ref().is_some_and(|l| l.0 >= 0) {
+            return;
+        }
+        self.settle();
         if self.pad.is_some() {
             return self.tap_pad(h);
         }
@@ -3453,6 +3622,7 @@ impl App {
             }
             Hit::Question(q) if self.tool == Tool::Eraser && self.focus.is_none() => {
                 self.notes[i].unframe(q);
+                self.check_unread();
                 self.ink_changed();
             }
             Hit::Question(q) => self.look_at(if self.focus == Some(q) { None } else { Some(q) }),
@@ -3461,12 +3631,7 @@ impl App {
             }
             Hit::QuestionPanel(q) => self.open_question_panel(q),
             Hit::QuestionPanelClose => self.close_question_panel(),
-            Hit::QuestionPanelShow => {
-                if let Some(p) = &mut self.qpanel {
-                    p.shown = true;
-                    self.dirty = true;
-                }
-            }
+            Hit::QuestionPanelShow => self.show_corrected_step(),
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -3571,6 +3736,9 @@ impl App {
             Hit::Panel => {
                 self.panel ^= true;
                 self.panel_y = 0.0;
+                if self.panel {
+                    self.close_question_panel();
+                }
             }
             Hit::GoPage(p) => self.go_page(p),
             Hit::AddPage => {
@@ -3695,17 +3863,22 @@ impl App {
         self.w < ROOMY
     }
 
-    pub fn new_note(&mut self) {
-        let id = self.new_id();
-        let prefs = &self.shelf.prefs;
-        let (template, tint) = (prefs.template, prefs.tint);
-        let start = if prefs.dated { store::date(store::now()) } else { "Untitled".into() };
+    /// `start`, with a number after it if another note has that name.
+    pub(crate) fn free_name(&self, start: &str) -> String {
         let mut n = 1;
-        let mut name = start.clone();
+        let mut name = start.to_string();
         while self.notes.iter().any(|o| o.name == name && o.trashed.is_none()) {
             n += 1;
             name = format!("{start} {n}");
         }
+        name
+    }
+
+    pub fn new_note(&mut self) {
+        let id = self.new_id();
+        let prefs = &self.shelf.prefs;
+        let (template, tint) = (prefs.template, prefs.tint);
+        let name = self.free_name(&if prefs.dated { store::date(store::now()) } else { "Untitled".into() });
         let mut note = Note::blank(id, &name, BLOCKS[id as usize % BLOCKS.len()]);
         if let Section::Folder(f) = self.section {
             note.folder = Some(f);
@@ -4100,8 +4273,14 @@ impl App {
     pub(crate) fn type_into_at(&mut self, field: Field, text: String, caret: usize) {
         self.stop_typing(true);
         let caret = caret.min(text.chars().count());
+        let keys = match field {
+            Field::ExplainerEndpoint | Field::ExplainerModel | Field::ExplainerModelFilter | Field::ExplainerKey => Keys::Address,
+            // One line of the working: `x=2`, never `X=2`.
+            Field::ReadingCorrection => Keys::Literal,
+            _ => Keys::Text,
+        };
         self.typing = Some(Typing { field, text, caret });
-        self.asks.push(Ask::Keyboard(Keys::Text));
+        self.asks.push(Ask::Keyboard(keys));
         self.dirty = true;
     }
 
@@ -4255,6 +4434,7 @@ impl App {
         // Every page move renumbers the questions it touched. Close the
         // panels and hints pinned to a question number rather than leave
         // one showing the question that now holds that number.
+        self.close_question_panel();
         self.focus = None;
         self.faded = None;
         self.focus_fade = Ease::at(0.0);
@@ -4263,9 +4443,10 @@ impl App {
         self.live_tip = None;
         self.tip_shown = None;
         self.tip_drag = None;
-        self.wrong_span_cache.1.clear();
+        self.feedback_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
+        self.check_unread();
         self.ink_changed();
         // Pages that went away take their room with them.
         self.clamp();
@@ -4461,6 +4642,7 @@ impl App {
             self.selection = None;
             self.hint = None;
             self.word_hint = None;
+            self.close_question_panel();
             self.focus = None;
             self.hint_open = Ease::at(0.0);
             self.premise_pick = None;
@@ -4501,6 +4683,11 @@ impl App {
                 1 => self.say("Boxed 1 question"),
                 k => self.say(&format!("Boxed {k} questions")),
             }
+        }
+        // Out of view no frame comes to save these pages, and the next start
+        // deletes pictures no saved note names.
+        if self.left.is_some() {
+            self.save();
         }
         true
     }
@@ -4576,6 +4763,7 @@ impl App {
             self.read.remap(note, &before);
             retarget_jobs(&mut self.reader_queue, &mut self.reader_flight, note);
             if self.screen == Screen::Note(i) {
+                self.close_question_panel();
                 self.focus = None;
             }
         }
@@ -4591,20 +4779,37 @@ impl App {
 
     /// A backup is now unpacked.
     pub fn restored(&mut self) {
+        self.bring_back(true);
+    }
+
+    /// A damaged or cut-off backup is now unpacked, as far as it went.
+    pub fn restored_partly(&mut self) {
+        self.bring_back(false);
+    }
+
+    fn bring_back(&mut self, whole: bool) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
-            Ok(v) => {
+            Ok(store::Restored { notes: v, shut, trashed }) => {
                 let n = v.len();
                 self.notes.extend(v);
                 self.shelf_changed();
                 self.save();
-                self.say(&match n {
-                    0 => "You already have everything in that backup".into(),
-                    1 => "Brought back 1 note".into(),
-                    n => format!("Brought back {n} notes"),
+                let count = |n: usize| if n == 1 { "1 note".into() } else { format!("{n} notes") };
+                self.say(&match (n, shut, trashed) {
+                    (0, ..) if !whole => "Part of that backup is damaged, and nothing new came back".into(),
+                    (0, 0, 0) => "You already have everything in that backup".into(),
+                    (0, 0, 1) => "1 note in that backup is in Trash".into(),
+                    (0, 0, t) => format!("{t} notes in that backup are in Trash"),
+                    (0, s, _) => format!("{} in that backup won't open", count(s)),
+                    (n, ..) if !whole => format!("Brought back {}. The rest is damaged.", count(n)),
+                    (n, 0, 0) => format!("Brought back {}", count(n)),
+                    (n, 0, t) => format!("Brought back {}. {t} more in Trash.", count(n)),
+                    (n, s, _) => format!("Brought back {}. {s} more won't open.", count(n)),
                 });
             }
+            Err(store::RestoreError::NotBackup) if !whole => self.say("Couldn't read that backup"),
             Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
             Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
@@ -4647,11 +4852,14 @@ impl App {
 
     /// The shell stopped an active recording itself (for example when the
     /// Android activity went into `onStop`), finalizing the clip on disk.
+    /// Saved at once: out of view no frame comes, and the next start deletes
+    /// the sound of a clip no saved note names.
     pub fn recording_stopped(&mut self) {
         let Some((id, since)) = self.recording.take() else { return };
         if let (Screen::Note(i), Some(since)) = (self.screen, since) {
             self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
             self.touch(i);
+            self.save();
         }
         self.dirty = true;
     }
@@ -4711,10 +4919,11 @@ impl App {
         // is the same kind of mark, and needs the ink redrawn either way.
         // Undoing or redoing a reading correction changes what the checker
         // was told, so old verdicts must be dropped and read again.
-        let (mark, frame, corrections, touches_typing) = {
+        let (mark, frame, whole, corrections, touches_typing) = {
             let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
             let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
             let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let whole = matches!(undo, Some(Undo::All(_)));
             let corrections = matches!(undo, Some(Undo::Corrections(_)));
             let touches_typing = match (&self.typing, undo) {
                 (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
@@ -4725,11 +4934,31 @@ impl App {
                 },
                 _ => false,
             };
-            (mark, frame, corrections, touches_typing)
+            (mark, frame, whole, corrections, touches_typing)
         };
+        let pages = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() }).is_some_and(|u| matches!(u, Undo::All(_)));
+        let places = |app: &App| {
+            [app.shown_question_panel(), app.focus].map(|q| {
+                let (n, q) = (app.note()?, q?);
+                // Only a step that may move pages compares what a box holds:
+                // any other can change the writing of the same box.
+                Some((n.box_place(q)?, if pages { n.box_holds(q) } else { None }))
+            })
+        };
+        let before = places(self);
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
+        }
+        // Undoing a page move or found questions renumbers the boxes. Let go
+        // of a number that now stands for another one.
+        let after = places(self);
+        if after[0] != before[0] {
+            self.close_question_panel();
+        }
+        if after[1] != before[1] && after[1].is_some() {
+            self.focus = None;
+            self.focus_fade.go(0.0, self.now, 0.2);
         }
         // An undo can take away or alter the item a text box is editing, so
         // the box is closed rather than left holding stale `was`/text state.
@@ -4761,9 +4990,29 @@ impl App {
             self.invalidate_reader(false);
             self.ink_changed();
         } else if let Some(q) = frame {
+            self.check_unread();
             self.question_ink_changed(q);
         } else {
+            if whole {
+                self.check_unread();
+            }
             self.ink_changed();
+        }
+    }
+
+    /// After boxes went, came back or changed their numbers: blank pages
+    /// without a box check their ink on their own again, and a question that
+    /// has no marks is read. The scheduler may have seen the same ink under
+    /// that number before, and would take it for old news.
+    fn check_unread(&mut self) {
+        let reader = self.reader_active();
+        let Screen::Note(i) = self.screen else { return };
+        let n = &mut self.notes[i];
+        if reader {
+            n.adopt_blank_pages();
+        }
+        for q in n.alive().filter(|q| !n.line_sigs.contains_key(q)) {
+            self.read.invalidate_question(n.id, q);
         }
     }
 
@@ -4785,6 +5034,8 @@ impl App {
         } else if self.typing.is_some() {
             self.stop_typing(false);
         } else if self.menu.take().is_some() || self.selection.take().is_some() || std::mem::take(&mut self.picked).active {
+        } else if self.qpanel.is_some() {
+            self.close_question_panel();
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
@@ -5997,23 +6248,25 @@ impl App {
         (fb.message, fb.answer)
     }
 
-    /// Returns the cached `(wrong_text, wrong_span)` for one wrong live line,
-    /// computing it once per `(note_id, rev, states_rev)` so painting at 120 FPS
-    /// does not re-run symbolic repairs or answer solvers on every frame.
-    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
-        let n = self.notes.get(i)?;
+    /// Feedback for one checked line, computed once per `(note_id, rev,
+    /// states_rev)` so painting at 120 FPS does not re-run symbolic repairs
+    /// or answer solvers on every frame.
+    pub(crate) fn cached_feedback(&mut self, i: usize, q: usize, l: usize) -> &LiveFeedback {
+        let n = &self.notes[i];
         let stamp = (n.id, n.rev(), n.states_rev());
-        if self.wrong_span_cache.0 != stamp {
-            self.wrong_span_cache.0 = stamp;
-            self.wrong_span_cache.1.clear();
+        if self.feedback_cache.0 != stamp {
+            self.feedback_cache.0 = stamp;
+            self.feedback_cache.1.clear();
         }
-        if let Some(hit) = self.wrong_span_cache.1.get(&(q, l)) {
-            return hit.clone();
-        }
-        let fb = self.live_feedback(i, q, l);
-        let val = fb.wrong_text.zip(fb.wrong_span);
-        self.wrong_span_cache.1.insert((q, l), val.clone());
-        val
+        let fb = self.feedback_cache.1.remove(&(q, l));
+        let fb = fb.unwrap_or_else(|| self.live_feedback(i, q, l));
+        self.feedback_cache.1.entry((q, l)).or_insert(fb)
+    }
+
+    /// The `(wrong_text, wrong_span)` to highlight on one wrong live line.
+    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
+        let fb = self.cached_feedback(i, q, l);
+        fb.wrong_text.clone().zip(fb.wrong_span)
     }
 
     /// Feedback for one live handwritten line, including source/ghost glyph
@@ -6968,7 +7221,8 @@ impl App {
                     crate::math::AlgebraicEvidence::Point { at, missing: false } => {
                         format!("{name} = {} does not solve the line above", at.written())
                     }
-                    crate::math::AlgebraicEvidence::Root { at } => format!("{} = {at} does not solve the line above", c.letter()),
+                    crate::math::AlgebraicEvidence::Root { at, missing: true } => format!("{} = {at} also solves the line above", c.letter()),
+                    crate::math::AlgebraicEvidence::Root { at, missing: false } => format!("{} = {at} does not solve the line above", c.letter()),
                 };
             }
             if c.is_identity() {
@@ -7132,6 +7386,7 @@ impl App {
                     crate::math::StepError::Rounded => "Grey: right to the places written, but not equal. Write ≈ for a rounded value.",
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
+                    crate::math::StepError::TornRow => "Grey: this looks like a piece of its row, so it is not checked alone.",
                     crate::math::StepError::WeakReading => "Grey: this may be wrong, but the reading is not certain enough to mark it.",
                     crate::math::StepError::IsolatedWrong => "Grey: the next line recovers from the line before this one, so this may have been misread or already corrected.",
                     crate::math::StepError::IncompleteSolutions => "Grey: those solutions are correct, but the full set is not there yet.",
@@ -7222,7 +7477,7 @@ impl App {
                 let trig_claim = counterexample.trig_evidence().is_some();
                 let unit_claim = counterexample.unit_evidence().is_some();
                 let application_claim = counterexample.application_evidence().is_some();
-                let integral_claim = counterexample.integral_evidence().is_some();
+                let integral_claim = counterexample.integral_evidence().is_some() && counterexample.precalc_evidence().is_none();
                 let division_claim = counterexample.division_evidence().is_some();
                 let long_division_claim = counterexample.long_division_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
@@ -7271,6 +7526,8 @@ impl App {
                             | crate::math::IntegralEvidence::TwoVariableDifference { .. }
                             | crate::math::IntegralEvidence::TwoVariableDomain { .. },
                         ) => "Not this two-variable claim",
+                        Some(crate::math::IntegralEvidence::Matrix(_)) => "Not this matrix claim",
+                        Some(crate::math::IntegralEvidence::Implicit(_)) => "Not right",
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
@@ -7359,7 +7616,11 @@ impl App {
                     // One point where exactly one of the two lines holds.
                     format!("{} fits one line but not the other.", witness(counterexample))
                 } else {
-                    format!("Doesn't match for {}.", witness(counterexample))
+                    let prefix = match counterexample.algebraic() {
+                        Some(crate::math::AlgebraicEvidence::Point { .. } | crate::math::AlgebraicEvidence::Root { .. }) => "Different solutions",
+                        _ => "Not equal",
+                    };
+                    format!("{prefix}: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
                 // A claim is judged on its own, so the checker's exact answer
@@ -7693,6 +7954,15 @@ impl App {
             }
         }
         lay
+    }
+
+    /// Whether one line is on screen typeset, with its ink hidden.
+    fn shows_typeset(&self, q: usize, l: usize) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        self.notes[i].formatted(q)
+            && self.line_transcript(i, q, l).is_some_and(|text| {
+                self.typeset_cache.get(&(self.notes[i].id, q, l)).is_some_and(|(held, lay)| *held == text && lay.is_some())
+            })
     }
 
     /// Mark one cache entry most recently used.
@@ -8549,6 +8819,22 @@ impl App {
         self.camera.y = self.clamped_y(self.camera.y, z);
     }
 
+    /// Fits the view to the room there is now, framing a question zoomed to
+    /// again.
+    fn settle_view(&mut self) {
+        match self.focus {
+            Some(q) => self.look_at(Some(q)),
+            None => self.clamp(),
+        }
+    }
+
+    /// A view on its way somewhere is there at once.
+    fn end_travel(&mut self) {
+        if let Some((_, to, _)) = self.travel.take() {
+            self.camera = to;
+        }
+    }
+
     pub(crate) fn go_page(&mut self, p: usize) {
         self.live_ribbon = None;
         let still = self.shelf.prefs.still;
@@ -8626,6 +8912,7 @@ impl App {
 
     pub fn replay(&mut self) {
         let Screen::Note(i) = self.screen else { return };
+        let i = if demo::untouched(&self.notes[i]) { i } else { self.sample() };
         demo::reset(&mut self.notes[i]);
         self.touch(i);
         self.open(i);

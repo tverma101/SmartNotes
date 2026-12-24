@@ -369,8 +369,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let rounded = crate::rounding::read(&crate::asked::over(&lines, &crate::asked::read(&lines)));
     let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
     let mut out = checks_exact(&written.join("\n"));
-    for (state, _) in out.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
-        state.iter_mut().for_each(crate::rounding::settle);
+    for ((state, _), line) in out.iter_mut().zip(&rounded).zip(&lines).filter(|((_, r), _)| r.is_some()) {
+        state.iter_mut().for_each(|state| crate::rounding::settle(state, line));
     }
     out
 }
@@ -408,7 +408,7 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
     // Named functions leave a page worked as an implicit derivation alone,
     // as they do in the checker.
     let claims = |at: usize, line: &str| !implicit_scope.owns(at) && functions.claims_at(at, line);
-    let defines = |at: usize| !implicit_scope.owns(at) && functions.is_definition(at);
+    let defines = |at: usize| !implicit_scope.owns(at) && (functions.is_definition(at) || functions.asks_value(at));
     // A lone `on [a, b]` line only states a definition's domain; it
     // rides inside a run like a declaration and stays unmarked.
     let domain_line = |at: usize| !implicit_scope.owns(at) && functions.is_domain_line(at);
@@ -460,6 +460,14 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
             || is_one_sided_unit_line(paras[at])
             || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
+    };
+    // `= 36 + 4` goes on with `c = 6^2 + 2^2` above it, and not with the work
+    // before that. Under a bare `n = 3` it still does.
+    let follows_sum = |at: usize| {
+        crate::math::is_chain_continuation(paras[at])
+            && at.checked_sub(1).filter(|&above| quantities.owns(above)).is_some_and(|above| {
+                paras[above].split_once('=').is_some_and(|(_, sum)| sum.trim().parse::<f64>().is_err())
+            })
     };
     let mut at = 0;
     while at < paras.len() {
@@ -660,7 +668,8 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
             .find(|&i| {
                 let p = paras[i].trim();
                 !transparent(i)
-                    && ((!edge(i) && !stats.is_declaration(i) && !domain_line(i))
+                    && ((i > at && follows_sum(i))
+                        || (!edge(i) && !stats.is_declaration(i) && !domain_line(i))
                         || givens.is_definition(i)
                         || triangles.is_given_line(i)
                         || triangles.claims_line(paras[i].trim())
@@ -884,6 +893,8 @@ pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret:
     let face = face(look);
     let mut last = None;
     let mut remaining = local;
+    // Rows are drawn evenly spaced, however tall their maths would be set.
+    let top = |n: usize| b.y + n as f32 * size * LEAD + size * 0.15;
     for (n, r) in runs.iter().enumerate() {
         if r.para != para {
             continue;
@@ -892,13 +903,13 @@ pub fn caret_spot(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, caret:
         let len = r.text.chars().count();
         if remaining <= len {
             let prefix: String = r.text.chars().take(remaining).collect();
-            return (b.x + r.x + t.width(face, size, &prefix), b.y + r.y + r.base - size * 0.85);
+            return (b.x + r.x + t.width(face, size, &prefix), top(n));
         }
         remaining -= len;
     }
     if let Some(n) = last {
         let r = &runs[n];
-        return (b.x + r.x + t.width(face, size, &r.text), b.y + r.y + r.base - size * 0.85);
+        return (b.x + r.x + t.width(face, size, &r.text), top(n));
     }
     (b.x, b.y + size * 0.15)
 }
@@ -909,8 +920,8 @@ pub fn check_at(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, x: f32, 
         return None;
     }
     let runs = runs(t, text, size, look, 0, b.w, false);
-    let at = runs.iter().position(|r| (r.y..r.y + r.h).contains(&(y - b.y)))?;
-    if !matches!(runs[at].mark, Mark::Check(_)) {
+    let at = (y >= b.y).then_some(((y - b.y) / (size * LEAD)) as usize)?;
+    if !matches!(runs.get(at)?.mark, Mark::Check(_)) {
         return None;
     }
     Some(runs[..at].iter().filter(|r| r.mark != Mark::None).count()).filter(|k| *k < 64)
@@ -995,6 +1006,10 @@ impl Sum {
             if by.denom() != 1 || by.numer().unsigned_abs() > 64 {
                 return None;
             }
+            // The checker gives 0^0 no value, so neither does the answer.
+            if v.is_zero() && by.is_zero() {
+                return None;
+            }
             return v.pow(i32::try_from(by.numer()).ok()?);
         }
         if let Some(c) = self.eat("²³") {
@@ -1023,15 +1038,77 @@ impl Sum {
             }
             self.at += 1;
         }
-        if seen { Rational::new(n, d) } else { None }
+        let v = if seen { Rational::new(n, d)? } else { return None };
+        if !dot {
+            if let Some((n, d, end)) = fraction_after_gap(&self.s, self.at) {
+                self.at = end;
+                return v.plus(Rational::new(i128::from(n), i128::from(d))?);
+            }
+        }
+        Some(v)
     }
+}
+
+/// `text` without its spaces, except one kept between two numbers, which
+/// would otherwise run together (`2 1/2` is not `21/2`). Digits spaced in
+/// threes (`10 000`) are one number, unless a slash follows them or they
+/// come after a power (`cos^2 180x`).
+pub(crate) fn unspaced(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let digits = word.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && out.last().is_some_and(char::is_ascii_digit) {
+            let after = word[digits..].chars().next().or_else(|| words.peek()?.chars().next());
+            let power = out.iter().rev().find(|c| !c.is_ascii_digit()) == Some(&'^');
+            if digits != 3 || after == Some('/') || power {
+                out.push(' ');
+            }
+        }
+        out.extend(word.chars());
+    }
+    out
+}
+
+/// The fraction part of a mixed number, as (over, under, where it ends),
+/// when `s[at]` is the gap after its whole part. Only a clean one counts,
+/// the same as in read handwriting: `1 200/3` may be 1,200 over 3. Nor is
+/// there telling where a power or a denominator ends (`x^2 1/2`, `1/2 1/3`).
+pub(crate) fn fraction_after_gap(s: &[char], at: usize) -> Option<(u32, u32, usize)> {
+    let mut before = s[..at].iter().rev().skip_while(|c| c.is_ascii_digit()).peekable();
+    before.next_if(|c| matches!(c, '-' | '−' | '–'));
+    if matches!(before.next(), Some('^' | '/')) {
+        return None;
+    }
+    let number = |from: usize| {
+        let digits: String = s.get(from..)?.iter().take_while(|c| c.is_ascii_digit()).collect();
+        let v: u32 = digits.parse().ok()?;
+        (!digits.starts_with('0')).then_some((v, from + digits.len()))
+    };
+    let (n, slash) = number(at + 1).filter(|_| s[at] == ' ')?;
+    let (d, end) = number(slash + 1).filter(|_| s[slash] == '/')?;
+    (n < 100 && n < d && s.get(end) != Some(&'.')).then_some((n, d, end))
 }
 
 /// What "12 × 4 =" comes to. None if it isn't all numbers.
 pub fn answer(s: &str) -> Option<String> {
-    let s = s.trim_end().strip_suffix('=')?;
+    // "1. 5+5 =" is item 1, not a sum starting with 1.5. Anywhere else, a
+    // point with a blank after it could end one number or be inside one.
+    let s = s.trim();
+    let number = crate::live::number_prefix(s).unwrap_or(0);
+    // Nobody numbers an item 0, and "5. - 3 =" may be an item or 5 - 3.
+    let lone = |c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace();
+    let signed = s[number..].trim_end_matches('=').trim_start_matches(['-', '−', '+']);
+    if number > 0 && (s.starts_with('0') || signed.chars().all(lone)) {
+        return None;
+    }
+    let s = &s[number..];
+    if s.rsplit('=').nth(1)?.trim_end().contains(". ") {
+        return None;
+    }
+    let s = s.strip_suffix('=')?;
     let s = s.rsplit('=').next()?;
-    let s: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let s = unspaced(s);
     if s.iter().all(|c| c.is_ascii_digit() || *c == '.') {
         return None;
     }
@@ -1042,8 +1119,8 @@ pub fn answer(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, checks, context, equation, ignore_key, height, laid_out_bytes, only_maths, runs, MAX_LAID_BYTES};
-    use crate::draw::Text;
+    use super::{answer, caret_spot, checks, context, equation, ignore_key, height, laid_out_bytes, only_maths, runs, LEAD, MAX_LAID_BYTES};
+    use crate::draw::{rect, Text};
     use crate::model::Look;
     use crate::check::LineState;
     use crate::math::{is_equation, Rational, SeriesResult, SeriesVerdict, StepError};
@@ -1661,6 +1738,27 @@ mod tests {
         assert_eq!(answer("2^10 =").as_deref(), Some("1024"));
         assert_eq!(answer("2^-3 =").as_deref(), Some("0.125"));
         assert_eq!(answer("1 ÷ 0 ="), None);
+        assert_eq!(answer("0^0 ="), None);
+    }
+
+    #[test]
+    fn a_mixed_number_in_a_sum_keeps_its_whole_part() {
+        for (sum, comes_to) in [
+            ("2 1/2 =", "2.5"),
+            ("2 1/2 + 1 1/2 =", "4"),
+            ("3 − 1 1/4 =", "1.75"),
+            ("6 ÷ 1 1/2 =", "4"),
+            ("-2 1 / 2 =", "−2.5"),
+            // Not mixed: no gap, or a number spaced in threes.
+            ("21/2 =", "10.5"),
+            ("10 000 ÷ 4 =", "2500"),
+            ("1 200 + 5 =", "1205"),
+        ] {
+            assert_eq!(answer(sum).as_deref(), Some(comes_to), "{sum}");
+        }
+        for unsure in ["1 200/3 =", "2 5/2 =", "2 3 + 1 =", "1.5 1/2 =", "2 1/2.5 =", "2^2 1/2 =", "1/2 1/3 =", "2 1/", "2 1/ ="] {
+            assert_eq!(answer(unsure), None, "{unsure}");
+        }
     }
 
     #[test]
@@ -1726,6 +1824,36 @@ mod tests {
             let (a, b) = (height(&t, text, 20.0, look, room), laid.last().map_or(0.0, |r| r.y + r.h));
             assert!((a - b).abs() < 0.01, "{text:?} room {room}: {a} against {b}");
             assert!(laid.windows(2).all(|w| w[0].y + w[0].h == w[1].y), "rows meet");
+        }
+    }
+
+    #[test]
+    fn the_caret_stands_on_the_line_as_drawn() {
+        let (t, look, b) = (Text::default(), Look::default(), rect(30.0, 100.0, 560.0, 200.0));
+        for text in ["1/2x+3=4\n1/3x=1/2\nx^2=9\nend", "one\ntwo\nthree\nend"] {
+            for (row, _) in text.split('\n').enumerate() {
+                let end = text.split('\n').take(row + 1).map(|p| p.chars().count() + 1).sum::<usize>() - 1;
+                let (_, y) = caret_spot(&t, text, 20.0, &look, &b, end);
+                assert!((y - (100.0 + row as f32 * 20.0 * LEAD + 3.0)).abs() < 0.01, "{text:?} row {row}: {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_number_is_not_part_of_its_sum() {
+        for (sum, comes_to) in [
+            ("1. 5+5=", "10"),
+            ("2. 12 × 4 =", "48"),
+            ("3)  7-2 =", "5"),
+            ("4. -5+3=", "−2"),
+            ("5. 1.5+5=", "6.5"),
+            // No blank, no item number.
+            ("1.5+5=", "6.5"),
+        ] {
+            assert_eq!(answer(sum).as_deref(), Some(comes_to), "{sum}");
+        }
+        for unsure in ["1. 5=", "104. 5+5=", "2+3. 5=", "1. 2. 5+5=", "5. - 3 =", "0. 5+1="] {
+            assert_eq!(answer(unsure), None, "{unsure}");
         }
     }
 
