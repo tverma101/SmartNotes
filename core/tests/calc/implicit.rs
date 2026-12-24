@@ -264,6 +264,27 @@ fn a_curve_under_finished_work_is_the_next_exercise() {
 }
 
 #[test]
+fn rates_given_for_the_next_exercise_are_its_own() {
+    for page in [
+        &["x=5t^2", "y=5t^3", "dy/dx=15t^2/(10t)", "t=2", "dy/dx=3", "P=2x+2y", "dx/dt=6", "dy/dt=6", "dP/dt=2dx/dt+2dy/dt", "dP/dt=24"][..],
+        &["r=3t", "A=pi r^2", "A=9pi t^2", "dA/dt=18pi t", "t=2", "dA/dt=36pi", "V=4/3pi r^3", "dr/dt=5", "r=2", "dV/dt=4pi r^2 dr/dt", "dV/dt=80pi"],
+    ] {
+        let got = states(page);
+        assert!(!got.iter().any(wrong) && proved(&got[page.len() - 1]), "{got:?}");
+    }
+    // Without a relation in between the number is still this curve's.
+    assert_wrong_at(&["x=5t^2", "y=5t^3", "dy/dx=15t^2/(10t)", "t=2", "dy/dx=4"], 4);
+}
+
+#[test]
+fn a_rate_by_x_is_not_the_rate_by_u() {
+    let page = |last| ["y=u^4", "u=2x+1", "dy/du=4u^3", "du/dx=2", "dy/dx=8u^3", "x=2", "u=5", last];
+    let got = states(&page("dy/dx=1000"));
+    assert!(!got.iter().any(wrong), "{got:?}");
+    assert!(!proved(&states(&page("dy/dx=500"))[7]));
+}
+
+#[test]
 fn a_time_beside_the_numbers_changes_nothing() {
     let page = |last| ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 8", "dr/dt = 5", "t = 2", last];
     assert_true(&page("dA/dt = 80pi"));

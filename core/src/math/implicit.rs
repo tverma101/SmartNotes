@@ -4826,9 +4826,13 @@ impl ImplicitScope {
             let Some(point) = ratfun_const_rational(&point) else { return grey };
             used.push(line);
             let there = super::substitute_var(&format!("({rise})/({run})"), 'x', &format!("({})", rational_text(point)));
+            let left_behind = whole.iter().filter_map(|v| formulas.get(v)).any(|(_, k)| *k < relation && (*k + 1..relation).any(|k| self.is_differentiated_at(k)));
             let number = |text: &str| parse(text).ok()?.constant();
             match (number(&there), number(&claimed)) {
                 (Some(a), Some(b)) if a == b => ImplicitVerdictKind::Right,
+                // `dr/dt = 5` for a relation given since is the next exercise's,
+                // and `t = 2` was where the finished one stood.
+                (Some(_), Some(_)) if line < relation && left_behind => return None,
                 (Some(a), Some(b)) if !right.contains('.') => wrong(rational_text(a), rational_text(b)),
                 _ if same_number(&there, &claimed) => ImplicitVerdictKind::Right,
                 _ => return grey,
