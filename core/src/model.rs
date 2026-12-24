@@ -1329,6 +1329,8 @@ impl Note {
             .alive()
             .map(|q| self.questions[q].frame.bottom() - PAGE_GAP)
             .chain(items)
+            // Typed lines run on, so the last of them needs its page too.
+            .chain(self.live_items().filter(|i| matches!(i.body, Body::Words { .. })).map(|i| i.bounds.bottom() - PAGE_GAP / 2.0))
             .filter(|y| y.is_finite())
             .fold(0.0, f32::max);
         while self.pages.len() <= page_at(low).min(MAX_PAGES) {
@@ -2033,6 +2035,11 @@ impl Note {
         }
         if !states.is_empty() || !texts.is_empty() || !old_sigs.is_empty() {
             self.states_changed();
+        }
+        // A page can't go while lines typed above it still run onto it.
+        let end = page_rect(self.pages.len()).y;
+        if self.live_items().any(|i| matches!(i.body, Body::Words { .. }) && i.bounds.bottom() > end) {
+            self.cover();
         }
         self.record(Undo::All(Box::new(old)));
     }
