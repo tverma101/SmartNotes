@@ -96,7 +96,7 @@ pub(in crate::math) use self::derivative::{
     calc_exprs_equal, derivative_claim_exprs, diff_expr, entire_everywhere, expr_node_count,
     expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
-pub(crate) use self::definite::{no_value_at, rounds_to};
+pub(crate) use self::definite::{no_value_at, rounds_to, rounds_to_whole};
 // Used by the worked steps, which come over in a later PR.
 #[allow(unused_imports)]
 pub(crate) use self::exp_solve::{closed_roots, solves, solves_alone};

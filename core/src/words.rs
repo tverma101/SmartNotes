@@ -369,8 +369,8 @@ fn checks_fresh(text: &str) -> Vec<Option<LineState>> {
     let rounded = crate::rounding::read(&crate::asked::over(&lines, &crate::asked::read(&lines)));
     let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
     let mut out = checks_exact(&written.join("\n"));
-    for (state, _) in out.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
-        state.iter_mut().for_each(crate::rounding::settle);
+    for ((state, _), line) in out.iter_mut().zip(&rounded).zip(&lines).filter(|((_, r), _)| r.is_some()) {
+        state.iter_mut().for_each(|state| crate::rounding::settle(state, line));
     }
     out
 }

@@ -1054,13 +1054,17 @@ A rounded line uses `≈` and writes the approximation as a plain decimal. The
 written decimal places define the precision, and the rule is round to nearest
 with a tie going away from zero. Thus `1/3 ≈ 0.333` and `1/8 ≈ 0.13` are
 proven; `1/3 ≈ 0.334` is wrong with the exact sides `1/3` and `167/500`;
-`1/3 ≈ 1/3` stays grey because no decimal states a precision. At most one `≈`
+`1/3 ≈ 1/3` stays grey because no decimal states a precision. A whole number
+is proven when the value rounds to it, as in `2.7 ≈ 3`; any other stays grey,
+because `347 ≈ 350` may be to the nearest ten or a rough guess. At most one `≈`
 is accepted per line. A rounded line is valid evidence for its own claim, but
 it cannot supply exact context to a later exact line: the next line stays
 grey. Repeating decimals or expressions such as `1/3 ≈ 1 ÷ 3` do not define
 precision and stay grey.
 
 A wrong numeric claim reports its two exact sides, for example `1/2 ≠ 3/5`.
+A true line with another value than the line above is a new sum, so
+`36 + 4 = 40` under `12 × 3 = 36` is proven.
 Undefined operations, bare integer tautologies that belong to the equation
 solver, mixing a numeric claim with a variable equation, and forms outside this
 arithmetic stay grey. Numeric checking changes verdict meaning, so cached
