@@ -89,7 +89,7 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     // A claim such as an integral or limit is judged on its own. Its
     // question is fixed, so a repair may only change the answer side.
     let answer_only = is_self_contained(previous) || is_self_contained(current);
-    let original_current = current;
+    let (original_previous, original_current) = (previous, current);
     let normalized = normalized_pair(previous, current);
     let (previous, current, map) = match &normalized {
         Some(pair) => (
@@ -114,21 +114,28 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
     let alone = matches!(check_step("", current), Step::Wrong { .. });
     let open = if alone { answer_span(&chars) } else { 0..chars.len() };
     let previous_numbers = numbers(previous);
+    let turned = if alone { turned_over(&chars, open.clone()) } else { Vec::new() };
     let mut best: Option<(u8, u8, Repair)> = None;
     // Plain repairs and clumsy ones are counted apart: a clumsy repair
     // beside a plain one does not make the plain one's place uncertain.
     let mut proven: [std::collections::HashSet<(usize, usize, String)>; 2] = Default::default();
-    for edit in edits(&chars, &previous_numbers, min_start, !answer_only) {
+    for edit in edits(&chars, &previous_numbers, min_start, !answer_only).iter().chain(&turned) {
         if edit.start < min_start || edit.start < open.start || edit.end > open.end {
             continue;
         }
-        let line = apply(&chars, &edit);
+        // Nobody answers `1*3` where they wrote `1/3`.
+        if edit.replacement == "*" && turned.iter().any(|t| (t.start..t.end).contains(&edit.start)) {
+            continue;
+        }
+        let line = apply(&chars, edit);
         if line == current || check_step(previous, &line) != Step::Right {
             continue;
         }
-        // A true repair that writes the answer clumsily still counts, but
-        // any plainer one is shown first.
-        let awkward = u8::from(clumsy(&line) > clumsy(current));
+        // A true repair that writes the answer clumsily, or changes a sign
+        // and a number at once, still counts, but any plainer one is shown
+        // first.
+        let two_changes = edit.kind == Kind::Number && !chars[edit.start].is_ascii_digit();
+        let awkward = u8::from(two_changes || clumsy(&line) > clumsy(current));
         proven[usize::from(awkward)].insert((edit.start, edit.end, edit.replacement.clone()));
         let repair = Repair {
             kind: edit.kind,
@@ -146,7 +153,7 @@ pub fn repairs(previous: &str, current: &str) -> Option<Repairs> {
         }
     }
     let best = best.and_then(|(_, _, repair)| match map {
-        Some(map) => written_repair(repair, original_current, map),
+        Some(map) => written_repair(repair, original_previous, original_current, map),
         None => Some(repair),
     });
     let counted = if proven[0].is_empty() { &proven[1] } else { &proven[0] };
@@ -187,6 +194,22 @@ fn answer_span(chars: &[char]) -> std::ops::Range<usize> {
         .min()
         .map_or(chars.len(), |byte| at + 1 + tail[..byte].chars().count());
     at + 1..end
+}
+
+/// Each fraction `n/m` of whole numbers in an answer turned over to `m/n`,
+/// as a slope taken run over rise needs.
+fn turned_over(chars: &[char], answer: std::ops::Range<usize>) -> Vec<Edit> {
+    let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    numbers_in(chars)
+        .windows(2)
+        .filter(|pair| pair[0].0 >= answer.start && pair[1].1 <= answer.end && chars[pair[0].1..pair[1].0] == ['/'])
+        .map(|pair| {
+            let [(start, slash), (under, end)] = [pair[0], pair[1]];
+            let over = text(start, slash);
+            let turned = if over == "1" { text(under, end) } else { format!("{}/{over}", text(under, end)) };
+            Edit::new(start, end, turned, Kind::Number, 1)
+        })
+        .collect()
 }
 
 /// How many roots and powers of nought or one a line holds. A repair that
@@ -354,12 +377,20 @@ fn edits(
         }
         let text: String = chars[start..end].iter().collect();
         let Ok(n) = text.parse::<i128>() else { continue };
+        let decimals = start > 0 && chars[start - 1] == '.';
         let mut values = Vec::new();
         for (offset, c) in chars[start..end].iter().enumerate() {
             let old = c.to_digit(10).unwrap_or(0);
             for d in 0..=9 {
                 if d != old {
-                    values.push(replace_digit(&text, offset, d));
+                    let value = replace_digit(&text, offset, d);
+                    // A first digit of 0 goes (`14` to `4`, not `04`), but
+                    // not after a point, where `.04` is its own number.
+                    values.push(match value.trim_start_matches('0') {
+                        _ if decimals => value,
+                        "" => "0".into(),
+                        plain => plain.into(),
+                    });
                 }
             }
         }
@@ -372,24 +403,56 @@ fn edits(
             (n.checked_neg(), 5),
         ] {
             if let Some(v) = v.filter(|v| *v != n) {
-                out.push(Edit::new(start, end, v.to_string(), Kind::Number, rank));
+                out.extend(number_edit(chars, start, end, v, rank));
             }
         }
         for v in previous_numbers.iter().filter(|v| **v != n).take(32) {
-            out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
+            out.extend(number_edit(chars, start, end, *v, 5));
         }
         for &v in pairs.iter().filter(|&&v| v != n).take(32) {
-            out.push(Edit::new(start, end, v.to_string(), Kind::Number, 5));
+            out.extend(number_edit(chars, start, end, v, 5));
         }
         let mut seen = std::collections::HashSet::new();
         for value in values {
             if seen.insert(value.clone()) {
+                if value == "0" {
+                    out.extend(number_edit(chars, start, end, 0, 6));
+                    continue;
+                }
                 out.push(Edit::new(start, end, value, Kind::Number, 6));
             }
         }
     }
     out.truncate(MAX_EDITS);
     out
+}
+
+/// The number at `start..end` changed to `value`. A negative one takes the
+/// sign before it along, since nobody writes `--12`, `+-12` or `=-0`.
+fn number_edit(chars: &[char], start: usize, end: usize, value: i128, rank: u8) -> Option<Edit> {
+    let before = |at: usize| (0..at).rev().find(|&i| !chars[i].is_whitespace());
+    let plain = Edit::new(start, end, value.to_string(), Kind::Number, rank);
+    let Some(sign) = before(start).filter(|&i| matches!(chars[i], '+' | '-' | '−' | '–' | '±')) else {
+        return Some(plain);
+    };
+    let head: String = chars[..sign].iter().collect();
+    let head = head.trim_end();
+    // After a term the sign adds or subtracts; elsewhere it is the number's own.
+    let joins = head.ends_with(|c: char| c.is_alphanumeric() || ")]|%²³".contains(c))
+        && ![" or", " and", " on", " at", " to"].iter().any(|word| head.ends_with(word));
+    let minus = matches!(chars[sign], '-' | '−' | '–');
+    if value > 0 || (value == 0 && (joins || !minus || chars.get(end) == Some(&'.'))) {
+        return Some(plain);
+    }
+    let gap: String = chars[sign + 1..start].iter().collect();
+    let size = value.unsigned_abs();
+    let to = match chars[sign] {
+        '±' => return None,
+        '+' => format!("-{gap}{size}"),
+        _ if joins => format!("+{gap}{size}"),
+        _ => size.to_string(),
+    };
+    Some(Edit::new(sign, end, to, Kind::Number, rank))
 }
 
 /// Replaces one decimal digit in a number token.
@@ -412,20 +475,23 @@ fn normalized_pair(previous: &str, current: &str) -> Option<NormalizedPair> {
     Some(NormalizedPair { previous, current, map })
 }
 
-/// Maps a repair found on the normalized line back to the written line.
-fn written_repair(repair: Repair, current: &str, map: &[usize]) -> Option<Repair> {
+/// Maps a repair found on the normalized line back to the written line, in
+/// the letter written there, and proves the line it gives.
+fn written_repair(repair: Repair, previous: &str, current: &str, map: &[usize]) -> Option<Repair> {
     let chars: Vec<char> = current.chars().collect();
     let start = *map.get(repair.start)?;
     let end = map.get(repair.end).copied().unwrap_or(chars.len());
     if start >= end || end > chars.len() {
         return None;
     }
-    Some(Repair {
-        start,
-        end,
-        from: chars[start..end].iter().collect(),
-        ..repair
-    })
+    let from: String = chars[start..end].iter().collect();
+    // Only a missing minus puts a letter back (`-x`), and the letter is
+    // all it replaces.
+    let to = if repair.from == "x" { repair.to.replace('x', &from) } else { repair.to };
+    let written = Repair { start, end, from, to, ..repair };
+    let line = written.apply(current)?;
+    let pair = normalized_pair(previous, &line)?;
+    (check_step(&pair.previous, &pair.current) == Step::Right).then_some(written)
 }
 
 fn numbers(s: &str) -> Vec<i128> {
@@ -499,6 +565,47 @@ mod tests {
         assert_eq!(r.apply("theta=5").as_deref(), Some("theta=4"));
         let r = repair("2θ+3=11", "θ=5");
         assert_eq!(r.apply("θ=5").as_deref(), Some("θ=4"));
+    }
+
+    #[test]
+    fn a_missing_minus_goes_back_before_the_letter_written() {
+        for (previous, current, fixed) in [
+            ("-n=5", "n=5", "-n=5"),
+            ("n^2+7n+12=0", "n=3 or n=-4", "-n=3 or n=-4"),
+            ("-theta=5", "theta=5", "-theta=5"),
+            ("-θ=5", "θ=5", "-θ=5"),
+            ("-x=5", "x=5", "-x=5"),
+        ] {
+            assert_eq!(repair(previous, current).apply(current).as_deref(), Some(fixed));
+        }
+    }
+
+    #[test]
+    fn a_changed_number_is_written_as_a_person_would() {
+        for (previous, current, fixed) in [
+            // No leading zero, unless it is a decimal place.
+            ("3x=12", "x=14", "x=4"),
+            ("5a-12=28", "a=88", "a=8"),
+            ("6(x+1)=48", "x+1=48", "x+1=8"),
+            ("100x=4", "x=0.14", "x=0.04"),
+            // No sign beside a sign.
+            ("8(x-4)=-16", "8x-4=-16", "8x-4=12"),
+            ("x+5=5", "x=-5", "x=0"),
+            // One change beats two: not `x-2=6`.
+            ("sqrt(x+1)=3", "x+1=6", "x+1=9"),
+        ] {
+            assert_eq!(repair(previous, current).apply(current).as_deref(), Some(fixed));
+        }
+    }
+
+    #[test]
+    fn a_fraction_answer_upside_down_is_turned_over() {
+        for (wrong, fixed) in [
+            ("slope((1,2),(3,8)) = 1/3", "slope((1,2),(3,8)) = 3"),
+            ("slope((1,2),(4,4)) = 3/2", "slope((1,2),(4,4)) = 2/3"),
+        ] {
+            assert_eq!(repair("", wrong).apply(wrong).as_deref(), Some(fixed));
+        }
     }
 
     #[test]
