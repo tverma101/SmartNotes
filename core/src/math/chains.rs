@@ -1310,6 +1310,11 @@ enum Known {
 }
 
 impl Known {
+    /// A value in a free letter, whose spelling says nothing about its size.
+    fn is_symbolic(&self) -> bool {
+        matches!(self, Known::Limit { value: LimitValue::Symbolic(_), .. })
+    }
+
     fn limit_value(&self) -> Option<LimitValue> {
         match self {
             Known::Limit { value, .. } => Some(*value),
@@ -2287,6 +2292,16 @@ fn limit_link(text: &str, claimed: &str) -> Link {
     }
 }
 
+/// A limit with a free letter against what follows it, another limit or an
+/// expression in that letter, as on a page of steps.
+fn free_limit_link(text: &str, next: &str) -> Link {
+    match super::limit_page_step(text, next) {
+        Some(step) if step.holds => Link::Right,
+        Some(step) => step.counterexample.map_or(Link::Grey, Link::Wrong),
+        None => Link::Grey,
+    }
+}
+
 /// An identity of two plain readings through the identity lane.
 /// A domain-only difference is grey when `soft_domain` holds.
 fn identity_link(left: &str, right: &str, soft_domain: bool) -> Link {
@@ -2341,6 +2356,9 @@ fn compare_known(left: &Known, right: &Known) -> Link {
             };
             if a_limit == b_limit {
                 return Link::Right;
+            }
+            if left.is_symbolic() || right.is_symbolic() {
+                return Link::Grey;
             }
             let continuity = match (left, right) {
                 (Known::Limit { continuity, .. }, _) => *continuity,
@@ -2640,9 +2658,15 @@ fn prove_equal(
             ChainValue::Limit { text: a_text, .. },
             ChainValue::Limit { text: b_text, .. },
         ) if unit(left_coeff) && unit(right_coeff) => {
+            let step = super::limit_page_step(a_text, b_text);
             match (known_limit_value(a_text), known_limit_value(b_text)) {
-                (Some(ka), Some(kb)) => compare_known(&ka, &kb),
-                _ => Link::Grey,
+                (Some(ka), Some(kb)) if !ka.is_symbolic() && !kb.is_symbolic() => match compare_known(&ka, &kb) {
+                    // One value, but not by a step that leads there.
+                    Link::Right if step.is_some_and(|step| !step.holds) => return Link::Grey,
+                    link => link,
+                },
+                _ if step.as_ref().is_some_and(|step| !step.holds && step.counterexample.is_none()) => return Link::Grey,
+                _ => free_limit_link(a_text, b_text),
             }
         }
         (ChainValue::Limit { text, .. }, ChainValue::Expr(plain))
@@ -2651,7 +2675,7 @@ fn prove_equal(
             if parse_limit_value(plain).is_ok() {
                 limit_link(text, plain)
             } else {
-                Link::Grey
+                free_limit_link(text, plain)
             }
         }
         (ChainValue::Expr(plain), ChainValue::Limit { text, .. })
@@ -2660,7 +2684,7 @@ fn prove_equal(
             if parse_limit_value(plain).is_ok() {
                 limit_link(text, plain)
             } else {
-                Link::Grey
+                free_limit_link(text, plain)
             }
         }
         (
