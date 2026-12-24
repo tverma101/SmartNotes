@@ -143,6 +143,12 @@ fn winansi_code(ch: char) -> Option<u8> {
     }
 }
 
+/// Joiners, direction marks and emoji selectors: pasted text brings them
+/// along, and they have nothing to print.
+fn invisible(ch: char) -> bool {
+    matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+}
+
 fn words(out: &mut String, s: &str) {
     out.push('(');
     for ch in s.chars() {
@@ -172,7 +178,7 @@ fn words(out: &mut String, s: &str) {
 fn segments<'a>(s: &str, face: Face, glyphs: &'a FaceGlyphs) -> Vec<(&'a str, String)> {
     let plain = if face == Face::SemiBold { "F2" } else { "F1" };
     let mut runs: Vec<(&str, String)> = Vec::new();
-    for ch in s.chars() {
+    for ch in s.chars().filter(|ch| !invisible(*ch)) {
         let font = match glyphs.get(&(face, ch)) {
             _ if symbol_code(ch).is_some() => "F3",
             Some((name, _)) => name,
@@ -798,6 +804,8 @@ mod tests {
         assert!(content.contains("(\\127) Tj") && content.contains("(\\104) Tj") && content.contains("(\\134) Tj"), "{content}");
         assert!(!content.contains('?'), "{content}");
         assert_eq!((fonts(&marks), fonts(&of("2x + 6 = 14, naïve"))), (0, 0), "nothing is embedded for these");
+        let pasted = text(&of("\u{feff}2x\u{200b} + 6\u{200d} = 14\u{fe0f} ☃"));
+        assert!(pasted.contains("(2x + 6 = 14 ?) Tj"), "nothing stands for what can't be seen: {pasted}");
 
         let cyrillic = of("Привет, x⁴");
         let content = text(&cyrillic);
