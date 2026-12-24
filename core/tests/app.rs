@@ -5289,8 +5289,8 @@ fn a_forgotten_pin_can_go_with_the_tablets_own_lock() {
     assert!(!d.app.notes[1].locked);
 }
 
-/// A library that will not open loses its PIN. The locked note still opens,
-/// but the writer is told rather than left to wonder.
+/// A library that will not open loses its PIN. Keep the note but require
+/// the writer to set a new screen PIN before opening it.
 #[test]
 fn a_lost_library_says_the_pin_is_gone() {
     let dir = folder("lost-pin");
@@ -5304,14 +5304,150 @@ fn a_lost_library_says_the_pin_is_gone() {
     assert!(d.app.shelf.prefs.pin.is_some() && d.app.notes[i].locked);
     d.app.save();
     std::fs::write(dir.join("library.json"), b"not json").unwrap();
-    let app = App::load(1200.0, 750.0, 2.0, &dir);
-    assert!(app.notes.iter().any(|n| n.locked), "the locked note is still here");
-    assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
+    let mut recovered = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    let i = recovered.app.notes.iter().position(|n| n.locked).expect("the locked note is still here");
+    assert!(recovered.app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", recovered.app.shown_toast());
+    recovered.app.visit(i);
+    assert_eq!(recovered.app.screen, Screen::Library, "a missing PIN never silently opens the note");
+    recovered.app.tap(Hit::LockNote(i));
+    assert!(recovered.app.notes[i].locked, "a missing PIN never silently removes the lock");
+    recovered.app.tap(Hit::ChangePin);
+    recovered.write("56785678");
+    recovered.app.visit(i);
+    recovered.write("5678");
+    assert_eq!(recovered.app.screen, Screen::Note(i), "setting a replacement screen PIN recovers the note");
+    drop(recovered);
     // The same when the library cannot be read at all, not just parsed.
+    std::fs::remove_file(dir.join("library.json")).unwrap();
     std::fs::create_dir_all(dir.join("library.json")).unwrap();
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_backup_with_locked_notes_requires_its_pin_before_the_file_picker() {
+    let dir = folder("locked-backup-export");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.go_home();
+    d.app.can.backup = true;
+    d.app.tap(Hit::Settings(smartnotes::settings::Topic::Backup));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s.contains("Unencrypted ZIP")), "backup shows its privacy limits: {:?}", d.app.scene.text.drawn_text());
+    d.app.asks.clear();
+    d.press(Hit::Backup);
+    assert!(d.app.asks.contains(&Ask::Backup), "unlocked notes need no PIN");
+    d.app.asks.clear();
+
+    d.app.go_home();
+    let i = d.app.notes.len() - 1;
+    d.app.tap(Hit::LockNote(i));
+    d.wait(0.2);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s.contains("Not file or backup encryption")), "PIN creation discloses the screen-only lock");
+    d.write("12341234");
+    assert!(d.app.notes[i].locked);
+    d.app.tap(Hit::Settings(smartnotes::settings::Topic::Backup));
+    d.wait(1.0);
+    d.press(Hit::Backup);
+    assert!(!d.app.asks.contains(&Ask::Backup), "no archive picker before authentication");
+    d.write("0000");
+    assert!(!d.app.asks.contains(&Ask::Backup), "wrong PIN must not export");
+    d.app.tap(Hit::Dismiss);
+    assert!(!d.app.asks.contains(&Ask::Backup), "cancel must not export");
+    d.app.tap(Hit::Backup);
+    d.write("1234");
+    assert!(d.app.asks.contains(&Ask::Backup), "correct PIN permits backup");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn stage_lock_backup(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn restoring_locked_notes_keeps_a_screen_pin_and_never_replaces_the_local_one() {
+    let from = folder("locked-backup-source");
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    source.app.go_home();
+    let i = source.app.notes.len() - 1;
+    source.app.notes[i].name = "Synthetic locked fixture".into();
+    source.app.tap(Hit::LockNote(i));
+    source.write("12341234");
+    source.app.save();
+    let source_pin = source.app.shelf.prefs.pin;
+    assert!(source_pin.is_some());
+    drop(source);
+
+    for (name, local) in [("locked-backup-fresh", false), ("locked-backup-local", true)] {
+        let to = folder(name);
+        let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &to), |_| {});
+        if local {
+            d.app.tap(Hit::ChangePin);
+            d.write("98769876");
+        }
+        let expected_pin = d.app.shelf.prefs.pin.or(source_pin);
+        stage_lock_backup(&from, &to);
+        d.app.restored();
+        assert_eq!(d.app.shelf.prefs.pin, expected_pin);
+        let i = d.app.notes.iter().position(|n| n.name == "Synthetic locked fixture").expect("restored note");
+        assert!(d.app.notes[i].locked);
+        d.app.visit(i);
+        assert_eq!(d.app.screen, Screen::Library, "restoring locked notes must not open them");
+        d.write("0000");
+        assert_eq!(d.app.screen, Screen::Library);
+        d.write(if local { "9876" } else { "1234" });
+        assert_eq!(d.app.screen, Screen::Note(i));
+        drop(d);
+
+        let d = App::load(1200.0, 750.0, 2.0, &to);
+        assert_eq!(d.shelf.prefs.pin, expected_pin, "the adopted or existing PIN persists on reopening");
+        assert!(d.notes.iter().any(|n| n.name == "Synthetic locked fixture" && n.locked));
+        std::fs::remove_dir_all(to).unwrap();
+    }
+    std::fs::remove_dir_all(from).unwrap();
+}
+
+#[test]
+fn restoring_locked_notes_without_any_pin_requires_the_user_to_set_one() {
+    let (from, to) = (folder("orphan-backup-source"), folder("orphan-backup-destination"));
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    let i = source.app.notes.len() - 1;
+    source.app.notes[i].name = "Synthetic orphan fixture".into();
+    source.app.go_home();
+    source.app.tap(Hit::LockNote(i));
+    source.write("12341234");
+    source.app.save();
+    drop(source);
+    std::fs::remove_file(from.join("library.json")).unwrap();
+
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &to), |_| {});
+    let had = d.app.notes.len();
+    stage_lock_backup(&from, &to);
+    d.app.restored();
+    assert_eq!(d.app.notes.len(), had, "an archive without either PIN must not import locked notes");
+    assert!(d.app.shelf.prefs.pin.is_none());
+    assert!(d.app.shown_toast().is_some_and(|t| t.contains("Set a PIN")));
+    assert!(!to.join("restore").exists());
+    assert!(std::fs::read_dir(&from).unwrap().count() > 0, "original backup remains available");
+
+    d.app.tap(Hit::ChangePin);
+    d.write("76547654");
+    stage_lock_backup(&from, &to);
+    d.app.restored();
+    let i = d.app.notes.iter().position(|n| n.name == "Synthetic orphan fixture").expect("same backup restored after choosing a PIN");
+    assert!(d.app.notes[i].locked);
+    d.app.visit(i);
+    assert_eq!(d.app.screen, Screen::Library);
+    d.write("7654");
+    assert_eq!(d.app.screen, Screen::Note(i));
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
 }
 
 #[test]

@@ -1717,10 +1717,10 @@ impl App {
         for p in &mut app.shelf.prefs.pens {
             p.size = p.size.min(SIZES.len() as u8 - 1);
         }
-        // Locked notes with no PIN (a lost or unreadable library) still open,
-        // since the writing must not be lost, but never silently.
+        // A lost or unreadable library need not lose the writing. Ask the
+        // owner to set a screen PIN rather than silently opening orphan locks.
         if app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
-            app.say("Locked notes have no PIN, so they open without asking.");
+            app.say("Locked notes have no PIN. Set one in Lock settings.");
         }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
@@ -4589,10 +4589,22 @@ impl App {
         self.import_pdf();
     }
 
+    /// The ZIP is readable outside the app. This is an extra screen-lock
+    /// check, not encryption; never export stale files after a failed save.
+    pub(crate) fn backup_notes(&mut self) {
+        self.save();
+        if self.shelf_unsaved || self.notes.iter().any(|n| n.unsaved) {
+            self.say("Couldn't save the notes for backup. Try again.");
+            return;
+        }
+        self.asks.push(Ask::Backup);
+    }
+
     /// A backup is now unpacked.
     pub fn restored(&mut self) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
+        let had_pin = self.shelf.prefs.pin.is_some();
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
             Ok(v) => {
                 let n = v.len();
@@ -4601,10 +4613,12 @@ impl App {
                 self.save();
                 self.say(&match n {
                     0 => "You already have everything in that backup".into(),
+                    _ if !had_pin && self.shelf.prefs.pin.is_some() => format!("Brought back {n} notes. Use the backup's PIN."),
                     1 => "Brought back 1 note".into(),
                     n => format!("Brought back {n} notes"),
                 });
             }
+            Err(store::RestoreError::MissingPin) => self.say("Backup has locked notes but no PIN. Set a PIN and retry."),
             Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
             Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
