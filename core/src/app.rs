@@ -264,9 +264,9 @@ struct Scan {
     note: Option<Id>,
 }
 
-type WrongSpan = Option<(String, (usize, usize))>;
-type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
+type FeedbackCache = ((Id, u32, u32), HashMap<(usize, usize), LiveFeedback>);
 
+#[derive(Clone)]
 pub(crate) struct LiveFeedback {
     pub(crate) message: String,
     answer: Option<String>,
@@ -1221,9 +1221,9 @@ pub struct App {
     /// How far the open tip is being pulled: up to 1 down (the next level
     /// shows through), down to -1 up (the tip fades toward closing).
     pub(crate) tip_pull: f32,
-    /// Per-verdict cache of `(wrong_text, wrong_span)` for drawing direct
-    /// handwritten character highlights without re-running repairs every frame.
-    wrong_span_cache: WrongSpanCache,
+    /// Feedback per wrong line, for drawing its highlight and the question
+    /// panel without re-running repairs every frame.
+    feedback_cache: FeedbackCache,
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
@@ -1618,7 +1618,7 @@ impl App {
             dismissed_tips: std::collections::HashSet::new(),
             tip_drag: None,
             tip_pull: 0.0,
-            wrong_span_cache: ((0, 0, 0), HashMap::new()),
+            feedback_cache: ((0, 0, 0), HashMap::new()),
             premise_pick: None,
             reader_seen: false,
             reader_note: None,
@@ -1831,7 +1831,7 @@ impl App {
         self.live_tip = None;
         self.tip_shown = None;
         self.tip_drag = None;
-        self.wrong_span_cache.1.clear();
+        self.feedback_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
@@ -3461,12 +3461,7 @@ impl App {
             }
             Hit::QuestionPanel(q) => self.open_question_panel(q),
             Hit::QuestionPanelClose => self.close_question_panel(),
-            Hit::QuestionPanelShow => {
-                if let Some(p) = &mut self.qpanel {
-                    p.shown = true;
-                    self.dirty = true;
-                }
-            }
+            Hit::QuestionPanelShow => self.show_corrected_step(),
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -3571,6 +3566,9 @@ impl App {
             Hit::Panel => {
                 self.panel ^= true;
                 self.panel_y = 0.0;
+                if self.panel {
+                    self.close_question_panel();
+                }
             }
             Hit::GoPage(p) => self.go_page(p),
             Hit::AddPage => {
@@ -4255,6 +4253,7 @@ impl App {
         // Every page move renumbers the questions it touched. Close the
         // panels and hints pinned to a question number rather than leave
         // one showing the question that now holds that number.
+        self.close_question_panel();
         self.focus = None;
         self.faded = None;
         self.focus_fade = Ease::at(0.0);
@@ -4263,7 +4262,7 @@ impl App {
         self.live_tip = None;
         self.tip_shown = None;
         self.tip_drag = None;
-        self.wrong_span_cache.1.clear();
+        self.feedback_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.ink_changed();
@@ -4461,6 +4460,7 @@ impl App {
             self.selection = None;
             self.hint = None;
             self.word_hint = None;
+            self.close_question_panel();
             self.focus = None;
             self.hint_open = Ease::at(0.0);
             self.premise_pick = None;
@@ -4576,6 +4576,7 @@ impl App {
             self.read.remap(note, &before);
             retarget_jobs(&mut self.reader_queue, &mut self.reader_flight, note);
             if self.screen == Screen::Note(i) {
+                self.close_question_panel();
                 self.focus = None;
             }
         }
@@ -4727,9 +4728,29 @@ impl App {
             };
             (mark, frame, corrections, touches_typing)
         };
+        let pages = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() }).is_some_and(|u| matches!(u, Undo::All(_)));
+        let places = |app: &App| {
+            [app.shown_question_panel(), app.focus].map(|q| {
+                let (n, q) = (app.note()?, q?);
+                // Only a step that may move pages compares what a box holds:
+                // any other can change the writing of the same box.
+                Some((n.box_place(q)?, if pages { n.box_holds(q) } else { None }))
+            })
+        };
+        let before = places(self);
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
+        }
+        // Undoing a page move or found questions renumbers the boxes. Let go
+        // of a number that now stands for another one.
+        let after = places(self);
+        if after[0] != before[0] {
+            self.close_question_panel();
+        }
+        if after[1] != before[1] && after[1].is_some() {
+            self.focus = None;
+            self.focus_fade.go(0.0, self.now, 0.2);
         }
         // An undo can take away or alter the item a text box is editing, so
         // the box is closed rather than left holding stale `was`/text state.
@@ -4785,6 +4806,8 @@ impl App {
         } else if self.typing.is_some() {
             self.stop_typing(false);
         } else if self.menu.take().is_some() || self.selection.take().is_some() || std::mem::take(&mut self.picked).active {
+        } else if self.qpanel.is_some() {
+            self.close_question_panel();
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
@@ -5997,23 +6020,25 @@ impl App {
         (fb.message, fb.answer)
     }
 
-    /// Returns the cached `(wrong_text, wrong_span)` for one wrong live line,
-    /// computing it once per `(note_id, rev, states_rev)` so painting at 120 FPS
-    /// does not re-run symbolic repairs or answer solvers on every frame.
-    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
-        let n = self.notes.get(i)?;
+    /// Feedback for one checked line, computed once per `(note_id, rev,
+    /// states_rev)` so painting at 120 FPS does not re-run symbolic repairs
+    /// or answer solvers on every frame.
+    pub(crate) fn cached_feedback(&mut self, i: usize, q: usize, l: usize) -> &LiveFeedback {
+        let n = &self.notes[i];
         let stamp = (n.id, n.rev(), n.states_rev());
-        if self.wrong_span_cache.0 != stamp {
-            self.wrong_span_cache.0 = stamp;
-            self.wrong_span_cache.1.clear();
+        if self.feedback_cache.0 != stamp {
+            self.feedback_cache.0 = stamp;
+            self.feedback_cache.1.clear();
         }
-        if let Some(hit) = self.wrong_span_cache.1.get(&(q, l)) {
-            return hit.clone();
-        }
-        let fb = self.live_feedback(i, q, l);
-        let val = fb.wrong_text.zip(fb.wrong_span);
-        self.wrong_span_cache.1.insert((q, l), val.clone());
-        val
+        let fb = self.feedback_cache.1.remove(&(q, l));
+        let fb = fb.unwrap_or_else(|| self.live_feedback(i, q, l));
+        self.feedback_cache.1.entry((q, l)).or_insert(fb)
+    }
+
+    /// The `(wrong_text, wrong_span)` to highlight on one wrong live line.
+    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
+        let fb = self.cached_feedback(i, q, l);
+        fb.wrong_text.clone().zip(fb.wrong_span)
     }
 
     /// Feedback for one live handwritten line, including source/ghost glyph
