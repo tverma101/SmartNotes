@@ -1173,9 +1173,11 @@ fn eval3(expr: &Expr) -> Eval3 {
             match (x, y) {
                 (Value(b), Value(e)) => {
                     if (b.is_zero() && e.numer() < 0)
-                        || (b.numer() < 0 && e.denom() != 1)
+                        || (b.numer() < 0 && e.denom() % 2 == 0)
                     {
                         Undefined
+                    } else if b.is_zero() && e.is_zero() {
+                        Unknown
                     } else {
                         match super::exact::rational_power(b, e) {
                             Some(value) => Value(value),
@@ -1251,6 +1253,8 @@ fn eval3(expr: &Expr) -> Eval3 {
 /// Continuity at a point: for a rational body exactly its definedness;
 /// otherwise the limit lane's own continuity verdict at that point,
 /// which is proved there and independent of the value claimed beside it.
+/// That verdict also says "not continuous" where it never looked at the value,
+/// so a break needs a missing limit, or a value that is not the limit.
 fn continuous_at(def: &WordedDef, at: Rational) -> Option<bool> {
     let expr = parse_var(&def.body, def.var).ok()?;
     if let Some(function) = rational_of(&expr) {
@@ -1260,7 +1264,15 @@ fn continuous_at(def: &WordedDef, at: Rational) -> Option<bool> {
     match limit_claim(&text) {
         Ok(claim) => match claim.continuity {
             Continuity::ContinuousAt(_) => Some(true),
-            Continuity::NotContinuousAt(_) => Some(false),
+            Continuity::NotContinuousAt(_) => {
+                let here = eval3(&super::derivative::subst_x(&expr, &Expr::Number(at)));
+                match (claim.actual, here) {
+                    (_, Eval3::Undefined) => Some(false),
+                    (LimitValue::DoesNotExist | LimitValue::PositiveInfinity | LimitValue::NegativeInfinity, _) => Some(false),
+                    (LimitValue::Finite(limit), Eval3::Value(value)) => Some(limit == value),
+                    _ => None,
+                }
+            }
             Continuity::AtInfinity => None,
         },
         Err(_) => None,
@@ -1270,8 +1282,9 @@ fn continuous_at(def: &WordedDef, at: Rational) -> Option<bool> {
 /// Differentiability at a point: for a rational body, the function and
 /// its derivative both defined there. Otherwise the function must be
 /// defined at the point, the formal derivative must be decided there,
-/// and known discontinuity settles it the other way. Anything the
-/// three-valued evaluation cannot decide stays grey.
+/// and known discontinuity settles it the other way. Where the formal
+/// derivative has no value the slope itself is asked for: `x|x|` has one at
+/// `0`, and `|x|` has not. Anything undecided stays grey.
 fn differentiable_at(def: &WordedDef, at: Rational) -> Option<bool> {
     let expr = parse_var(&def.body, def.var).ok()?;
     if let Some(function) = rational_of(&expr) {
@@ -1292,13 +1305,70 @@ fn differentiable_at(def: &WordedDef, at: Rational) -> Option<bool> {
     let derived = super::derivative::diff_expr(&expr)?;
     let d_at = eval3(&super::derivative::subst_x(&derived, &Expr::Number(at)));
     match (f_at, d_at) {
-        (_, Eval3::Undefined) if matches!(f_at, Eval3::Value(_) | Eval3::Defined) => {
-            Some(false)
-        }
+        (Eval3::Value(value), Eval3::Undefined) => slope_exists(&expr, at, value),
         (Eval3::Value(_) | Eval3::Defined, Eval3::Value(_) | Eval3::Defined) => {
             Some(true)
         }
         _ => None,
+    }
+}
+
+/// Whether the difference quotient at a point has a finite limit. A slope
+/// that runs off to infinity on one side settles it for any function; a
+/// finite one, or two that differ, only for absolute values of rational ones.
+fn slope_exists(expr: &Expr, at: Rational, value: Rational) -> Option<bool> {
+    // `|u|` where `u` is zero has a slope only if `u` is flat there.
+    let inside = match expr {
+        Expr::Abs(inner) => Some(inner),
+        Expr::Sqrt(square) => match square.as_ref() {
+            Expr::Pow(inner, 2) => Some(inner),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(inner) = inside.filter(|_| value.is_zero()) {
+        let slope = super::derivative::diff_expr(inner)?;
+        if let Eval3::Value(slope) = eval3(&super::derivative::subst_x(&slope, &Expr::Number(at))) {
+            return Some(slope.is_zero());
+        }
+    }
+    let moved = Expr::Add(Box::new(Expr::X), Box::new(Expr::Number(at)));
+    let shifted = super::derivative::subst_x(expr, &moved);
+    let rise = if value.is_zero() {
+        shifted
+    } else {
+        Expr::Sub(Box::new(shifted), Box::new(Expr::Number(value)))
+    };
+    let quotient = crate::insight::render_nice(&Expr::Div(Box::new(rise), Box::new(Expr::X)))?;
+    let slope = |side: &str| {
+        limit_claim(&format!("lim_{{x->0{side}}} ({quotient}) = 0")).ok().map(|claim| claim.actual)
+    };
+    let endless = |side: &str| {
+        matches!(slope(side), Some(LimitValue::PositiveInfinity | LimitValue::NegativeInfinity))
+    };
+    if endless("^+") || endless("^-") {
+        return Some(false);
+    }
+    if !only_absolute_values(expr) {
+        return None;
+    }
+    match slope("")? {
+        LimitValue::Finite(_) => Some(true),
+        LimitValue::DoesNotExist => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a function is put together from `x`, numbers and absolute values
+/// by arithmetic and whole powers alone.
+fn only_absolute_values(expr: &Expr) -> bool {
+    match expr {
+        Expr::X | Expr::Number(_) => true,
+        Expr::Neg(a) | Expr::Abs(a) | Expr::Pow(a, _) => only_absolute_values(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            only_absolute_values(a) && only_absolute_values(b)
+        }
+        _ => false,
     }
 }
 
