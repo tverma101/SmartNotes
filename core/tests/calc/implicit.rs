@@ -356,6 +356,19 @@ fn a_relation_with_a_common_factor_proves_only_what_follows() {
     assert!(wrong(&got[1]), "{got:?}");
     let got = states(&["x^2 y + 3y = 0", "2x y + (x^2 + 3) y' = 2"]);
     assert!(wrong(&got[1]), "{got:?}");
+    // Take the axis away and only upright lines are left. On the axis itself
+    // the slip `2y` for `-2y` would hold too.
+    for (relation, right, slip) in [
+        ("4y = -2x y", "4y' = -2y - 2x y'", "4y' = -2y - 2x y' + 1"),
+        ("4y = -2x y", "4y' + 2x y' = -2y", "4y' = 2y - 2x y'"),
+        ("y sin(x) = x y", "y' sin(x) + y cos(x) = y + x y'", "y' sin(x) + y cos(x) = y + x y' + 1"),
+        ("x sin(y) = 3sin(y)", "sin(y) + x cos(y) y' = 3cos(y) y'", "sin(y) + x cos(y) y' = 3cos(y) y' + 1"),
+    ] {
+        let got = states(&[relation, right]);
+        assert!(proved(&got[1]), "{got:?}");
+        let got = states(&[relation, slip]);
+        assert!(!proved(&got[1]), "{got:?}");
+    }
     // Leaving out only the axis `y = 0` is what everyone does.
     let got = states(&["y^3 = x y", "2y y' = 1"]);
     assert!(proved(&got[1]), "{got:?}");
