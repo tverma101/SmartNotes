@@ -920,7 +920,7 @@ pub fn check_at(t: &Text, text: &str, size: f32, look: &Look, b: &Rect, x: f32, 
         return None;
     }
     let runs = runs(t, text, size, look, 0, b.w, false);
-    let at = (y >= b.y).then(|| ((y - b.y) / (size * LEAD)) as usize)?;
+    let at = (y >= b.y).then_some(((y - b.y) / (size * LEAD)) as usize)?;
     if !matches!(runs.get(at)?.mark, Mark::Check(_)) {
         return None;
     }
