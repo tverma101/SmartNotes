@@ -15643,6 +15643,73 @@ fn full_screen_hides_the_header_and_back_brings_it_back() {
 }
 
 #[test]
+fn a_note_keeps_its_place_when_the_window_changes() {
+    let mut d = Desk::new();
+    for _ in 0..3 {
+        d.app.tap(Hit::AddPage);
+    }
+    d.app.tap(Hit::GoPage(2));
+    d.wait(1.0);
+    d.app.zoom(600.0, 400.0, 2.0);
+    d.wait(0.5);
+    let c = d.app.scene.camera;
+    let top = |d: &Desk| d.page(600.0, 80.0);
+    let was = top(&d);
+
+    // Coming back to the app sends the size again.
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    assert_eq!(d.app.scene.camera, c, "the view stays where it was");
+
+    // Turned and back, or shared with another app and back.
+    for (w, h) in [(750.0, 1200.0), (420.0, 750.0)] {
+        d.app.resize(w, h, 2.0);
+        d.wait(0.1);
+        let [x, y] = d.page(w / 2.0, 80.0);
+        assert!((x - was[0]).abs() < 0.5 && (y - was[1]).abs() < 0.5, "{w}: {:?} is at the top, not {was:?}", [x, y]);
+        let zoomed = d.app.scene.camera.zoom / c.zoom;
+        assert!(zoomed < 0.7, "a narrower window shows as much of the line: {zoomed}");
+        d.app.resize(1200.0, 750.0, 2.0);
+        d.wait(0.1);
+        let back = top(&d);
+        assert!((back[0] - was[0]).abs() < 0.5 && (back[1] - was[1]).abs() < 0.5, "{back:?} not {was:?}");
+        assert!((d.app.scene.camera.zoom - c.zoom).abs() < 0.001);
+    }
+    assert!(d.app.wake().is_none());
+}
+
+#[test]
+fn a_question_zoomed_to_is_framed_again_in_a_new_window() {
+    let mut d = Desk::demo();
+    d.app.look_at(Some(1));
+    d.wait(1.0);
+    let c = d.app.scene.camera;
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    assert_eq!(d.app.scene.camera, c);
+    d.app.resize(700.0, 1100.0, 2.0);
+    d.wait(0.5);
+    let f = d.app.note().unwrap().questions[1].frame;
+    let r = d.app.scene.camera.to_screen(f);
+    assert!(r.x >= 0.0 && r.x + r.w <= 700.0 && r.y >= 64.0 && r.y + r.h <= 1100.0, "{r:?} is all on screen");
+    assert!((r.x + r.w / 2.0 - 350.0).abs() < 1.0, "{r:?} is in the middle");
+}
+
+#[test]
+fn leaving_full_screen_keeps_the_page_clear_of_the_header() {
+    let mut d = Desk::new();
+    let c = d.app.scene.camera;
+    d.app.tap(Hit::Full);
+    d.wait(0.4);
+    d.app.scroll(600.0, 400.0, 0.0, 200.0);
+    d.wait(0.4);
+    assert!(d.app.scene.camera.y < c.y, "the page has the header's room");
+    d.press(Hit::Full);
+    d.wait(0.4);
+    assert_eq!(d.app.scene.camera, c, "the top of the page is below the header again");
+}
+
+#[test]
 fn reading_correction_refreshes_visible_live_answer_without_waiting_for_reader() {
     use smartnotes::reader::{Fixture, Read};
     let mut d = live_desk();
