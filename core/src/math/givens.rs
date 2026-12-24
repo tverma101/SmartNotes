@@ -832,13 +832,14 @@ pub fn is_claim(line: &str) -> bool {
 /// The lines that state a value of a function the page does not define, such
 /// as `f(0) = 3`, or `n(S) = 36` and then `n(E) = 6`. No line is wrong against
 /// another there. A letter that also stands alone multiplies instead, as in
-/// `n(n+1) = 12`, but nothing times zero is worth stating.
+/// `n(n+1) = 12`, but nothing times zero is worth stating, and no one number
+/// `y` gives both `y(1) = 5` and `y(2) = 7`.
 pub(crate) fn unknown_values(lines: &[&str]) -> Vec<bool> {
     let calls: Vec<Option<(char, String)>> = lines.iter().map(|line| stated_call(line)).collect();
     let zero = |argument: &str| parse(argument).is_ok_and(|e| !e.names_x() && e.constant().is_some_and(Rational::is_zero));
     calls
         .iter()
-        .map(|call| call.as_ref().is_some_and(|(name, argument)| zero(argument) || *name != 'x' && only_called(lines, &calls, *name)))
+        .map(|call| call.as_ref().is_some_and(|(name, argument)| zero(argument) || *name != 'x' && (only_called(lines, &calls, *name) || no_factor(lines, &calls, *name))))
         .collect()
 }
 
@@ -853,6 +854,21 @@ fn stated_call(line: &str) -> Option<(char, String)> {
     let argument = argument.trim();
     let own = !argument.is_empty() && !argument.contains(',') && !names_var(argument, 'x');
     own.then(|| Some((name.trim().chars().next().filter(|name| *name != 'e')?, argument.to_string())))?
+}
+
+/// Whether a page states numbers for this name that no one factor gives, and
+/// no rule in a call such as `y(t) = 2t`.
+fn no_factor(lines: &[&str], calls: &[Option<(char, String)>], name: char) -> bool {
+    let number = |text: &str| parse(text).ok().filter(|e| !e.names_x()).and_then(|e| e.constant());
+    let mut factors = Vec::new();
+    for (line, call) in lines.iter().zip(calls) {
+        let Some((_, argument)) = call.as_ref().filter(|(own, _)| *own == name) else { continue };
+        let Some(at) = number(argument) else { return false };
+        let value = split_exact_equality(line).and_then(|(left, right)| [left, right].into_iter().find_map(number));
+        // Zero times anything is zero, which leaves the factor open.
+        factors.extend(value.filter(|value| !(value.is_zero() && at.is_zero())).map(|value| value.over(at)));
+    }
+    factors.iter().any(|factor| *factor != factors[0])
 }
 
 /// Whether a page only ever calls this name, at more than one argument, and

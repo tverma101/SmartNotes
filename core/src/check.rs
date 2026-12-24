@@ -2462,10 +2462,26 @@ mod tests {
         for line in ["30 min = 1/2 h", "1/4 mi = 1320 ft", "10 m / 4 s = 5/2 m/s", "1/2 h * 60 km/h = 30 km", "2*3/4 m = 150 cm"] {
             assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
         }
+        for line in ["1/2 m * 1/4 m = 1/8 m^2", "60 km/h * 1/2 h = 30 km", "2 m * 3/2 m = 3 m^2"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
+        }
         assert_eq!(check(&["100 km / 2 h = 50 km/h"]).lines, [LineState::Unit]);
-        assert!(matches!(check(&["30 min = 1/3 h"]).lines[0], LineState::Wrong { .. }));
+        for line in ["30 min = 1/3 h", "100 km/2 h = 50 km h", "1/2 m * 1/4 m = 1/6 m^2"] {
+            assert!(matches!(check(&[line]).lines[0], LineState::Wrong { .. }), "{line}");
+        }
         // Half an hour, or a rate divided by two hours.
         assert_eq!(check(&["60 km / 1/2 h = 120 km/h"]).lines, [LineState::Unsupported(StepError::UnitForm)]);
+    }
+
+    #[test]
+    fn a_number_over_a_quantity_is_right_only_when_spaced_as_one() {
+        for line in ["0.693 / 5 h = 0.1386 h^-1", "10 / 2 s = 5 s^-1", "4 m * 3 / 2 h = 6 m/h"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unit], "{line}");
+        }
+        for line in ["1/4 s = 0.25 s^-1", "4 m * 3/2 h = 6 m/h", "4 m * 3 / 2 h = 6 m h"] {
+            assert_eq!(check(&[line]).lines, [LineState::Unsupported(StepError::UnitForm)], "{line}");
+        }
+        assert!(matches!(check(&["10 / 2 s = 6 s^-1"]).lines[0], LineState::Wrong { .. }));
     }
 
     #[test]
@@ -2488,6 +2504,8 @@ mod tests {
             &["f(1) = 2", "f(2) = 5"],
             &["T(0) = 70"],
             &["x(0) = 2"],
+            &["y(1) = 3", "y(2) = 5"],
+            &["y(0) = -3", "y(2) = -7"],
         ] {
             let mut cache = CheckCache::new();
             for lines in [check(page).lines, check_freeform_with_cache_and_deps(page, &mut cache).0.lines] {
@@ -2499,12 +2517,17 @@ mod tests {
         // The algebra around them carries on.
         assert_eq!(
             check(&["2x+6=14", "f(1) = 2", "x=4", "x=5"]).lines,
-            [LineState::Premise, unknown, LineState::Proven, wrong(5)]
+            [LineState::Premise, unknown.clone(), LineState::Proven, wrong(5)]
         );
         // A rule on the page still judges its values, a constant one too.
         for page in [&["h(t) = 5t", "h(2) = 11"][..], &["f(x) = 5", "f(2) = 6"]] {
             assert!(matches!(check(page).lines[1], LineState::Wrong { .. }), "{page:?}");
         }
+        // Nor is `y` one number that gives both.
+        for page in [["y = 2x+3", "y(1) = 5", "y(2) = 7"], ["y = -2x-3", "y(0) = -3", "y(2) = -7"]] {
+            assert_eq!(check(&page).lines, [LineState::Premise, unknown.clone(), unknown.clone()], "{page:?}");
+        }
+        assert!(matches!(check(&["y = x^2", "y' = 2x", "y(1) = 1", "y(2) = 5"]).lines[3], LineState::Wrong { .. }));
         // A letter that stands alone multiplies.
         assert_eq!(check(&["n(n+1) = 12", "n = 3 or n = -4"]).lines, [LineState::Premise, LineState::Proven]);
     }
