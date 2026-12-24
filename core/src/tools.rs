@@ -128,6 +128,15 @@ fn width(nib: Nib, size: f32, pressure: f32, dir: [f32; 2]) -> f32 {
 
 impl App {
     pub(crate) fn begin(&mut self, p: &Pointer) {
+        // A page still gliding would drag the ink along under the pen.
+        self.travel = None;
+        if self.live.as_ref().is_some_and(|l| l.0 != p.id) {
+            // Another pointer's drag gives way, and puts back what it had
+            // already changed. What was selected still is.
+            let ids = self.selection.take().map(|s| s.ids);
+            self.cancel();
+            ids.into_iter().for_each(|ids| self.select(ids));
+        }
         let [x, y] = self.camera.to_world(p.x, p.y);
         let kit = self.shelf.kit;
         let tool = match (p.kind, self.shelf.prefs.button) {
@@ -368,6 +377,14 @@ impl App {
         }
     }
 
+    /// Finishes a drag or a rub that has already changed the note, before
+    /// a button changes it too: undo steps only line up one after another.
+    pub(crate) fn settle(&mut self) {
+        if matches!(self.live, Some((_, Live::Grab { .. } | Live::Erase { .. }))) {
+            self.end();
+        }
+    }
+
     /// Drops whatever the pen was doing.
     pub(crate) fn cancel(&mut self) {
         let Some((_, live)) = self.live.take() else { return };
@@ -476,6 +493,7 @@ impl App {
                 {
                     n.record(Undo::Swap(before));
                     n.adopt();
+                    n.cover();
                     self.ink_changed();
                 }
                 self.chrome_at = (self.chrome.to == 0.0).then_some(self.now);
@@ -698,6 +716,14 @@ impl App {
 
     /// Edits a text box with the caret at a character, or at the end.
     pub(crate) fn words_edit_at(&mut self, x: f32, y: f32, caret: Option<usize>) {
+        let old = self.note().and_then(|n| {
+            (0..n.items().len()).rev().find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. }) && n.items()[i].bounds.grow(8.0).has(x, y))
+        });
+        self.edit_words(old, x, y, caret);
+    }
+
+    /// Edits the text box `old`, or a new one here.
+    pub(crate) fn edit_words(&mut self, old: Option<usize>, x: f32, y: f32, caret: Option<usize>) {
         // Editing and a card cannot both own the same paragraph.
         if self.word_hint.take().is_some() {
             self.hint_open.go(0.0, self.now, 0.25);
@@ -705,7 +731,6 @@ impl App {
         let kit = self.shelf.kit;
         let size = WORD_SIZES[kit.words as usize];
         let Some(n) = self.note_mut() else { return };
-        let old = (0..n.items().len()).rev().find(|&i| n.items()[i].alive && matches!(n.items()[i].body, Body::Words { .. }) && n.items()[i].bounds.grow(8.0).has(x, y));
         let (k, was) = match old {
             Some(k) => (k, Some(Box::new(n.items()[k].clone()))),
             None => {
@@ -741,6 +766,7 @@ impl App {
             *ticks &= u64::MAX.checked_shr(64u32.saturating_sub(lines)).unwrap_or(0);
             item.bounds.h = words::runs(&self.scene.text, text, *size, look, *ticks, item.bounds.w, false).len() as f32 * *size * LEAD;
         }
+        self.notes[i].cover();
         self.touch(i);
     }
 

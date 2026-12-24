@@ -1199,7 +1199,7 @@ pub struct App {
     /// How tall the library's list and the page panel are.
     pub(crate) tall: f32,
     pub(crate) panel_tall: f32,
-    travel: Option<(Camera, Camera, f64)>,
+    pub(crate) travel: Option<(Camera, Camera, f64)>,
     pub(crate) chrome: Ease,
     pub(crate) chrome_at: Option<f64>,
     pub(crate) dock: Dock,
@@ -3177,6 +3177,13 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
+        // A palm lifting off a line or its tip while the pen is on the page
+        // asks for nothing, and never cuts the pen short.
+        let line = matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::LiveTipGhost(..) | Hit::LiveTipCard(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..));
+        if line && self.live.as_ref().is_some_and(|l| l.0 >= 0) {
+            return;
+        }
+        self.settle();
         if self.pad.is_some() {
             return self.tap_pad(h);
         }
