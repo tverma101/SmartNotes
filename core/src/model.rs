@@ -1407,18 +1407,22 @@ impl Note {
         if self.alive().any(|q| !self.questions[q].auto && self.questions[q].frame.overlaps(&r)) {
             return None;
         }
-        let page = page_at(r.y);
-        for q in &mut self.questions {
-            if q.alive && q.auto && page_at(q.frame.y) == page {
-                q.alive = false;
-            }
-        }
+        self.retire_auto(page_at(r.y));
         self.questions.push(Question { frame: r, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
         let q = self.questions.len() - 1;
         self.adopt();
         self.cover();
         self.record(Undo::Frame(q));
         Some(q)
+    }
+
+    /// Puts away the invisible freeform region on `page`.
+    fn retire_auto(&mut self, page: usize) {
+        for q in &mut self.questions {
+            if q.alive && q.auto && page_at(q.frame.y) == page {
+                q.alive = false;
+            }
+        }
     }
 
     /// True when `page` has a user-created (or worksheet) question box.
@@ -1879,7 +1883,11 @@ impl Note {
                 items[*item].question = items[*item].alive.then_some(*question);
             }
             Undo::Frame(q) => {
-                self.questions[*q].alive ^= true;
+                let back = !self.questions[*q].alive;
+                if back {
+                    self.retire_auto(page_at(self.questions[*q].frame.y));
+                }
+                self.questions[*q].alive = back;
                 self.adopt();
             }
             // An undo stack can hold a question index a later swap has

@@ -3453,6 +3453,7 @@ impl App {
             }
             Hit::Question(q) if self.tool == Tool::Eraser && self.focus.is_none() => {
                 self.notes[i].unframe(q);
+                self.check_unread();
                 self.ink_changed();
             }
             Hit::Question(q) => self.look_at(if self.focus == Some(q) { None } else { Some(q) }),
@@ -4266,6 +4267,7 @@ impl App {
         self.wrong_span_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
+        self.check_unread();
         self.ink_changed();
         // Pages that went away take their room with them.
         self.clamp();
@@ -4711,10 +4713,11 @@ impl App {
         // is the same kind of mark, and needs the ink redrawn either way.
         // Undoing or redoing a reading correction changes what the checker
         // was told, so old verdicts must be dropped and read again.
-        let (mark, frame, corrections, touches_typing) = {
+        let (mark, frame, whole, corrections, touches_typing) = {
             let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
             let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
             let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let whole = matches!(undo, Some(Undo::All(_)));
             let corrections = matches!(undo, Some(Undo::Corrections(_)));
             let touches_typing = match (&self.typing, undo) {
                 (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
@@ -4725,7 +4728,7 @@ impl App {
                 },
                 _ => false,
             };
-            (mark, frame, corrections, touches_typing)
+            (mark, frame, whole, corrections, touches_typing)
         };
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
@@ -4761,9 +4764,29 @@ impl App {
             self.invalidate_reader(false);
             self.ink_changed();
         } else if let Some(q) = frame {
+            self.check_unread();
             self.question_ink_changed(q);
         } else {
+            if whole {
+                self.check_unread();
+            }
             self.ink_changed();
+        }
+    }
+
+    /// After boxes went, came back or changed their numbers: blank pages
+    /// without a box check their ink on their own again, and a question that
+    /// has no marks is read. The scheduler may have seen the same ink under
+    /// that number before, and would take it for old news.
+    fn check_unread(&mut self) {
+        let reader = self.reader_active();
+        let Screen::Note(i) = self.screen else { return };
+        let n = &mut self.notes[i];
+        if reader {
+            n.adopt_blank_pages();
+        }
+        for q in n.alive().filter(|q| !n.line_sigs.contains_key(q)) {
+            self.read.invalidate_question(n.id, q);
         }
     }
 
