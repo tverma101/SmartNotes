@@ -7222,7 +7222,7 @@ impl App {
                 let trig_claim = counterexample.trig_evidence().is_some();
                 let unit_claim = counterexample.unit_evidence().is_some();
                 let application_claim = counterexample.application_evidence().is_some();
-                let integral_claim = counterexample.integral_evidence().is_some();
+                let integral_claim = counterexample.integral_evidence().is_some() && counterexample.precalc_evidence().is_none();
                 let division_claim = counterexample.division_evidence().is_some();
                 let long_division_claim = counterexample.long_division_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
@@ -7271,6 +7271,8 @@ impl App {
                             | crate::math::IntegralEvidence::TwoVariableDifference { .. }
                             | crate::math::IntegralEvidence::TwoVariableDomain { .. },
                         ) => "Not this two-variable claim",
+                        Some(crate::math::IntegralEvidence::Matrix(_)) => "Not this matrix claim",
+                        Some(crate::math::IntegralEvidence::Implicit(_)) => "Not right",
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
@@ -7359,7 +7361,11 @@ impl App {
                     // One point where exactly one of the two lines holds.
                     format!("{} fits one line but not the other.", witness(counterexample))
                 } else {
-                    format!("Doesn't match for {}.", witness(counterexample))
+                    let prefix = match counterexample.algebraic() {
+                        Some(crate::math::AlgebraicEvidence::Point { .. } | crate::math::AlgebraicEvidence::Root { .. }) => "Different solutions",
+                        _ => "Not equal",
+                    };
+                    format!("{prefix}: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
                 // A claim is judged on its own, so the checker's exact answer

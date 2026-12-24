@@ -194,6 +194,31 @@ fn related_rates_lines() {
 }
 
 #[test]
+fn a_rate_through_another_letter() {
+    let curve = ["x = t^2", "y = t^3", "dx/dt = 2t", "dy/dt = 3t^2"];
+    let under = |rest: &[&'static str]| [&curve[..], rest].concat();
+    assert_true(&under(&["dy/dx = (dy/dt)/(dx/dt)", "dy/dx = 3t^2/(2t)", "dy/dx = 3t/2", "t = 1", "dy/dx = 3/2"]));
+    assert_wrong_at(&under(&["dy/dx = 2t/(3t^2)"]), 4);
+    assert_wrong_at(&under(&["dy/dx = 3t/2", "t = 1", "dy/dx = 5/2"]), 6);
+    assert_true(&["x = cos(t)", "y = sin(t)", "dx/dt = -sin(t)", "dy/dt = cos(t)", "dy/dx = -cos(t)/sin(t)"]);
+    let chain = ["y = (x^2+1)^5", "u = x^2+1", "y = u^5", "dy/du = 5u^4", "du/dx = 2x"];
+    let under = |rest: &[&'static str]| [&chain[..], rest].concat();
+    assert_true(&under(&["dy/dx = dy/du * du/dx", "dy/dx = 5u^4 * 2x", "dy/dx = 10x(x^2+1)^4"]));
+    assert_wrong_at(&under(&["dy/dx = 5u^4 * 2"]), 5);
+    assert_wrong_at(&under(&["dy/dx = 5u^4 * 2x", "dy/dx = 5(x^2+1)^4"]), 6);
+    assert_true(&["A = pi r^2", "r = 2t", "dA/dt = 2pi r * 2", "dA/dt = 8pi t"]);
+    // Nothing gives `r` by the time, so its rate cannot be left out.
+    assert_wrong_at(&["A = pi r^2", "dA/dt = 2pi r"], 1);
+}
+
+#[test]
+fn a_number_and_a_probability_have_no_rate_to_take() {
+    for page in [&["f(x) = sqrt(x)", "x = 4", "dx = 0.1"][..], &["x = 4", "dx/dt = 3"], &["P(A and B) = 0.15", "P(A') = 0.7"]] {
+        assert!(!states(page).iter().any(wrong), "{page:?}");
+    }
+}
+
+#[test]
 fn differentials() {
     assert_true(&["y = x^2", "dy = 2x dx"]);
     assert_true(&["x^2 + y^2 = 25", "2x dx + 2y dy = 0"]);
