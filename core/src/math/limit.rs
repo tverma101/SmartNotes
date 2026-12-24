@@ -4896,7 +4896,7 @@ fn finite_side(expr: &Expr, at: Rational, from_right: bool) -> Option<SideVal> {
 
 
 /// The subexpressions of a node, for side-safety walks.
-fn expr_children(expr: &Expr) -> Vec<&Expr> {
+pub(super) fn expr_children(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::X | Expr::Number(_) | Expr::E | Expr::Pi => Vec::new(),
         Expr::Neg(a) | Expr::Abs(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a)
