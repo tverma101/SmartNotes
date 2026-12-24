@@ -6,7 +6,7 @@
 //! instead. Nothing here draws or writes a hint.
 
 use crate::math::{
-    application_claim, check_step, derivative_claim, discrete_claim, improper_claim,
+    application_claim, check_step, derivative_claim, discrete_claim, glued_factorial_claim, improper_claim,
     integral_claim, is_application_claim, is_bounded_trig_equation, is_bounded_trig_solution,
     is_derivative, is_discrete_claim, is_discrete_set_claim, is_division_claim, division_claim,
     is_constant_claim, is_improper_claim, is_integral_claim, is_method_claim, is_multivar_claim,
@@ -210,7 +210,7 @@ fn line_flags(line: &str) -> u32 {
         (STATS_CLAIM, is_stats_claim(line)),
         (APPLICATION, is_application_claim(line)),
         (DISCRETE_SET, is_discrete_set_claim(line)),
-        (DISCRETE_CLAIM, is_discrete_claim(line)),
+        (DISCRETE_CLAIM, is_discrete_claim(line) || glued_factorial_claim(line).is_some()),
         (BOUNDED, is_bounded_trig_equation(line)),
         (TRIG, is_trig_claim(line)),
         (COMPLEX, is_complex_claim(line)),
@@ -1614,7 +1614,7 @@ fn check_exact_with_deps(
         if flags & DISCRETE_CLAIM != 0 {
             bounded = None;
             bounded_root = None;
-            match discrete_claim(line) {
+            match glued_factorial_claim(line).unwrap_or_else(|| discrete_claim(line)) {
                 Ok(DiscreteCheck::Right) => states.push(LineState::Discrete),
                 Ok(DiscreteCheck::Wrong { evidence }) => {
                     deps[i] = Some(Vec::new());
@@ -2962,6 +2962,16 @@ mod tests {
                 LineState::Proven,
             ]
         );
+    }
+
+    /// Typed, `!=` is also how not equal is spelled.
+    #[test]
+    fn a_typed_factorial_with_no_space_is_right_or_grey() {
+        let grey = LineState::Unsupported(StepError::DiscreteForm);
+        assert_eq!(check(&["4!=24", "0!=1", "5!=5*4!"]).lines, vec![LineState::Discrete; 3]);
+        assert_eq!(check(&["4!=16", "3!=9", "2x+6=14", "2x=8"]).lines, vec![grey.clone(), grey.clone(), LineState::Premise, LineState::Proven]);
+        assert_eq!(check_freeform_with_cache_and_deps(&["4!=16"], &mut CheckCache::new()).0.lines, vec![grey]);
+        assert_eq!(check(&["x!=2", "x<2 or x>2"]).lines, vec![LineState::Premise, LineState::Proven]);
     }
 
     #[test]
