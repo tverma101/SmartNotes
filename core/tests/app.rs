@@ -3955,6 +3955,96 @@ fn empty_note_handwriting_is_checked_without_manual_boxing() {
     assert_eq!(d.app.wake(), None, "app goes idle once settled");
 }
 
+/// A blank note with one line of maths on it, read as `x=4`.
+fn blank_line_desk() -> Desk {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    d.drag(Kind::Pen, [220.0, 230.0], [380.0, 236.0]);
+    d
+}
+
+/// Reads whatever is due, and says if the line has its mark.
+fn blank_line_marked(d: &mut Desk) -> bool {
+    d.wait(1.2);
+    while let Some(batch) = d.app.take_reader_batch() {
+        assert!(d.app.finish_reader_batch(batch.id, vec![strong_read("x=4"); batch.lines.len()]));
+    }
+    let n = d.app.note().unwrap();
+    n.items()[0].question.is_some_and(|q| n.questions[q].alive && n.line_states().contains_key(&q))
+}
+
+#[test]
+fn a_blank_page_is_checked_again_once_its_box_is_gone() {
+    let boxes = |d: &Desk| {
+        let n = d.app.note().unwrap();
+        n.alive().map(|q| n.questions[q].auto).collect::<Vec<_>>()
+    };
+    let mut d = blank_line_desk();
+    assert!(blank_line_marked(&mut d));
+    // A box drawn elsewhere on the page by mistake.
+    d.app.tool = Tool::Question;
+    d.drag(Kind::Pen, [200.0, 400.0], [700.0, 550.0]);
+    assert_eq!(boxes(&d), [false]);
+    assert!(!blank_line_marked(&mut d), "boxes take over the page");
+    d.app.undo();
+    assert!(blank_line_marked(&mut d), "undone, the page checks itself again");
+    assert_eq!(boxes(&d), [true]);
+    d.app.redo();
+    assert_eq!(boxes(&d), [false], "redone, the box takes over again");
+
+    // The eraser on the box does the same, and so does its undo.
+    d.app.tool = Tool::Eraser;
+    let q = d.app.note().unwrap().alive().next().unwrap();
+    d.app.tap(Hit::Question(q));
+    assert!(blank_line_marked(&mut d));
+    assert_eq!(boxes(&d), [true]);
+    d.app.undo();
+    assert_eq!(boxes(&d), [false]);
+    d.wait(2.0);
+    assert_eq!(d.app.wake(), None);
+}
+
+#[test]
+fn undoing_a_page_reads_a_line_whose_mark_came_after_it() {
+    let mut d = blank_line_desk();
+    // The page goes in before the line has been read.
+    d.app.tap(Hit::AddPage);
+    assert!(blank_line_marked(&mut d));
+    d.app.undo();
+    assert!(blank_line_marked(&mut d), "the line is read again");
+    // With its mark in hand from before, nothing is read twice.
+    d.app.tap(Hit::AddPage);
+    d.wait(1.2);
+    d.app.undo();
+    d.wait(1.2);
+    assert!(d.app.take_reader_batch().is_none());
+    assert!(blank_line_marked(&mut d));
+}
+
+#[test]
+fn a_page_added_before_a_line_is_read_does_not_leave_it_unread() {
+    let mut d = Desk::new();
+    d.app.reader_available();
+    // An undone box holds the first number until a page change drops it, so
+    // the line is read once under each number.
+    d.app.tool = Tool::Question;
+    d.drag(Kind::Pen, [200.0, 400.0], [700.0, 550.0]);
+    d.app.undo();
+    d.app.tool = Tool::Pen;
+    d.drag(Kind::Pen, [220.0, 230.0], [380.0, 236.0]);
+    assert!(blank_line_marked(&mut d));
+    d.app.tap(Hit::AddPage);
+    assert!(blank_line_marked(&mut d));
+    d.app.undo();
+    // More writing takes the mark off, and the page comes before the reader.
+    d.app.tap(Hit::GoPage(0));
+    d.wait(1.0);
+    d.drag(Kind::Pen, [220.0, 330.0], [380.0, 336.0]);
+    d.app.undo();
+    d.app.tap(Hit::AddPage);
+    assert!(blank_line_marked(&mut d));
+}
+
 #[test]
 fn empty_note_ink_drawn_before_reader_is_ready_gets_checked() {
     let mut d = Desk::new();
