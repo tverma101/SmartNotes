@@ -117,8 +117,36 @@ fn symbol_code(ch: char) -> Option<u8> {
         '∅' => 0xc6,
         '∠' => 0xd0,
         '⊥' => 0x5e,
+        'Γ' => 0x47,
+        'Δ' => 0x44,
+        'Θ' => 0x51,
+        'Λ' => 0x4c,
+        'Ξ' => 0x58,
+        'Π' => 0x50,
+        'Σ' => 0x53,
+        'Φ' => 0x46,
+        'Ψ' => 0x59,
+        'Ω' => 0x57,
+        '∴' => 0x5c,
         _ => return None,
     })
+}
+
+/// A character's code in WinAnsi, the encoding of the PDF's own fonts.
+/// Between ASCII and Latin-1 it holds typographer's marks, in this order.
+fn winansi_code(ch: char) -> Option<u8> {
+    const MARKS: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    match ch {
+        ' '..='~' | '\u{a0}'..='\u{ff}' => Some(ch as u8),
+        '\u{80}'..='\u{9f}' => None,
+        _ => MARKS.chars().position(|m| m == ch).map(|at| 0x80 + at as u8),
+    }
+}
+
+/// Joiners, direction marks and emoji selectors: pasted text brings them
+/// along, and they have nothing to print.
+fn invisible(ch: char) -> bool {
+    matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
 }
 
 fn words(out: &mut String, s: &str) {
@@ -130,46 +158,73 @@ fn words(out: &mut String, s: &str) {
                 out.push(ch);
             }
             ' '..='~' => out.push(ch),
-            '\u{a0}'..='\u{ff}' => {
-                let _ = write!(out, "\\{:03o}", ch as u32);
-            }
-            '−' | '–' => out.push('-'),
-            '’' => out.push('\''),
+            '−' => out.push('-'),
             'π' => out.push_str("pi"),
-            _ => out.push('?'),
+            _ if ch.is_whitespace() => out.push(' '),
+            _ => match winansi_code(ch) {
+                Some(code) => {
+                    let _ = write!(out, "\\{code:03o}");
+                }
+                None => out.push('?'),
+            },
         }
     }
     out.push(')');
 }
 
-fn symbols(out: &mut String, s: &str) {
-    out.push('(');
-    for ch in s.chars() {
-        let _ = write!(out, "\\{:03o}", ch as u32);
+/// Splits one line into runs of one font, each as the font's resource name
+/// and the text as it is shown there. `glyphs` holds what [`embed_typed`]
+/// embedded for the characters the PDF's own fonts lack.
+fn segments<'a>(s: &str, face: Face, glyphs: &'a FaceGlyphs) -> Vec<(&'a str, String)> {
+    let plain = if face == Face::SemiBold { "F2" } else { "F1" };
+    let mut runs: Vec<(&str, String)> = Vec::new();
+    for ch in s.chars().filter(|ch| !invisible(*ch)) {
+        let font = match glyphs.get(&(face, ch)) {
+            _ if symbol_code(ch).is_some() => "F3",
+            Some((name, _)) => name,
+            None => plain,
+        };
+        match runs.last_mut() {
+            Some((last, run)) if *last == font => run.push(ch),
+            _ => runs.push((font, ch.to_string())),
+        }
     }
-    out.push(')');
+    for (font, run) in &mut runs {
+        let mut shown = String::new();
+        if *font == plain {
+            words(&mut shown, run);
+        } else if *font == "F3" {
+            let codes: String = run.chars().filter_map(symbol_code).map(|code| format!("\\{code:03o}")).collect();
+            let _ = write!(shown, "({codes})");
+        } else {
+            let codes: String = run.chars().map(|ch| format!("{:04X}", glyphs[&(face, ch)].1)).collect();
+            let _ = write!(shown, "<{codes}>");
+        }
+        *run = shown;
+    }
+    runs
 }
 
-/// Splits one line into Symbol-font and ordinary runs.
-fn segments(s: &str) -> Vec<(bool, String)> {
-    let mut out = Vec::new();
-    let mut run = String::new();
-    let mut symbol = false;
-    let mut started = false;
-    for ch in s.chars() {
-        let code = symbol_code(ch);
-        let here = code.is_some();
-        if started && here != symbol && !run.is_empty() {
-            out.push((symbol, std::mem::take(&mut run)));
+/// Embeds the app's text faces for the typed characters the PDF's own fonts
+/// lack, such as Cyrillic or `x⁴`, and returns them as font resources. A note
+/// without any embeds nothing.
+fn embed_typed(p: &mut Pdf, n: &Note, text: &Text) -> (String, FaceGlyphs) {
+    let (mut fonts, mut glyphs) = (String::new(), FaceGlyphs::new());
+    for (face, name) in [(Face::Regular, "F4"), (Face::SemiBold, "F5")] {
+        let lacks = |ch: &char| symbol_code(*ch).is_none() && winansi_code(*ch).is_none() && text.has_glyph(face, *ch);
+        let typed = n.live_items().filter_map(|item| match &item.body {
+            Body::Words { text, look, .. } if set::face(look) == face => Some(text),
+            _ => None,
+        });
+        let chars: BTreeSet<char> = typed.flat_map(|text| text.chars()).filter(lacks).collect();
+        if chars.is_empty() {
+            continue;
         }
-        symbol = here;
-        started = true;
-        run.push(code.map_or(ch, char::from));
+        let (obj, map) = embed_face(p, text, face, name, &chars);
+        let _ = write!(fonts, "/{name} {obj} 0 R");
+        glyphs.extend(map);
     }
-    if !run.is_empty() {
-        out.push((symbol, run));
-    }
-    out
+    (fonts, glyphs)
 }
 
 fn rules(out: &mut String, t: Template, paper: Rgba) {
@@ -213,6 +268,8 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
     p.add(if dark(TINTS[n.tint as usize % TINTS.len()]) { "<</BM/Lighten/CA 0.4>>" } else { "<</BM/Multiply>>" }, None);
     // F3 carries radical, comparison and Greek glyphs that WinAnsi lacks.
     p.add("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", None);
+
+    let (typed_fonts, typed_glyphs) = embed_typed(&mut p, n, text);
 
     let mut images: Vec<(Id, usize)> = Vec::new();
     let mut image = |p: &mut Pdf, id: Id| -> io::Result<usize> {
@@ -258,15 +315,12 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         for s in ink_last(false).chain(ink_last(true)).filter(|s| here(&s.bounds)) {
             match &s.body {
                 Body::Words { text: t, size, color, look, ticks } => {
-                    let font = if look.bold { "F2" } else { "F1" };
+                    let face = set::face(look);
                     let c = seen(*color, paper);
-                    let say = |out: &mut String, font: &str, x: f32, y: f32, c: Rgba, s: &str| {
+                    let say = |out: &mut String, face: Face, x: f32, y: f32, c: Rgba, s: &str| {
                         let _ = write!(out, "{} rg BT 1 0 0 -1 {x:.2} {y:.2} Tm ", rgb_of(c));
-                        for (symbol, run) in segments(s) {
-                            let font = if symbol { "F3" } else { font };
-                            let _ = write!(out, "/{font} {:.2} Tf ", size * 0.96);
-                            if symbol { symbols(out, &run); } else { words(out, &run); }
-                            out.push_str(" Tj ");
+                        for (font, run) in segments(s, face, &typed_glyphs) {
+                            let _ = write!(out, "/{font} {:.2} Tf {run} Tj ", size * 0.96);
                         }
                         out.push_str("ET\n");
                     };
@@ -284,7 +338,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                                 let (x, y) = (left + size * 0.6, y + size * 0.66);
                                 let _ = writeln!(out, "{} RG {:.2} w {x:.2} {y:.2} m {:.2} {y:.2} l S", rgb_of(c), size * 0.26, x + 0.01);
                             }
-                            Mark::Number(n) => say(&mut out, font, left + size * 0.1, y + size, c, &format!("{n}.")),
+                            Mark::Number(n) => say(&mut out, face, left + size * 0.1, y + size, c, &format!("{n}.")),
                             Mark::Check(on) => {
                                 ticked = on;
                                 let (b, d) = (left + size * 0.08, size * 0.86);
@@ -295,7 +349,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                             }
                         }
                         let c = if ticked { mix(c, paper, 0.5) } else { c };
-                        say(&mut out, font, x, y + size, c, &r.text);
+                        say(&mut out, face, x, y + size, c, &r.text);
                         for (on, at) in [(look.under, 1.12), (look.strike || ticked, 0.68)] {
                             if on && r.w > 0.0 {
                                 let y = y + size * at;
@@ -303,7 +357,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
                             }
                         }
                         if let Some(sum) = &r.sum {
-                            say(&mut out, "F2", x + r.w + size * 0.3, y + size, OK, sum);
+                            say(&mut out, Face::SemiBold, x + r.w + size * 0.3, y + size, OK, sum);
                         }
                     }
                 }
@@ -350,7 +404,7 @@ pub fn pdf(n: &Note, text: &Text, sums: bool, dir: &Path) -> io::Result<Vec<u8>>
         }
         pages.push(p.add(
             &format!(
-                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>",
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 {:.2}]/Contents {content} 0 R/Resources<</Font<</F1 3 0 R/F2 4 0 R/F3 6 0 R{typed_fonts}>>/ExtGState<</M 5 0 R>>/XObject<<{x}>>>>>>",
                 PAGE_H * K
             ),
             None,
@@ -731,6 +785,36 @@ mod tests {
         }
         assert!(content.contains("/F3"), "symbol font is not selected: {content}");
         assert!(!content.contains('?'), "a math glyph became a question mark: {content}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Typed characters the screen shows are in the PDF too, never as `?`:
+    /// marks WinAnsi has in the PDF's own font, the rest in the app's face.
+    /// Only a note that needs that face carries it.
+    #[test]
+    fn typed_characters_survive_the_export() {
+        let dir = folder("typed-characters");
+        let t = Text::default();
+        let of = |typed: &str| pdf(&note_with(typed), &t, false, &dir).unwrap();
+        let fonts = |bytes: &[u8]| String::from_utf8_lossy(bytes).matches("/FontFile2").count();
+
+        let marks = of("a — “b” … €5 • c’s –\t™ Ω Δ ∴");
+        let content = text(&marks);
+        assert!(content.contains("(a \\227 \\223b\\224 \\205 \\2005 \\225 c\\222s \\226 \\231 ) Tj"), "{content}");
+        assert!(content.contains("(\\127) Tj") && content.contains("(\\104) Tj") && content.contains("(\\134) Tj"), "{content}");
+        assert!(!content.contains('?'), "{content}");
+        assert_eq!((fonts(&marks), fonts(&of("2x + 6 = 14, naïve"))), (0, 0), "nothing is embedded for these");
+        let pasted = text(&of("\u{feff}2x\u{200b} + 6\u{200d} = 14\u{fe0f} ☃"));
+        assert!(pasted.contains("(2x + 6 = 14 ?) Tj"), "nothing stands for what can't be seen: {pasted}");
+
+        let cyrillic = of("Привет, x⁴");
+        let content = text(&cyrillic);
+        assert_eq!(fonts(&cyrillic), 1, "one face, once");
+        let gid = |ch: char| format!("{:04X}", t.glyph_index(Face::Regular, ch));
+        let word: String = "Привет".chars().map(gid).collect();
+        assert!(content.contains(&format!("<{word}> Tj")), "{content}");
+        assert!(content.contains(&format!("<{}> <2074>", gid('⁴'))), "the text can be copied out: {content}");
+        assert!(content.contains("(, x) Tj"), "plain characters keep the PDF's own font: {content}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
