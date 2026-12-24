@@ -2836,6 +2836,9 @@ impl App {
             self.forget_touches();
             self.dirty = true;
         }
+        if p.phase == Phase::Down && !finger {
+            self.forget_palm(p.id);
+        }
         if self.aid_pointer(p) {
             return;
         }
@@ -3034,8 +3037,13 @@ impl App {
         if (p.x - x).hypot(p.y - y) > self.tap_slop(h, p.kind) {
             return true;
         }
-        // On print, only a dot beside handwriting is more of that writing.
-        if !self.hits.iter().any(|(a, h)| matches!(h, Hit::LiveStep(..)) && a.has(x, y)) {
+        // On print, only a dot beside handwriting is more of that writing. A
+        // typeset line hides its ink, so there is none to add to.
+        let line = self.hits.iter().rev().find_map(|(a, h)| match h {
+            Hit::LiveStep(q, l) if a.has(x, y) => Some((*q, *l)),
+            _ => None,
+        });
+        if line.is_none_or(|(q, l)| self.shows_typeset(q, l)) {
             return false;
         }
         if self.tool_of(p.kind) == Tool::Eraser {
@@ -3060,6 +3068,10 @@ impl App {
     fn write_press(&mut self) {
         let path = std::mem::take(&mut self.pressed_path);
         let Some(start) = path.first() else { return };
+        // A palm never takes the page from the pen.
+        if start.kind == Kind::Finger && self.live.as_ref().is_some_and(|l| l.0 >= 0 && l.0 != start.id) {
+            return;
+        }
         self.begin(start);
         if self.live.as_ref().is_some_and(|l| l.0 == start.id) {
             self.dock.low = self.under_dock(start.x, start.y);
@@ -3068,6 +3080,29 @@ impl App {
             }
             path[1..].iter().for_each(|p| self.extend(p));
         }
+    }
+
+    /// The pen landed. A palm already resting on the page, on a row or a tip,
+    /// asked for nothing: drifting or lifting, it no longer taps, holds,
+    /// scrolls or writes. A finger on a button still presses it.
+    fn forget_palm(&mut self, pen: i32) {
+        let on_button = self.pressed.is_some_and(|(id, h, ..)| {
+            id != pen && !matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::LiveTipGhost(..) | Hit::LiveTipCard(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..))
+        });
+        if self.note().is_none() || on_button {
+            return;
+        }
+        self.dirty |= self.pressed.is_some() || self.tip_drag.is_some();
+        self.forget_touches();
+        self.tip_drag = None;
+        self.tip_pull = 0.0;
+    }
+
+    /// Whether the pen, not a finger, is on the page: drawing, or about to.
+    fn pen_writes(&self) -> bool {
+        let finger = |id: i32| self.touches.down.iter().any(|d| d.0 == id);
+        self.live.as_ref().is_some_and(|l| l.0 >= 0 && !finger(l.0))
+            || self.pressed.is_some_and(|(_, h, ..)| self.pressed_path.first().is_some_and(|p| p.kind != Kind::Finger && self.press_may_write(h, p.kind)))
     }
 
     /// The pointer drawing on the page came off it.
@@ -3083,7 +3118,7 @@ impl App {
     fn down(&mut self, p: &Pointer) {
         let finger = p.kind == Kind::Finger;
         // A palm resting beside the pen is not a gesture.
-        if finger && (self.live.as_ref().is_some_and(|l| l.0 >= 0) && !self.shelf.kit.finger || self.now - self.last_pen < 0.35) {
+        if finger && (self.live.as_ref().is_some_and(|l| l.0 >= 0) && !self.shelf.kit.finger || self.pen_writes() || self.now - self.last_pen < 0.35) {
             return;
         }
         self.player = None;
@@ -7757,6 +7792,15 @@ impl App {
             }
         }
         lay
+    }
+
+    /// Whether one line is on screen typeset, with its ink hidden.
+    fn shows_typeset(&self, q: usize, l: usize) -> bool {
+        let Screen::Note(i) = self.screen else { return false };
+        self.notes[i].formatted(q)
+            && self.line_transcript(i, q, l).is_some_and(|text| {
+                self.typeset_cache.get(&(self.notes[i].id, q, l)).is_some_and(|(held, lay)| *held == text && lay.is_some())
+            })
     }
 
     /// Mark one cache entry most recently used.
