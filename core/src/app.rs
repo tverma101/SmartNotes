@@ -1731,8 +1731,12 @@ impl App {
 
     /// The window's size. It comes again, often unchanged, each time the app
     /// returns to view, so the note keeps its place: the same writing stays
-    /// at the top, as large against the window's width as it was.
+    /// at the top, as large against the window's width as it was. A window
+    /// with no size, as while it is minimised, has no place to keep.
     pub fn resize(&mut self, w: f32, h: f32, density: f32) {
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
         if (w >= ROOMY) != (self.w >= ROOMY) {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
@@ -2771,8 +2775,9 @@ impl App {
         let head = self.head();
         (self.full, self.panel, self.menu) = (on, false, None);
         self.chrome.go(1.0, self.now, 0.2);
-        // What was just under the header stays at the top, not behind it.
-        if self.note().is_some() {
+        // What was just under the header stays at the top, not behind it. A
+        // stroke being drawn keeps the page still under the pen.
+        if self.note().is_some() && self.live.as_ref().is_none_or(|l| l.0 < 0) {
             self.end_travel();
             self.camera.y += self.head() - head;
             self.settle_view();

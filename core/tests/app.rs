@@ -15675,7 +15675,28 @@ fn a_note_keeps_its_place_when_the_window_changes() {
         assert!((back[0] - was[0]).abs() < 0.5 && (back[1] - was[1]).abs() < 0.5, "{back:?} not {was:?}");
         assert!((d.app.scene.camera.zoom - c.zoom).abs() < 0.001);
     }
+    // Minimised, it has no size for a while.
+    d.app.resize(0.0, 0.0, 2.0);
+    d.wait(0.1);
+    d.app.resize(1200.0, 750.0, 2.0);
+    d.wait(0.1);
+    assert_eq!(top(&d), was);
     assert!(d.app.wake().is_none());
+}
+
+#[test]
+fn full_screen_never_moves_the_page_under_a_stroke() {
+    let mut d = Desk::new();
+    d.send(1, Kind::Pen, Phase::Down, 400.0, 400.0);
+    for i in 1..=20 {
+        if i == 10 {
+            d.app.toggle_full();
+        }
+        d.send(1, Kind::Pen, Phase::Move, 400.0 + i as f32 * 10.0, 400.0);
+        d.app.frame(d.t);
+    }
+    d.send(1, Kind::Pen, Phase::Up, 600.0, 400.0);
+    assert!(d.app.note().unwrap().items()[0].bounds.h < 10.0, "a level stroke is level");
 }
 
 #[test]
