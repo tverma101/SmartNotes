@@ -14,6 +14,7 @@ import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -24,6 +25,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
@@ -37,6 +39,8 @@ final class Files {
     /** The room one file takes at least, however small. */
     private static final int BLOCK = 4096;
     private static final Object RESTORE_LOCK = new Object();
+    /** Whether a restore has begun since the app started, and so owns its folder. */
+    private static boolean restored;
 
     private static final class NoRoom extends IOException {}
 
@@ -251,9 +255,9 @@ final class Files {
         File[] all = c.getFilesDir().listFiles((d, n) -> KEPT.matcher(n).matches());
         try (OutputStream out = c.getContentResolver().openOutputStream(to, "wt"); ZipOutputStream z = new ZipOutputStream(out)) {
             if (all != null) {
-                // The writing goes first: a backup cut off on its way
-                // elsewhere then loses pictures or sound before any note.
-                Arrays.sort(all, Comparator.comparing(f -> f.getName().startsWith("asset-") || f.getName().startsWith("clip-")));
+                // The folders go first, then the writing: a backup cut off on
+                // its way elsewhere then loses pictures or sound before those.
+                Arrays.sort(all, Comparator.comparingInt((File f) -> f.getName().endsWith(".json") ? 0 : f.getName().endsWith(".bin") ? 1 : 2));
                 for (File f : all) {
                     z.putNextEntry(new ZipEntry(f.getName()));
                     java.nio.file.Files.copy(f.toPath(), z);
@@ -270,6 +274,7 @@ final class Files {
     /** Unpacks a backup into a clean "restore" dir. A damaged one gives what could be read. */
     static void restore(Context c, Uri from) {
         synchronized (RESTORE_LOCK) {
+            restored = true;
             File into = new File(c.getFilesDir(), "restore");
             ReaderDownload.deleteTree(into);
             boolean whole;
@@ -291,9 +296,19 @@ final class Files {
         }
     }
 
+    /** Deletes what a restore cut short by the app closing left behind. Rust
+     *  still reads the folder after a restore here, so then it stays. */
+    static void sweepRestore(Context c) {
+        synchronized (RESTORE_LOCK) {
+            if (!restored) ReaderDownload.deleteTree(new File(c.getFilesDir(), "restore"));
+        }
+    }
+
     /** Unpacks a backup's own files, in at most this many bytes. False if it
-     *  breaks off or is damaged part way; the files before that are kept. */
-    private static boolean unpack(InputStream in, File into, long room) throws NoRoom {
+     *  breaks off or is damaged part way; the files before that are kept. A
+     *  backup that can't be read to its end just now, such as one in the
+     *  cloud, is not damaged: that throws, and trying again gets all of it. */
+    private static boolean unpack(InputStream in, File into, long room) throws IOException {
         byte[] buf = new byte[1 << 16];
         File dst = null;
         try (ZipInputStream z = new ZipInputStream(in)) {
@@ -314,9 +329,7 @@ final class Files {
                 dst = null;
             }
             return true;
-        } catch (NoRoom e) {
-            throw e;
-        } catch (IOException | RuntimeException e) {
+        } catch (EOFException | ZipException | RuntimeException e) {
             if (dst != null) dst.delete();
             return false;
         }

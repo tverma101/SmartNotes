@@ -124,6 +124,8 @@ public final class Main extends Activity {
         if (!listening) {
             listening = true;
             new Thread(Main::listen, "asks").start();
+            android.content.Context app = getApplicationContext();
+            new Thread(() -> Files.sweepRestore(app), "files").start();
         }
         provisionReader();
         if (saved == null) handOver(getIntent());
