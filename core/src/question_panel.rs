@@ -22,8 +22,9 @@ const MIN_EM: f32 = 12.0;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QPanel {
     pub q: usize,
-    /// The writer asked to see the corrected step past the hint.
-    pub shown: bool,
+    /// The corrected step the writer asked to see past the hint. The next
+    /// mistake has another one, and waits behind the button again.
+    pub shown: Option<String>,
     /// Scroll of the content, in points.
     pub y: f32,
 }
@@ -68,7 +69,8 @@ impl App {
     pub(crate) fn open_question_panel(&mut self, q: usize) {
         let alive = self.note().is_some_and(|n| n.questions.get(q).is_some_and(|x| x.alive));
         if alive {
-            self.qpanel = Some(QPanel { q, shown: false, y: 0.0 });
+            self.qpanel = Some(QPanel { q, shown: None, y: 0.0 });
+            self.panel = false;
             self.dirty = true;
         }
     }
@@ -77,6 +79,22 @@ impl App {
     pub(crate) fn close_question_panel(&mut self) {
         if self.qpanel.take().is_some() {
             self.qpanel_rect = rect(0.0, 0.0, 0.0, 0.0);
+            self.dirty = true;
+        }
+    }
+
+    /// The first wrong line of the question the panel shows.
+    fn panel_mistake(&self, i: usize, q: usize) -> Option<usize> {
+        self.notes[i].line_states().get(&q)?.iter().position(|st| matches!(st, LineState::Wrong { .. }))
+    }
+
+    /// Shows the corrected step behind the panel's button.
+    pub(crate) fn show_corrected_step(&mut self) {
+        let (Screen::Note(i), Some(q)) = (self.screen, self.shown_question_panel()) else { return };
+        let Some(l) = self.panel_mistake(i, q) else { return };
+        let step = self.cached_feedback(i, q, l).ghost_text.clone();
+        if let Some(p) = &mut self.qpanel {
+            p.shown = step;
             self.dirty = true;
         }
     }
@@ -127,8 +145,7 @@ impl App {
         let printed = if question.script.is_none() { note.premise_text(q).map(|s| s.trim().to_string()) } else { None };
         let texts = note.line_texts.get(&q).cloned().unwrap_or_default();
         let last = texts.iter().rev().find(|t| !t.trim().is_empty()).cloned();
-        let wrong = note.line_states().get(&q).and_then(|s| s.iter().position(|st| matches!(st, LineState::Wrong { .. })));
-        let feedback = wrong.map(|l| self.live_feedback(i, q, l));
+        let feedback = self.panel_mistake(i, q).map(|l| self.cached_feedback(i, q, l).clone());
 
         let room = QUESTION_PANEL_W.min(self.w - 16.0) - 2.0 * PAD;
         let t = &self.scene.text;
@@ -145,9 +162,9 @@ impl App {
             rows.push(Row::Label("Hint"));
             rows.extend(words(&fb.message, t, room, 16.0));
             let behind = fb.ghost_text.as_deref().filter(|g| !g.trim().is_empty());
-            match (behind, panel.shown) {
-                (Some(_), false) => rows.push(Row::Show),
-                (Some(step), true) => {
+            match behind {
+                Some(step) if panel.shown.as_deref() != Some(step) => rows.push(Row::Show),
+                Some(step) => {
                     rows.push(Row::Label("Corrected step"));
                     rows.extend(maths(step, t, room, 22.0));
                     if let Some(answer) = fb.final_answer.as_deref().filter(|a| !a.trim().is_empty() && a.trim() != step.trim()) {
@@ -155,7 +172,7 @@ impl App {
                         rows.extend(maths(answer, t, room, 22.0));
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
         if rows.is_empty() {
