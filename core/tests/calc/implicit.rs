@@ -212,6 +212,65 @@ fn a_rate_through_another_letter() {
 }
 
 #[test]
+fn a_curve_under_finished_work_is_the_next_exercise() {
+    for page in [
+        ["y = x^2 + 1", "dy/dx = 2x", "x = 2t", "y = 5t^2", "dy/dx = 5t"],
+        ["y = x^2 + 1", "y' = 2x", "x = 2t", "y = 5t^2", "dy/dx = 5t"],
+        ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 2t", "dA/dt = 8pi t", "dA/dt = 8pi t"],
+    ] {
+        let got = states(&page);
+        assert!(!got.iter().any(wrong), "{page:?}: {got:?}");
+    }
+    assert_wrong_at(&["y = x^2 + 1", "dy/dx = 3x", "x = 2t"], 1);
+    let got = states(&["x = 2t", "y = t^2", "dy/dx = t", "dy/dx = 5x"]);
+    assert!(!proved(&got[3]) && !wrong(&got[3]), "{got:?}");
+    let got = states(&["y = u^3", "u = x^2+1", "dy/dx = 3u^2*2x", "V = pi r^3", "dV/dt = 3pi r^2 dr/dt", "dy/dx = 6x"]);
+    assert!(proved(&got[2]) && proved(&got[4]) && !wrong(&got[5]), "{got:?}");
+    // Numbers under the next relation are its own.
+    let curve = ["x = t^2 + 3t", "y = t^3 + 1", "dy/dx = 3t^2/(2t+3)", "t = 1", "dy/dx = 3/5"];
+    let next = ["z^2 = x^2 + y^2", "2z dz/dt = 2x dx/dt + 2y dy/dt", "x = 3", "y = 4", "dx/dt = 1", "dy/dt = 2", "z = 5", "dz/dt = 11/5"];
+    assert_true(&[&curve[..], &next[..]].concat());
+    // A letter given anew under finished work does not clash with the old one.
+    let got = states(&["y = u^2", "u = x^2+3", "dy/dx = 2u*2x", "y = u^3", "u = x^2+1", "dy/dx = 3u^2*2x"]);
+    assert!(proved(&got[2]) && !got.iter().any(wrong), "{got:?}");
+    let got = states(&["A = pi r^2", "r = 2t", "dA/dt = 8pi t", "A = pi r^2", "r = 3t", "dA/dt = 18pi t"]);
+    assert!(proved(&got[2]) && !got.iter().any(wrong), "{got:?}");
+    for page in [["y = t^2", "x = 2t", "dy/dx = 2t/2", "y = ln(u)"], ["y = e^u", "u = 5x+1", "dy/dx = e^u*5", "y = ln(u)"]] {
+        let got = states(&page);
+        assert!(!wrong(&got[3]), "{got:?}");
+    }
+    let got = states(&["u = x^2+2", "y = u^4", "dy/dx = 4u^3*2x", "y = u^5", "u = 4x+5", "dy/dx = 5u^4*4", "dy/dx = 4x", "dy = 4x dx"]);
+    assert!(!got.iter().any(wrong), "{got:?}");
+    assert_wrong_at(&["A = pi r^2", "dA/dt = 2pi r dr/dt", "dA = 2pi r dt"], 2);
+    let got = states(&["y = t^2", "x = 2t", "dy/dx = t", "y = x^4 + 3", "dy/dx = 4x^3", "y = u^3", "u = x^2+5", "dy/dx = 3u^2*2x", "dy/dx = 3(x^2+5)^2*2x"]);
+    assert!(!got.iter().any(wrong), "{got:?}");
+    let got = states(&["y = sin(u)", "u = 2x+1", "dy/dx = cos(u)*2", "V = x^3", "x = 2t", "dV/dt = 3x^2*2", "dy/dx = 4x"]);
+    assert!(proved(&got[2]) && proved(&got[5]) && !wrong(&got[6]), "{got:?}");
+    for work in [&["y = e^u", "u = 5x+1", "dy/dx = e^u*5"][..], &["A = pi r^2", "r = 4t", "dA/dt = 32pi t"]] {
+        let got = states(&[work, &["dy/dx = 3y", "dy/y = 3dx", "ln(y) = 3x + C"]].concat());
+        assert!(proved(&got[2]) && !wrong(&got[4]) && !wrong(&got[5]), "{got:?}");
+    }
+    let page = ["A = pi r^2", "r = 3t", "dA/dt = 18pi t", "A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 8", "dr/dt = 4", "t = 2", "dA/dt = 64pi"];
+    assert!(!states(&page).iter().any(wrong), "{:?}", states(&page));
+    assert_wrong_at(&["A = pi r^2", "r = 3t", "dA/dt = 18pi t", "r = 6", "t = 3"], 4);
+    let page = ["A = pi r^2", "r = 4t", "dA/dt = 32pi t", "A = pi r^2", "r = 2t", "A = pi(2t)^2", "A = 4pi t^2"];
+    assert!(!states(&page).iter().any(wrong), "{:?}", states(&page));
+    // The last rate still speaks of the relation it was found from.
+    let rates = ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 9", "dr/dt = 4"];
+    assert_true(&[&rates[..], &["dA/dt = 72pi", "x^2 + y^2 = 16", "2x + 2y dy/dx = 0"]].concat());
+    assert_wrong_at(&[&rates[..], &["dA/dt = 71pi", "x^2 + y^2 = 16", "2x + 2y dy/dx = 0"]].concat(), 4);
+    // Before anything is differentiated `r = 2t` still belongs to `A`.
+    assert_wrong_at(&["A = pi r^2", "r = 2t", "dA/dt = 4pi t"], 2);
+}
+
+#[test]
+fn a_time_beside_the_numbers_changes_nothing() {
+    let page = |last| ["A = pi r^2", "dA/dt = 2pi r dr/dt", "r = 8", "dr/dt = 5", "t = 2", last];
+    assert_true(&page("dA/dt = 80pi"));
+    assert_wrong_at(&page("dA/dt = 60pi"), 5);
+}
+
+#[test]
 fn a_number_and_a_probability_have_no_rate_to_take() {
     for page in [&["f(x) = sqrt(x)", "x = 4", "dx = 0.1"][..], &["x = 4", "dx/dt = 3"], &["P(A and B) = 0.15", "P(A') = 0.7"]] {
         assert!(!states(page).iter().any(wrong), "{page:?}");

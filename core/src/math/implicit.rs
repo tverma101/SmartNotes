@@ -4462,8 +4462,21 @@ impl ImplicitScope {
                 _ => ImplicitLine::Premise,
             };
         }
+        let finished = (e.relation + 1..at).any(|k| self.is_differentiated_at(k));
+        let working = self.working(at);
         if differentiated {
+            // `y = ln(u)` below finished work on `y = e^u` is the next curve,
+            // and not its logarithm taken wrongly. What is under a next curve
+            // is that one's.
+            let curve = |rel: &Relation| matches!((&rel.lhs, &e.rel.lhs), (Ast::Var(now), Ast::Var(before)) if now == before && rel.vars.len() > 1);
+            let of = self.speaks.get(&at).copied().unwrap_or(e.relation);
+            let above = |k: usize| self.working(k).as_ref().is_some_and(curve) && (e.relation + 1..k).any(|k| self.is_differentiated_at(k));
+            // So is `y' = 10x - 6` what `y'' = 10` leads to.
+            let named = |k: usize, order: &str| self.claims[k].first().and_then(|claim| claim.split_once('=')?.0.trim().strip_suffix(order)?.chars().next());
+            let second = |k: usize| named(k, "''").is_some_and(|name| named(at, "'") == Some(name));
+            let next = || finished && (working.as_ref().is_some_and(curve) || (of + 1..at).any(|k| above(k) || second(k)));
             return match self.derivation(e, at, previous, known, held) {
+                Some(Ok(verdict)) if matches!(verdict.kind, ImplicitVerdictKind::Wrong(_)) && (next() || self.of_another(e, at, held)) => ImplicitLine::Unsupported(StepError::UnsupportedImplicit),
                 Some(Ok(verdict)) => ImplicitLine::Verdict(verdict),
                 Some(Err(error)) => ImplicitLine::Unsupported(error),
                 None => ImplicitLine::NotMine,
@@ -4489,10 +4502,10 @@ impl ImplicitScope {
         if at < e.relation {
             return ImplicitLine::Premise;
         }
-        let working = self.working(at);
         // `r = 2t` under `A = pi r^2`: a letter given by one the page has not
-        // used yet, so nothing above can speak against it.
-        if working.as_ref().is_some_and(|rel| {
+        // used yet, so nothing above can speak against it. Once the relation
+        // is differentiated it may be the next exercise's instead.
+        if !finished && working.as_ref().is_some_and(|rel| {
             let new = |v: &char| !(0..at).any(|k| self.working(k).is_some_and(|above| above.vars.contains(v)));
             matches!(rel.lhs, Ast::Var(letter) if rel.vars.len() > 1 && rel.vars.iter().all(|v| *v == letter || new(v)))
         }) {
@@ -4503,6 +4516,25 @@ impl ImplicitScope {
         } else {
             ImplicitLine::NotMine
         }
+    }
+
+    /// Whether line `at` speaks of something the relation does not: `dy/dx =
+    /// 3y` below `A = pi r^2` shares no letter with it, and `dy/y = 3dx` ties
+    /// `y` to another one below a rate that `y = u^4` could not give.
+    fn of_another(&self, e: &Exercise, at: usize, held: &[usize]) -> bool {
+        let left_open = (e.relation + 1..at).rev().find(|k| self.is_differentiated_at(*k)).is_some_and(|k| !held.contains(&k));
+        self.claims.get(at).into_iter().flatten().any(|claim| {
+            let words: Vec<&str> = claim.split(|c: char| !is_letter(c)).filter(|word| !matches!(*word, "" | "e" | "pi" | "ln" | "sin" | "cos" | "sqrt")).collect();
+            let named = words.iter().map(|word| match word.strip_prefix('d').unwrap_or(word).chars().collect::<Vec<_>>()[..] {
+                [letter] => Some(letter),
+                _ => None,
+            });
+            // Another word, such as `xy`, may name any.
+            let Some(named) = named.collect::<Option<Vec<char>>>() else { return false };
+            let own = |letter: &char| e.rel.vars.contains(letter);
+            let tied = left_open && !claim.contains("/d") && (claim.contains("ln") || words.iter().any(|word| word.len() == 2));
+            !named.iter().any(own) || tied && !named.iter().all(own)
+        })
     }
 
     /// Solving beside the derivation: `y^2 = 16`, then `y = 4 or y = -4`.
@@ -4605,6 +4637,12 @@ impl ImplicitScope {
         if !no_letters(&here) || at < e.relation || rounded(claim) || !bounds::value_not_zero(&here) {
             return None;
         }
+        // `r = 3t` is no longer said once the relation is given again under
+        // finished work.
+        let again = |k: usize| self.working(k).is_some_and(|rel| (&rel.lhs, &rel.rhs) == (&e.rel.lhs, &e.rel.rhs));
+        if (from + 1..at).any(|k| again(k) && (from + 1..k).any(|k| self.is_differentiated_at(k))) {
+            return None;
+        }
         let put = |side: &Ast| subst_ratfun(&to_rat(side).ok()?, &at_numbers).ok().map(|v| render_ratfun(&v));
         let evidence = ImplicitEvidence {
             at: Vec::new(),
@@ -4656,10 +4694,12 @@ impl ImplicitScope {
             for chosen in 0u32..1 << usable.len() {
                 let mut value = base.clone();
                 let mut used = vec![from];
+                let mut put_in = false;
                 for (i, (letter, v, line)) in usable.iter().enumerate() {
                     if chosen & (1 << i) == 0 {
                         continue;
                     }
+                    put_in |= [&value.num, &value.den].iter().any(|p| p.degree_in(&Atom::Var(*letter)) > 0);
                     let map = BTreeMap::from([(*letter, v.clone())]);
                     let Ok(next) = subst_ratfun(&value, &map) else { break };
                     value = next;
@@ -4673,8 +4713,9 @@ impl ImplicitScope {
                     return Some(ImplicitVerdict { kind: ImplicitVerdictKind::Right, used, determined: false });
                 }
                 // Both give the same letter by a formula in the same other
-                // letters, so only one of them can be right.
-                if clash.is_none() && chosen != 0 {
+                // letters, so only one of them can be right. With nothing put
+                // in, or under finished rates, it is stated anew instead.
+                if clash.is_none() && put_in && !(used.iter().min().unwrap() + 1..at).any(|k| self.is_differentiated_at(k)) {
                     clash = formula_clash(&target, &value, &source).map(|evidence| ImplicitVerdict {
                         kind: ImplicitVerdictKind::Wrong(Box::new(evidence)),
                         used,
@@ -4689,8 +4730,9 @@ impl ImplicitScope {
     /// `dy/dx` where the page gives `x` and `y` by another letter (`x = t^2`,
     /// `y = t^3`), or `y` by a letter that `x` gives (`y = u^5`,
     /// `u = x^2 + 1`). Both are written in the one letter they come down to.
-    /// `held` are the lines above that stand, of this exercise or another.
-    fn through_a_letter(&self, rel: &Relation, claim: &str, at: usize, known: &[usize], held: &[usize]) -> Option<Result<ImplicitVerdict, StepError>> {
+    /// `held` are the lines above that stand, of this exercise or another, and
+    /// `under` is the nearest relation above, with its line.
+    fn through_a_letter(&self, (relation, under): (usize, &Relation), rel: &Relation, claim: &str, at: usize, known: &[usize], held: &[usize]) -> Option<Result<ImplicitVerdict, StepError>> {
         let (left, right) = split_exact_equality(claim)?;
         let Ast::Deriv { dep, ind } = parse_ast(left).ok()? else { return None };
         let value = parse_ast(right).ok()?;
@@ -4703,21 +4745,64 @@ impl ImplicitScope {
         if inds.iter().all(|i| *i == ind) && (ast_contains_atom(&value) || own(&ind) && letters.iter().all(own)) {
             return None;
         }
-        // The nearest formula for each letter.
+        // The nearest formula for each letter, and the letters whose nearest
+        // one does not stand: an older one may belong to work now finished.
         let mut formulas: BTreeMap<char, (Ast, usize)> = BTreeMap::new();
+        let mut open: BTreeSet<char> = BTreeSet::new();
+        // `r = 8` under this exercise's relation is nearer than what `r` was
+        // in the work before.
+        let mut given: BTreeSet<char> = BTreeSet::new();
         let mut page: Vec<char> = Vec::new();
-        for k in held.iter().rev().copied().filter(|k| *k < at) {
-            let Some(rel) = self.working(k) else { continue };
-            if let (Ast::Var(letter), true) = (&rel.lhs, rel.vars.len() > 1) {
-                formulas.entry(*letter).or_insert((rel.rhs, k));
+        for k in (0..at).rev() {
+            let Some(line) = self.working(k) else { continue };
+            let stands = held.contains(&k);
+            if let Ast::Var(letter) = line.lhs {
+                if line.vars.len() == 1 && k > relation && under.vars.contains(&letter) {
+                    given.insert(letter);
+                } else if line.vars.len() > 1 && !(k < relation && given.contains(&letter)) {
+                    if stands && !open.contains(&letter) {
+                        formulas.entry(letter).or_insert((line.rhs, k));
+                    } else if !stands && !formulas.contains_key(&letter) {
+                        open.insert(letter);
+                    }
+                }
             }
-            page.extend(rel.vars);
+            if stands {
+                page.extend(line.vars);
+            }
         }
         let grey = Some(Err(StepError::UnsupportedImplicit));
+        // The letters the claim comes down to, as far as `ind`, or to the end.
+        let reached = |ind: Option<char>| {
+            let mut reached = [&[dep], &letters[..]].concat();
+            reached.extend(inds.iter());
+            let mut next = 0;
+            while let Some(letter) = reached.get(next).copied() {
+                next += 1;
+                if let Some((by, _)) = formulas.get(&letter).filter(|_| ind != Some(letter)) {
+                    collect_vars(by, &mut reached);
+                }
+            }
+            reached
+        };
+        // `dy/dx = 6x` below other rates, of `V` say, is the next question.
+        let whole = reached(None);
+        if formulas.get(&dep).is_some_and(|(_, k)| *k < relation) && ind != dep && !whole.iter().any(|v| *v != ind && under.vars.contains(v)) {
+            return grey;
+        }
+        // Nor is anything settled by one of those open letters, unless the
+        // claim comes down to `ind` without it.
+        let direct = reached(Some(ind)).iter().all(|v| *v == ind || formulas.contains_key(v) && !open.contains(v));
+        if !direct && whole.iter().chain([&ind]).any(|v| open.contains(v)) {
+            return grey;
+        }
         let bases = std::iter::once(ind).chain(page.iter().copied());
         let Some(base) = bases.into_iter().find(|base| [dep, ind].iter().all(|v| in_letter(*v, *base, &formulas, 0).is_some())) else {
             // The other letter is on the page, tied to these in another way.
-            let tied = known.iter().any(|k| *k < at && self.working(*k).is_some_and(|rel| rel.vars.contains(&ind)));
+            let left = |k: usize, rel: &Relation| k < relation && matches!(rel.lhs, Ast::Var(letter) if given.contains(&letter));
+            let tied = known.iter().any(|k| {
+                *k < at && self.working(*k).is_some_and(|rel| rel.vars.len() > 1 && rel.vars.contains(&ind) && !left(*k, &rel))
+            });
             return if !own(&ind) && tied { grey } else { None };
         };
         let slope = |v: char| super::same::slope(&in_letter(v, base, &formulas, 0)?);
@@ -4737,7 +4822,8 @@ impl ImplicitScope {
         let kind = if letters.is_empty() && inds.is_empty() {
             // A number is the slope at the value stated for that letter.
             let stated = self.assignments_for(at, known, &[]).into_iter().find(|(key, ..)| *key == AssignKey::Var(base));
-            let Some((point, line)) = stated.and_then(|(_, v, line)| Some((ratfun_const_rational(&v)?, line))) else { return grey };
+            let (_, point, line) = stated?;
+            let Some(point) = ratfun_const_rational(&point) else { return grey };
             used.push(line);
             let there = super::substitute_var(&format!("({rise})/({run})"), 'x', &format!("({})", rational_text(point)));
             let number = |text: &str| parse(text).ok()?.constant();
@@ -4755,6 +4841,8 @@ impl ImplicitScope {
             } else {
                 match functions(&format!("({rise})/({run})"), &claimed) {
                     Same::Yes => ImplicitVerdictKind::Right,
+                    // `dy/dx = 5x` under a curve in `t` may be the next question.
+                    Same::No(_) if base != ind && letters.iter().all(|v| *v == dep || *v == ind) => return grey,
                     Same::No(IntegralEvidence::MethodSymbolic { expected, claimed }) => {
                         let named = |side: &str| super::substitute_var(side, 'x', &base.to_string());
                         wrong(named(&expected), named(&claimed))
@@ -4790,8 +4878,10 @@ impl ImplicitScope {
         // the next line is worked from.
         let previous = previous.and_then(|at| self.claims.get(at)?.last()).map(String::as_str);
         let mut out: Option<ImplicitVerdict> = None;
+        // The numbers of the next exercise may be read with the last answer.
+        let nearest = if e.relation < at { (e.relation, &e.rel) } else { (relation, rel) };
         for claim in self.claims.get(at)? {
-            let through = self.through_a_letter(rel, claim, at, known, held);
+            let through = self.through_a_letter(nearest, rel, claim, at, known, held);
             let mut next = match through.or_else(|| derivation_step_inner(self, Some(rel.clone()), previous, previous_is_relation, claim, at, known))? {
                 Ok(next) => next,
                 Err(error) => return Some(Err(error)),
