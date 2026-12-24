@@ -112,6 +112,13 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_HOME"
           ls -d "$ANDROID_HOME"/build-tools/* "$ANDROID_HOME"/platforms/* "$ANDROID_HOME"/ndk/*
 
+      - name: Test backup archive validation
+        run: |
+          mkdir -p "$RUNNER_TEMP/backup-test"
+          javac --release 11 -d "$RUNNER_TEMP/backup-test" \
+            android/java/com/tverma101/smartnotes/BackupArchive.java android/tests/BackupArchiveTest.java
+          java -cp "$RUNNER_TEMP/backup-test" com.tverma101.smartnotes.BackupArchiveTest
+
       - name: Build APK
         run: ./android/build.sh
 
