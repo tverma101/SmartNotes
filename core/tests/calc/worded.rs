@@ -267,3 +267,12 @@ fn smooth_and_cornered_at_a_point() {
     assert!(grey(&["f(x) = e^(|x|)", "f is differentiable at x = 0"]));
     assert!(grey(&["f(x) = e^(|x|)", "f is not differentiable at x = 0"]));
 }
+
+/// A hyperbola that opens up and down has slopes with a root like any other.
+#[test]
+fn asymptotes_with_a_root_are_read_both_ways_round() {
+    for relation in ["y^2/3 - x^2 = 1", "x^2 - y^2/3 = 1"] {
+        assert!(green(&[relation, "asymptotes: y = sqrt(3)x, y = -sqrt(3)x"]), "{relation}");
+        assert!(wrong(&[relation, "asymptotes: y = 3x, y = -3x"]), "{relation}");
+    }
+}
