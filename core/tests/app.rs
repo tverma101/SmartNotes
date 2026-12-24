@@ -15031,6 +15031,66 @@ fn freeform_blocks_reflexive_tautologies_and_keeps_contradiction_chains() {
 }
 
 #[test]
+fn a_new_sum_in_a_box_is_judged_on_its_own() {
+    use smartnotes::check::check;
+    let page = ["12×3 = 36", "36+4 = 40", "1/3 ≈ 0.33"];
+    assert_eq!(check(&page).lines, [LineState::Premise, LineState::Proven, LineState::Proven]);
+    // A sum that is false stays wrong, and the true one below it recovers.
+    let slip = check(&["12×3 = 36", "36+4 = 41", "41-1 = 40"]).lines;
+    assert!(matches!(slip[1], LineState::Wrong { .. }), "{slip:?}");
+    assert_eq!(slip[2], LineState::Recovered);
+}
+
+#[test]
+fn the_last_line_of_checking_an_answer_is_not_wrong() {
+    let freeform = |page: &[&str]| {
+        let mut cache = smartnotes::check::CheckCache::new();
+        smartnotes::check::check_freeform_with_cache_and_deps(page, &mut cache).0.lines.pop()
+    };
+    for page in [
+        &["2x+6=14", "x=4", "2(4)+6=14", "14=14"][..],
+        &["2x+6=14", "x=4", "14=14"],
+        &["log_2(x)=3", "x=8", "3=3"],
+        &["sqrt(x+1)=3", "x=8", "sqrt(9)=3", "3=3"],
+    ] {
+        assert_eq!(freeform(page), Some(LineState::Proven), "{page:?}");
+        assert_eq!(smartnotes::check::check(page).lines.pop(), Some(LineState::Proven), "{page:?}");
+    }
+    // A value that no check came to still drops the equation.
+    for page in [&["2x+6=14", "x=4", "6=6"][..], &["2x+6=14", "2(5)+6=14", "14=14"]] {
+        assert!(matches!(freeform(page), Some(LineState::Wrong { .. })), "{page:?}");
+    }
+}
+
+#[test]
+fn work_that_shows_an_equation_has_no_solution_is_right() {
+    let freeform = |page: &[&str]| {
+        let mut cache = smartnotes::check::CheckCache::new();
+        smartnotes::check::check_freeform_with_cache_and_deps(page, &mut cache).0.lines
+    };
+    for page in [
+        &["2x-5=2x+3", "-5=3"][..],
+        &["3x-6=3(x-5)", "3x-6=3x-15", "0=-9"],
+        &["(x+3)/(x+5)=1", "x+3=x+5", "3=5"],
+        &["sqrt(x+4)=sqrt(x+1)", "x+4=x+1", "4=1"],
+        &["2^(x+1)=2^(x+3)", "x+1=x+3"],
+    ] {
+        for lines in [freeform(page), smartnotes::check::check(page).lines] {
+            assert_eq!(lines[0], LineState::Premise, "{page:?}");
+            assert!(lines[1..].iter().all(|s| *s == LineState::Proven), "{page:?}: {lines:?}");
+        }
+    }
+    // The exercise under it starts afresh.
+    let next = freeform(&["2x-5=2x+3", "-5=3", "2x+6=14", "x=4", "x=5"]);
+    assert_eq!(next[2..4], [LineState::Premise, LineState::Proven]);
+    assert!(matches!(next[4], LineState::Wrong { .. }), "{next:?}");
+    // An equation that has a solution, or a sum beside the work, excuses nothing.
+    for page in [&["2x+6=14", "x+1=x+3"][..], &["2x+6=14", "-5=3"], &["1/(x-1)=1/(x+2)", "2+2=5"]] {
+        assert!(matches!(freeform(page)[1], LineState::Wrong { .. }), "{page:?}");
+    }
+}
+
+#[test]
 fn invisible_auto_region_stays_hidden_from_worksheet_header_and_helper_ui() {
     let mut d = Desk::new();
     d.app.reader_available();
