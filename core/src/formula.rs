@@ -1,5 +1,6 @@
 //! Equations in x: reading them, and finding where their curves go.
 use crate::draw::Rect;
+use crate::words::{fraction_after_gap, unspaced};
 use std::f64::consts::{E, PI};
 
 #[derive(Clone, Debug)]
@@ -16,6 +17,9 @@ enum Fun {
     Sin,
     Cos,
     Tan,
+    Asin,
+    Acos,
+    Atan,
     Ln,
     Log,
     Exp,
@@ -49,7 +53,7 @@ impl View {
 impl Formula {
     /// Reads "y = x² − 4x + 3". None if it isn't something with a graph.
     pub fn read(text: &str) -> Option<Formula> {
-        let s: Vec<char> = text.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+        let s = unspaced(&text.to_lowercase());
         if s.len() > 120 {
             return None;
         }
@@ -219,6 +223,9 @@ fn value(n: &Node, x: f64) -> f64 {
                 Fun::Sin => u.sin(),
                 Fun::Cos => u.cos(),
                 Fun::Tan => u.tan(),
+                Fun::Asin => u.asin(),
+                Fun::Acos => u.acos(),
+                Fun::Atan => u.atan(),
                 Fun::Ln => u.ln(),
                 Fun::Log => u.log10(),
                 Fun::Exp => u.exp(),
@@ -322,7 +329,23 @@ impl Parser {
             self.at += n;
             // sin²x
             let raised = if f == Fun::Root { None } else { self.exponent()? };
+            // The gap in "sin^2 3x" ends the power. "sin^2 1/2 x" is unclear.
+            if self.eat(" ").is_some() && self.s[self.at..].iter().find(|c| !c.is_ascii_digit()) == Some(&'/') {
+                return None;
+            }
+            // sin^-1 is the inverse, not 1/sin.
+            let inverse = matches!(&raised, Some(Node::Minus(by)) if matches!(**by, Node::Num(1.0)));
+            let (f, raised) = match f {
+                Fun::Sin if inverse => (Fun::Asin, None),
+                Fun::Cos if inverse => (Fun::Acos, None),
+                Fun::Tan if inverse => (Fun::Atan, None),
+                _ => (f, raised),
+            };
             let arg = self.dive(|p| p.argument(f))?;
+            // "log2(x)" is not log(2) times x.
+            if f == Fun::Log && matches!(arg, Node::Num(_)) && self.s[self.at - 1].is_ascii_digit() && self.peek() == Some('(') {
+                return None;
+            }
             let call = Node::Call(f, arg.into());
             return Some(match raised {
                 Some(by) => Node::Pair('^', call.into(), by.into()),
@@ -368,7 +391,13 @@ impl Parser {
                     self.at += 1;
                 }
                 let s: String = self.s[from..self.at].iter().collect();
-                s.parse().ok().map(Node::Num)
+                let v: f64 = s.parse().ok()?;
+                // 2 1/2
+                if let Some((n, d, end)) = fraction_after_gap(&self.s, self.at).filter(|_| !s.contains('.')) {
+                    self.at = end;
+                    return Some(Node::Num(v + f64::from(n) / f64::from(d)));
+                }
+                Some(Node::Num(v))
             }
             _ => None,
         }
@@ -446,6 +475,19 @@ mod tests {
             ("y = 2πx", 1.0, 2.0 * PI),
             ("x^2", 3.0, 9.0),
             ("2x", 3.0, 6.0),
+            ("y = 1 1/2 x", 2.0, 3.0),
+            ("y = x + 2 1/2", 1.0, 3.5),
+            ("y = sin 2 1/2 x", 1.0, 2.5f64.sin()),
+            ("y = 11/2 x", 2.0, 11.0),
+            ("y = 1 000x", 2.0, 2000.0),
+            ("y = x^2 - 1 1/2", 2.0, 2.5),
+            ("y = sin^2 3x", 1.0, 3f64.sin().powi(2)),
+            ("y = sin^2 100x", 1.0, 100f64.sin().powi(2)),
+            ("y = sin^-1(x)", 0.5, PI / 6.0),
+            ("y = 2cos^(-1) x", 0.5, 2.0 * PI / 3.0),
+            ("y = tan^-1 2x", 0.5, PI / 4.0),
+            ("y = sin^-2(x)", 1.0, 1f64.sin().powi(-2)),
+            ("y = log(2)x", 1.0, 2f64.log10()),
         ] {
             assert!((at(s, x) - y).abs() < 1e-9, "{s}: {}", at(s, x));
         }
@@ -453,7 +495,7 @@ mod tests {
 
     #[test]
     fn leaves_other_writing_alone() {
-        for s in ["", "y =", "x", "x-ray", "hello", "3 + 4", "x = 4", "y = ", "y = x +", "y = (x", "2x + 3 = 7", "y = xyz", "exit", "y = |x"] {
+        for s in ["", "y =", "x", "x-ray", "hello", "3 + 4", "x = 4", "y = ", "y = x +", "y = (x", "2x + 3 = 7", "y = xyz", "exit", "y = |x", "y = x^2 1/2", "y = x^-2 1/2", "y = sin^2 1/2 x", "y = 1/2 3x", "y = 1/2 1/3 x", "y = log2(x)"] {
             assert!(Formula::read(s).is_none(), "{s}");
         }
         assert!(Formula::read(&format!("y = {}x{}", "(".repeat(50), ")".repeat(50))).is_none());
