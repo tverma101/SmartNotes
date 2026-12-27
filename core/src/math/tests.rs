@@ -2426,6 +2426,93 @@ fn squaring_and_the_like_may_add_a_root_but_an_answer_may_not() {
 }
 
 #[test]
+fn a_step_may_add_a_root_with_no_true_one_to_keep_or_with_the_logarithms_still_there() {
+    for (before, after) in [
+        ("log_2(x) + log_2(x-2) = 3", "log_2(x(x-2)) = 3"),
+        ("2log_3(x) = 2", "log_3(x^2) = 2"),
+        ("2x/(x-3) = 6/(x-3)", "2x = 6"),
+        ("1/(x-2) = 3/(x+2) - 6x/(x^2-4)", "x+2 = 3(x-2) - 6x"),
+        ("sqrt(2x+3) = -3", "2x+3 = 9"),
+        ("2sqrt(x) = -6", "4x = 36"),
+        ("sqrt(x-3) = sqrt(2x-1)", "x-3 = 2x-1"),
+    ] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before} ;; {after}");
+    }
+    // The same moves with a slip, and an answer that was never tried.
+    for (before, after) in [
+        ("log_2(x) + log_2(x-2) = 3", "log_2(x+x-2) = 3"),
+        ("log_2(x) - log_2(x-3) = 0", "x(x-3) = 18"),
+        ("2x/(x-3) = 6/(x-3)", "x = 3"),
+        ("1/(x-2) = 3/(x+2) - 6x/(x^2-4)", "x+2 = 3x - 2 - 6x"),
+        ("sqrt(2x+3) = -3", "2x+3 = -9"),
+        ("sqrt(x^2+9) = 5", "x+3 = 5"),
+        ("sqrt(x^2+7) = 4", "2x+7 = 16"),
+        // A lost sign with nothing squared.
+        ("sqrt(x+1)+5 = 2", "sqrt(x+1) = 3"),
+        ("2sqrt(x) = -6", "sqrt(x) = 3"),
+        ("x sqrt(x+1) = -2x", "x sqrt(x+1) = 2x"),
+    ] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
+    }
+}
+
+#[test]
+fn a_line_with_no_root_is_wrong_under_one_that_has_some() {
+    for (before, after) in [
+        ("e^x = 5", "e^x = -5"),
+        ("sqrt(x^2+7) = 4", "x^2+7 = 4"),
+        ("ln(x+3) = ln(x) + ln(2)", "x+3 = x+2"),
+    ] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
+    }
+    let Step::Wrong { counterexample } = check_step("e^x = 5", "e^x = -5") else { panic!() };
+    assert_eq!(counterexample.algebraic(), Some(&AlgebraicEvidence::Root { at: "ln(5)".to_string(), missing: true }));
+    assert_eq!(check_step("sqrt(x^2+9) = 5", "x = 4"), Step::Unsupported(StepError::IncompleteSolutions));
+}
+
+#[test]
+fn answers_side_by_side_are_two_answers() {
+    for (before, after) in [
+        ("x^2-5x+6=0", "x=2 x=3"),
+        ("x^2-5x+6=0", "x=2x=3"),
+        ("t^2-9=0", "t=3t=-3"),
+        ("y^2-5y=0", "y=0 y=5"),
+        ("x^2=2", "x=sqrt(2) x=-sqrt(2)"),
+        // Still one value carried by equals signs.
+        ("x=2", "x=2=2"),
+        ("x=1", "2x=x+1=2"),
+        ("x=3", "6=2 x=6"),
+    ] {
+        assert_eq!(check_step(before, after), Step::Right, "{before} ;; {after}");
+    }
+    for (before, after) in [("x^2-5x+6=0", "x=2 x=4"), ("|x-3|=x-5", "x=8/3 x=4")] {
+        assert!(matches!(check_step(before, after), Step::Wrong { .. }), "{before} ;; {after}");
+    }
+    for (before, after) in [("x^2-5x+6=0", "x-2=0 x-3=0"), ("(x-2)^2=36", "x-2=6 x-2=-6"), ("(2x-1)^2=25", "2x-1=52x-1=-5"), ("x^2-5x+6=0", "2x=4 3x=9")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ManyEquals), "{before} ;; {after}");
+    }
+}
+
+#[test]
+fn y_is_an_unknown_like_x() {
+    for (before, after) in [("y^2=9", "y=±3"), ("y=±3", "y=3 or y=-3"), ("y=2±1", "y=3, 1"), ("y^2-4y+3=0", "y=(4±2)/2"), ("t=(-4±sqrt(40))/4", "t(2t+4)=3")] {
+        assert_eq!(check_step(before, after), Step::Right, "{before} ;; {after}");
+    }
+    for (before, after) in [("sqrt(y+6)=y", "y+6=y^2"), ("y^2/(y-1)=1/(y-1)", "y^2=1")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::ExtraSolutions), "{before}");
+    }
+    assert!(matches!(check_step("y^2=9", "y=±4"), Step::Wrong { .. }));
+}
+
+#[test]
+fn both_answers_of_a_plus_minus_may_be_joined_by_and() {
+    for (before, after) in [("y-1=±6", "y=-5 and y=7"), ("x-1=±6", "x=7 and x=-5"), ("x=3 and x=-3", "x=±3")] {
+        assert_eq!(check_step(before, after), Step::Unsupported(StepError::MixedBranches), "{before} ;; {after}");
+    }
+    assert!(matches!(check_step("y-1=±6", "y=-5 and y=8"), Step::Wrong { .. }));
+}
+
+#[test]
 fn a_limit_of_an_unknown_function_is_never_judged() {
     for line in ["lim_{x->3} f(x) = 1", "lim_{x->1^-} g(x) = 2", "lim_{x->2} f(x) = f(2)", "lim_{x->3} (f(x) + 1) = 4", "lim_{x->3} p(x) = 3p"] {
         assert!(limit_claim(line).is_err(), "{line}");

@@ -8,7 +8,7 @@
 
 use super::definite::{expr_rounds_to, misses, span, valueless, Span};
 use super::exp_log::{
-    exp_written_defined_at, exp_written_everywhere, polynomial_text, symbolic_as_rational, symbolic_form, ExpAtom, LogAtom, LogScalar, Symbolic, Term,
+    constant_log_text, exp_written_defined_at, exp_written_everywhere, polynomial_text, symbolic_as_rational, symbolic_form, ExpAtom, LogAtom, LogScalar, Symbolic, Term,
 };
 use super::*;
 
@@ -139,7 +139,7 @@ fn written_roots(previous: &str, current: &str) -> Option<Step> {
             return None;
         } else {
             return Some(Step::Wrong {
-                counterexample: Counterexample::quadratic(AlgebraicEvidence::Root { at: crate::insight::render_nice(&written)? }),
+                counterexample: Counterexample::quadratic(AlgebraicEvidence::Root { at: crate::insight::render_nice(&written)?, missing: false }),
             });
         }
     }
@@ -263,12 +263,15 @@ fn weigh(previous: &str, current: &str) -> Option<Step> {
             // Both sides squared, as in `4x^2 = x^2 + 1`: every root is kept
             // and more have come in.
             let kept = |root: &Expr| nothing(&put(&polynomial_expr(&after.poly), root, false));
-            if pending(current) && before.poly.div_exact(&shared).ok()?.real_roots().ok()? == 0 && before.exact.iter().all(kept) {
+            if pending(current) && extra.real_roots().ok()? > before.exact.len() && before.poly.div_exact(&shared).ok()?.real_roots().ok()? == 0 && before.exact.iter().all(kept) {
                 return Some(Step::Unsupported(StepError::ExtraSolutions));
             }
             return Some(Step::Unsupported(StepError::NoCounterexample));
         };
-        if pending(current) && lacks_value(previous, at) {
+        // A root of the line above that is certainly gone.
+        let lost = |root: &Expr| value(root).is_some_and(|here| misses(&after.poly, here) && after.exact.iter().all(|seen| value(seen).is_some_and(|seen| seen.apart(here))));
+        let kept = before.poly.div_exact(&shared).ok()?.real_roots().ok()? == 0 && !before.exact.iter().any(lost);
+        if pending(current) && kept && comes_in(previous, current, &Expr::Number(at)) {
             // `x = 0 or ln(x) = 0` under `x ln(x) = 0`, and two logarithms
             // joined into one: a root still to be thrown out, not an answer.
             return Some(Step::Unsupported(StepError::ExtraSolutions));
@@ -292,11 +295,21 @@ fn weigh(previous: &str, current: &str) -> Option<Step> {
             continue;
         }
         return Some(Step::Wrong {
-            counterexample: Counterexample::quadratic(AlgebraicEvidence::Root { at: crate::insight::render_nice(root)? }),
+            counterexample: Counterexample::quadratic(AlgebraicEvidence::Root { at: crate::insight::render_nice(root)?, missing: false }),
         });
     }
     if unsure {
         return Some(Step::Unsupported(StepError::NoCounterexample));
+    }
+    // A line with no root at all has none of them.
+    if after.exact.is_empty() && after.poly.real_roots().ok()? == 0 {
+        let Some(gone) = real_numbers(&before.poly)?.into_iter().chain(before.exact).next() else { return Some(Step::Right) };
+        return Some(Step::Wrong {
+            counterexample: Counterexample::quadratic(match gone.constant() {
+                Some(at) => AlgebraicEvidence::Point { at: Surd::of_rational(at), missing: true },
+                None => AlgebraicEvidence::Root { at: constant_log_text(&gone).or_else(|| crate::insight::render_nice(&gone))?, missing: true },
+            }),
+        });
     }
     let missing = before.poly.div_exact(&shared).ok()?.real_roots().ok()? > 0
         || before.exact.iter().any(|root| !after.exact.iter().any(|seen| same(seen, root)));
@@ -310,11 +323,86 @@ fn pending(line: &str) -> bool {
     })
 }
 
-/// Whether the one equation in `line` has no value at `at`.
-fn lacks_value(line: &str, at: Rational) -> bool {
-    split_exact_equality(line).is_some_and(|(l, r)| {
-        [l, r].iter().any(|side| parse(side).ok().and_then(|e| mask(&powers(&e))).is_some_and(|(e, _)| !exp_written_defined_at(&e, at)))
-    })
+/// Whether every root of `current` solves `previous` or came in by a step that
+/// may add one.
+pub(super) fn all_come_in(previous: &str, current: &str) -> bool {
+    let Ok(LineSet::Equation(list)) = parse_relation_line(current) else { return false };
+    !list.everything && real_numbers(&list.roots).is_some_and(|roots| roots.iter().all(|at| comes_in(previous, current, at)))
+}
+
+/// Whether the one equation in `previous` has no value at `at`, as after
+/// clearing a fraction or joining logarithms, or holds there with another sign
+/// on one of its square roots, as after squaring. Squaring leaves fewer roots:
+/// `sqrt(x) = 3` under `2sqrt(x) = -6` only lost a sign. Unsure is yes.
+fn comes_in(previous: &str, current: &str, at: &Expr) -> bool {
+    let Some((Ok(l), Ok(r))) = split_exact_equality(previous).map(|(l, r)| (parse(l), parse(r))) else { return false };
+    let Some([at, _]) = values(at, 0.0, false).and_then(|values| values.first().copied()) else { return true };
+    let squared = square_roots(current) < square_roots(previous);
+    let (Some(l), Some(r)) = (values(&l, at, squared), values(&r, at, squared)) else { return true };
+    l.iter().any(|l| r.iter().any(|r| {
+        (l[0] - r[0]).hypot(l[1] - r[1]) <= 1e-6 * (1.0 + l[0].hypot(l[1]) + r[0].hypot(r[1]))
+    }))
+}
+
+/// How many different square roots a line writes.
+fn square_roots(line: &str) -> usize {
+    let mut found: Vec<&str> = line.split("sqrt").skip(1).map(|rest| {
+        let mut depth = 0;
+        let end = rest.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth <= 0
+        });
+        &rest[..end.unwrap_or(rest.len())]
+    }).collect();
+    found.sort_unstable();
+    found.dedup();
+    found.len()
+}
+
+/// The value `expr` has at `x = at`, or with `signs` every value as its square
+/// roots and bars take either sign, as complex numbers so that the root of a
+/// negative is one too, or None where it has none or too many.
+fn values(expr: &Expr, at: f64, signs: bool) -> Option<Vec<[f64; 2]>> {
+    let times = |a: [f64; 2], b: [f64; 2]| [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
+    let under = |a: [f64; 2]| {
+        let size = a[0].hypot(a[1]);
+        (size > 1e-12).then(|| [a[0] / size / size, -a[1] / size / size])
+    };
+    let real = |v: &[f64; 2]| (v[1] == 0.0).then_some(v[0]);
+    let each = |a: &Expr, f: &dyn Fn([f64; 2]) -> Option<[f64; 2]>| values(a, at, signs)?.into_iter().map(f).collect::<Option<Vec<_>>>();
+    let both = |a: &Expr, b: &Expr, f: &dyn Fn([f64; 2], [f64; 2]) -> Option<[f64; 2]>| {
+        let (a, b) = (values(a, at, signs)?, values(b, at, signs)?);
+        a.iter().flat_map(|a| b.iter().map(|b| f(*a, *b))).collect::<Option<Vec<_>>>()
+    };
+    let signed = |values: Vec<[f64; 2]>| values.into_iter().flat_map(|v| [Some(v), signs.then_some([-v[0], -v[1]])]).flatten().collect::<Vec<_>>();
+    match expr {
+        Expr::Number(value) => Some(vec![[value.numer() as f64 / value.denom() as f64, 0.0]]),
+        Expr::X => Some(vec![[at, 0.0]]),
+        Expr::E => Some(vec![[std::f64::consts::E, 0.0]]),
+        Expr::Pi => Some(vec![[std::f64::consts::PI, 0.0]]),
+        Expr::Neg(a) => each(a, &|v| Some([-v[0], -v[1]])),
+        Expr::Add(a, b) => both(a, b, &|a, b| Some([a[0] + b[0], a[1] + b[1]])),
+        Expr::Sub(a, b) => both(a, b, &|a, b| Some([a[0] - b[0], a[1] - b[1]])),
+        Expr::Mul(a, b) => both(a, b, &|a, b| Some(times(a, b))),
+        Expr::Div(a, b) => both(a, b, &|a, b| Some(times(a, under(b)?))),
+        Expr::Pow(a, by) if by.unsigned_abs() <= 64 => each(a, &|v| {
+            let v = if *by > 0 { v } else { under(v)? };
+            Some((0..by.unsigned_abs()).fold([1.0, 0.0], |out, _| times(out, v)))
+        }),
+        Expr::Sqrt(a) => each(a, &|v| {
+            let v = real(&v)?;
+            Some(if v < 0.0 { [0.0, (-v).sqrt()] } else { [v.sqrt(), 0.0] })
+        })
+        .map(signed),
+        Expr::Abs(a) => each(a, &|v| real(&v).map(|_| v)).map(signed),
+        Expr::Log { base, arg } => both(base, arg, &|base, arg| {
+            let (base, arg) = (real(&base)?, real(&arg)?);
+            (base > 0.0 && base != 1.0 && arg > 1e-12).then(|| [arg.ln() / base.ln(), 0.0])
+        }),
+        Expr::Exp(base, by) => both(base, by, &|base, by| Some([real(&base).filter(|v| *v > 0.0)?.powf(real(&by)?), 0.0])),
+        _ => None,
+    }
+    .filter(|values| values.len() <= 64 && values.iter().flatten().all(|v| v.is_finite()))
 }
 
 /// Whether two closed values are proven equal.
