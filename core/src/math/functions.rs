@@ -1279,6 +1279,11 @@ impl FunctionScope {
         if value.len() > MAX_FUNCTION_LINE {
             return Err(StepError::UnsupportedGiven);
         }
+        // `x^x` at `0`, or `x/|x|` in a slope there: folding could still give
+        // a number where there is none.
+        if !parse(&value).is_ok_and(|number| super::definite::has_value(&number)) {
+            return Err(StepError::UnsupportedGiven);
+        }
         if super::implicit::same_number(&value, claimed) {
             return Ok(FunctionVerdict::Right { used });
         }
@@ -4935,18 +4940,15 @@ impl FunctionScope {
             (self.deriv_stmts.get(&(lhs.name, 1)), stmt_wrong.clone())
         {
             let parent_stated = self.expand_text(&stmt.body)?;
-            return match judge(&parent_stated) {
-                Ok(DerivativeCheck::Right { .. }) => Ok(FunctionVerdict::Carried {
+            // Carried only when it follows from the wrong line. Anything else
+            // that could not be judged is not that line's doing.
+            if matches!(judge(&parent_stated), Ok(DerivativeCheck::Right { .. })) {
+                return Ok(FunctionVerdict::Carried {
                     root: stmt_at,
                     counterexample: stmt_ce,
                     used: used2,
-                }),
-                _ => Ok(FunctionVerdict::Carried {
-                    root: stmt_at,
-                    counterexample: stmt_ce,
-                    used: used2,
-                }),
-            };
+                });
+            }
         }
         Err(StepError::UnsupportedGiven)
     }

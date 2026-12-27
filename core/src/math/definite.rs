@@ -877,6 +877,10 @@ pub(crate) fn span(expr: &Expr, at: Span) -> Option<Span> {
         Expr::Exp(base, by) => match by.constant().filter(|_| !matches!(**base, Expr::E)) {
             Some(power) => {
                 let base = span(base, at)?;
+                // `0^0` has no value.
+                if power.is_zero() && base.lo <= 0.0 && base.hi >= 0.0 {
+                    return None;
+                }
                 let size = power.abs_value()?;
                 let size = size.numer() as f64 / size.denom() as f64;
                 let raise = |v: f64| v.abs().powf(size);
@@ -978,6 +982,34 @@ pub(crate) fn span(expr: &Expr, at: Span) -> Option<Span> {
         Expr::Atan(a) => span(a, at)?.rising(f64::atan)?,
         Expr::Angle(..) => return None,
     })
+}
+
+/// Whether every part of a written number certainly has a value: no zero
+/// below, no `0^0`, no logarithm of nothing.
+pub(super) fn has_value(number: &Expr) -> bool {
+    let exactly = |restriction: &Restrict| {
+        let Some(value) = const_value(restriction.expr()) else {
+            return false;
+        };
+        match restriction {
+            Restrict::Ne(_) => matches!(value.sign(), Some(1 | -1)),
+            Restrict::Pos(_) => value.sign() == Some(1),
+            Restrict::NonNeg(_) => matches!(value.sign(), Some(0 | 1)),
+            Restrict::AbsLe(_) => value.as_rational().is_some_and(|v| v.numer().abs() <= v.denom()),
+        }
+    };
+    let sure = |restriction: &Restrict| holds(restriction, Span::at(0.0), 0) || exactly(restriction);
+    let mut parts = vec![number];
+    while let Some(part) = parts.pop() {
+        match part {
+            Expr::Pow(base, 0) if !sure(&Restrict::Ne((**base).clone())) => return false,
+            // Angles in degrees have their own reader, which knows its poles.
+            Expr::Angle(..) => return true,
+            _ => parts.extend(super::limit::expr_children(part)),
+        }
+    }
+    span(number, Span::at(0.0)).is_some()
+        || expr_restrictions(number).is_some_and(|all| all.iter().all(sure))
 }
 
 /// The sign of a number, when rounding leaves no doubt about it.

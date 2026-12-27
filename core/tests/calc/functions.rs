@@ -464,3 +464,40 @@ fn a_mean_value_page_ends_on_the_answers_inside_the_interval() {
     let got = both(&["f(x) = x^3 - x", "f'(c) = (f(2) - f(0))/(2 - 0)", "3c^2 - 1 = 3", "c = -2/sqrt(3)"]);
     assert!(matches!(got[3], LineState::Unsupported(_)), "{got:?}");
 }
+
+/// A second derivative the checker cannot decide is not the fault of an
+/// earlier slip it does not follow from.
+#[test]
+fn an_undecided_second_derivative_is_not_carried() {
+    let second = "f''(x) = -(2sec(x^2)^2 + 2x*2sec(x^2)*2x sec(x^2)tan(x^2))";
+    let got = states(&["f(x) = -tan(x^2)", "f'(x) = -2sec(x^2)^2", "f'(x) = -2x sec(x^2)^2", second]);
+    assert!(matches!(got[1], LineState::Wrong { .. }), "{got:?}");
+    assert!(is_proved(&got[2]), "{got:?}");
+    assert!(!matches!(got[3], LineState::Carried { .. } | LineState::Wrong { .. }), "{got:?}");
+    let got = states(&["y = 3x^2", "y' = 6", "y'' = 6 ?"]);
+    assert!(is_grey(&got[2]), "{got:?}");
+}
+
+/// A formula can still fold to a number at a point where it has no value.
+#[test]
+fn a_value_where_the_function_has_none_is_not_proved() {
+    for (f, claim) in [
+        ("f(x) = x^x", "f(0) = 1"),
+        ("f(x) = |sin(x)|", "f'(0) = 0"),
+        ("f(x) = |ln(x)|", "f'(1) = 0"),
+        ("f(x) = sin(x)/|sin(x)|", "f(0) = 0"),
+    ] {
+        let got = states(&[f, claim]);
+        assert!(is_grey(&got[1]), "{f} ; {claim}: {got:?}");
+    }
+    for (f, claim) in [
+        ("f(x) = x^x", "f(2) = 4"),
+        ("f(x) = arcsin(x)", "f(1) = pi/2"),
+        ("f(x) = sqrt(sin(x))", "f(pi) = 0"),
+        ("f(x) = tan(x)", "f(1) = tan(1)"),
+        ("f(x) = sin(x\u{b0})", "f(30) = 1/2"),
+    ] {
+        let got = states(&[f, claim]);
+        assert!(is_proved(&got[1]), "{f} ; {claim}: {got:?}");
+    }
+}
