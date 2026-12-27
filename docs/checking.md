@@ -1421,6 +1421,10 @@ because the other branch's condition fails there. The endpoint belongs to a
 closed half-line, so `|x| = x` against `x > 0` is red at `x = 0`. Nested or
 multiple absolute values, a quadratic inside the bars, a variable denominator
 on either side, and bounds containing unsupported special functions stay grey.
+Bars around numbers alone are an exact constant claim instead, judged on their
+values: `|3-7| = 4` is green and `|3-7| = 10` is red. Opening the bars into both
+signs, or squaring both sides, may add a root the first line cannot take, so
+`x-1 = 2x or x-1 = -2x` under `|x-1| = 2x` is grey until the answers are tried.
 Absolute-value and rational lines are reconciled with ordinary solution-set
 and interval lines through the same exact representations, so a correct
 solution written as plain equations is still compared, while an equation and

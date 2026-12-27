@@ -330,6 +330,10 @@ fn solve(line: &str) -> Option<Roots> {
     for piece in split_disjunction(line).ok()? {
         let (left, right) = split_exact_equality(piece)?;
         let (l, r) = (powers(&parse(left).ok()?), powers(&parse(right).ok()?));
+        // `ln|x|` folds to `ln(x)` below, which would drop its negative root.
+        if l.contains_abs() || r.contains_abs() {
+            return None;
+        }
         let solved = match (&l, &r) {
             (Expr::X, value) if !value.names_x() => stated(value, right)?,
             (value, Expr::X) if !value.names_x() => stated(value, left)?,
