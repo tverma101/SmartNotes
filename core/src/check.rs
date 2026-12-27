@@ -448,8 +448,8 @@ fn check_named_with_deps(
     }
     let written: Vec<&str> = lines.iter().zip(&rounded).map(|(line, r)| r.as_deref().unwrap_or(line)).collect();
     let (mut found, deps) = check_exact_with_deps(&written, &opens, cache, quantities, freeform);
-    for (state, _) in found.lines.iter_mut().zip(&rounded).filter(|(_, r)| r.is_some()) {
-        crate::rounding::settle(state);
+    for ((state, _), line) in found.lines.iter_mut().zip(&rounded).zip(lines).filter(|((_, r), _)| r.is_some()) {
+        crate::rounding::settle(state, line);
     }
     (found, deps)
 }
@@ -476,6 +476,27 @@ fn opens_work(line: &str) -> bool {
         }
     };
     line.contains('=') && !line.split(" or ").flat_map(|part| part.split([',', ';'])).all(solved)
+}
+
+/// Whether a line such as `14 = 14` repeats the value of the true sum above
+/// it, or what an equation comes to at the answer just proven.
+fn ends_a_check(above: &[&str], last_proven: Option<usize>, line: &str) -> bool {
+    let Some((value, again)) = line.split_once('=') else { return false };
+    if value.trim() != again.trim() || !crate::math::parse(value).is_ok_and(|e| !e.names_x()) {
+        return false;
+    }
+    let holds = |claim: &str| {
+        matches!(plain_arithmetic_claim(claim), Some(Step::Right))
+            || (is_constant_claim(claim) || is_radical_claim(claim)) && check_step(claim, claim) == Step::Right
+    };
+    let comes_to = |sum: &str| sum.split_once('=').is_some_and(|(side, _)| holds(sum) && holds(&format!("{side} = {value}")));
+    let at_answer = || {
+        let last = last_proven?;
+        let answers = above[last].split(" or ").filter_map(|answer| answer.trim().strip_prefix("x")?.trim().strip_prefix('='));
+        let mut found = answers.flat_map(|answer| above[..last].iter().map(move |line| crate::math::substitute_var(line, 'x', &format!("({answer})"))));
+        Some(found.any(|sum| comes_to(&sum)))
+    };
+    above.last().is_some_and(|sum| comes_to(sum)) || at_answer().unwrap_or(false)
 }
 
 fn check_exact_with_deps(
@@ -622,6 +643,13 @@ fn check_exact_with_deps(
                 root = None;
                 chain_question = None;
             }
+            continue;
+        }
+        // `14 = 14` can end the check of an answer: it repeats the value just
+        // worked out, and drops nothing.
+        if ends_a_check(&lines[..i], last_proven, line) {
+            states.push(LineState::Proven);
+            arith_flags[i] = true;
             continue;
         }
         // Substitution context lines: `u = ...` is context, never marked,
@@ -1764,6 +1792,16 @@ fn check_exact_with_deps(
             states.push(state);
             continue;
         }
+        // Rounding to a whole number that the value does not round to: it may
+        // be to tens, or a rough guess. It says nothing about the work around
+        // it.
+        if crate::rounding::to_whole(line) && matches!(cached_step(&mut cache, line, line), Step::Unsupported(_)) {
+            bounded = None;
+            bounded_root = None;
+            states.push(LineState::Unsupported(StepError::UnclearPrecision));
+            arith_flags[i] = true;
+            continue;
+        }
         // A constant radical or exact constant claim, such as
         // `sqrt(2) = 1.414`, `ln(2) + ln(3) = ln(6)` or `pi*3^2 = 9pi`, is a
         // self-contained exercise too: it names no variable, so it is judged
@@ -1877,6 +1915,22 @@ fn check_exact_with_deps(
             // Any unrelated line leaves the partial-fraction context cleanly.
             partial_ctx = None;
         }
+        // On a blank page `3 = 5` ends its work, as nothing solves it. The next
+        // equation is a new exercise.
+        let ended = last_proven.filter(|&last| matches!(plain_arithmetic_claim(lines[last]), Some(Step::Wrong { .. })));
+        if freeform && opens_work(line) && ended.is_some_and(|last| cached_step(&mut cache, lines[last], line) != Step::Right) {
+            last_proven = None;
+            root = None;
+        }
+        // A false line can also be the right next step of an equation that
+        // nothing solves, such as `x+3=x+5` under `(x+3)/(x+5) = 1`.
+        let nothing_solves = |cache: &mut Option<&mut CheckCache>| {
+            last_proven.is_some_and(|last| {
+                plain_polynomial_claim(lines[last]).is_none()
+                    && plain_arithmetic_claim(lines[last]).is_none()
+                    && matches!(cached_step(cache, lines[last], line), Step::Right)
+            })
+        };
         // On blank freeform pages, check standalone plain numeric relations
         // (`6+2=6`, `3+2=6`, `4+4=8`, `2+2=4`) and standalone polynomial
         // identities/contradictions (`3(x+2)=3x+6`, `3(x+2)=3x+3`) independently
@@ -1917,7 +1971,7 @@ fn check_exact_with_deps(
                     .is_some_and(|last| {
                         matches!(step, Step::Wrong { .. })
                             && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
-                    });
+                    }) || matches!(step, Step::Wrong { .. }) && nothing_solves(&mut cache);
                 if !continues_contradiction {
                     let state = match step {
                         Step::Right => LineState::Proven,
@@ -1944,7 +1998,7 @@ fn check_exact_with_deps(
                         && diff.numer().unsigned_abs() == prev_diff.numer().unsigned_abs()
                         && diff.denom() == prev_diff.denom()
                         && matches!(cached_step(&mut cache, lines[last], line), Step::Right)
-                });
+                }) || matches!(step, Step::Wrong { .. }) && nothing_solves(&mut cache);
                 let starts_contradiction_derivation = last_proven.is_none()
                     && !broken
                     && matches!(step, Step::Wrong { .. })
@@ -2249,7 +2303,17 @@ fn check_exact_with_deps(
             }
         }
         any_system_premises.clear();
-        match cached_step(&mut cache, lines[last], line) {
+        // Two lines of arithmetic with different values are two sums, such as
+        // `12 × 3 = 36` and then `36 + 4 = 40`. The second is wrong only if it
+        // is false on its own.
+        let new_sum = |line: &str| [lines[last], line].into_iter().all(|line| {
+            crate::numeric::is_relation(line) && crate::numeric::check(line, line) == Ok(Step::Right)
+        });
+        let step = match cached_step(&mut cache, lines[last], line) {
+            Step::Wrong { .. } if new_sum(line) => Step::Right,
+            step => step,
+        };
+        match step {
             Step::Right => {
                 states.push(if root.is_some() { LineState::Recovered } else { LineState::Proven });
                 last_proven = Some(i);

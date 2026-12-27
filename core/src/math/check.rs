@@ -930,10 +930,15 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
         crate::numeric::is_relation(current),
     );
     if left_numeric || right_numeric {
-        if !(left_numeric && right_numeric) {
+        if left_numeric && right_numeric {
+            return crate::numeric::check(previous, current);
+        }
+        // `-5 = 3` is no arithmetic. It says that nothing solves the equation,
+        // as `5 = 3` does.
+        let contradiction = crate::numeric::is_contradiction;
+        if !contradiction(current) || left_numeric && !contradiction(previous) {
             return Err(StepError::NumericForm);
         }
-        return crate::numeric::check(previous, current);
     }
     // A quadratic root or boundary written with a square root is judged on
     // its exact value. A rounded decimal never stands in for an exact root.
