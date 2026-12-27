@@ -105,6 +105,9 @@ struct IvP {
     deriv_body: String,
     deriv_at: usize,
     deriv_param: char,
+    // The second derivative given above it (`f''(x) = 6x`), and its line.
+    // The first one is then a step to be checked.
+    second: Option<(String, usize)>,
     points: Vec<(Rational, String, usize)>,
     final_at: Option<usize>,
     final_body: String,
@@ -211,6 +214,83 @@ pub struct FunctionScope {
     // Limit-definition pages (`f'(x) = lim ...` then `= lim ...` lines):
     // each continuation line's verdict.
     limit_conts: HashMap<usize, LimitCont>,
+}
+
+/// One more use of a function's name on the page, from line `at` on.
+struct NameUse {
+    at: usize,
+    name: char,
+    /// Whether it is surely another function.
+    clear: bool,
+}
+
+/// The functions of a page whose names are used again, found going down it
+/// once. Each scope is the page as it stands at one line: what was said of a
+/// name before its new use is left out, and a name whose new use is not
+/// clear says nothing.
+#[derive(Default)]
+pub struct NameUses {
+    names: Vec<Option<char>>,
+    uses: Vec<NameUse>,
+}
+
+impl NameUses {
+    /// What `lines` state from line `at` on, where that line uses a name
+    /// again. `scope` is the one down to it, and `written` the line itself
+    /// where it is left out of `lines` as the set-up of other work.
+    pub fn go_on(&mut self, scope: &FunctionScope, lines: &[&str], at: usize, written: &str) -> Option<FunctionScope> {
+        let used = match classify_line(written.trim()) {
+            LineShape::BareDef { name, body } if lines[at].is_empty() && scope.defs.get(&name).is_some_and(|def| def.at < at && def.body != body) => {
+                vec![NameUse { at, name, clear: false }]
+            }
+            // `f(x) = x^2 + 1` once more, after other work under `f`.
+            LineShape::CallDef { name, body, .. } | LineShape::BareDef { name, body }
+                if scope.defs.get(&name).is_some_and(|def| def.at < at && def.body != body)
+                    && scope.used_again(at).is_empty()
+                    && self.uses.iter().any(|used| used.clear && used.name == name && lines[..used.at].iter().any(|line| line.trim() == written.trim())) =>
+            {
+                scope.once_more(at, name, &body)
+            }
+            _ => scope.used_again(at),
+        };
+        if used.is_empty() {
+            return None;
+        }
+        if self.uses.is_empty() {
+            self.names = scope.named_lines();
+        }
+        self.uses.extend(used);
+        Some(self.scope(lines, at))
+    }
+
+    /// What `lines`, the page or the first part of it, state at line `at`.
+    pub fn scope(&self, lines: &[&str], at: usize) -> FunctionScope {
+        let uses = || self.uses.iter().filter(|used| used.at <= at);
+        let gone = |line: usize| {
+            self.names.get(line).copied().flatten().is_some_and(|name| uses().any(|used| used.clear && used.name == name && line < used.at))
+        };
+        let left: Vec<&str> = lines.iter().enumerate().map(|(line, text)| if gone(line) { "" } else { *text }).collect();
+        let mut scope = FunctionScope::stated(&left);
+        for used in uses() {
+            if used.clear {
+                scope.conflicted.remove(&used.name);
+            } else {
+                scope.conflicted.insert(used.name);
+            }
+        }
+        scope
+    }
+}
+
+/// Whether two functions are written alike but for a number added last, as
+/// `x^5 + 2` and `x^5 + 5` are. No working turns one into the other.
+fn other_constant(old: &str, new: &str) -> bool {
+    let head = |text: &str| {
+        let text: String = compact(text).into_iter().collect();
+        let rest = text.trim_end_matches(|c: char| c.is_ascii_digit());
+        rest.strip_suffix(['+', '-']).filter(|_| rest != text).map_or(text.clone(), String::from)
+    };
+    head(old) == head(new)
 }
 
 fn valid_name(c: char) -> bool {
@@ -690,6 +770,29 @@ fn render_rational(function: &RationalFunction) -> Option<String> {
 fn stated_answers(line: &str) -> Option<Vec<Expr>> {
     let value = |piece: &str| split_exact_equality(piece).filter(|(l, _)| l.trim() == "x").and_then(|(_, r)| parse(r).ok()).filter(|e| !e.names_x());
     split_disjunction(line).ok()?.into_iter().map(value).collect()
+}
+
+/// Whether an expression is a product or a quotient in `x`, or a bracket
+/// raised to a power, so that it could be multiplied out.
+fn is_product(expr: &Expr) -> bool {
+    let sum = |e: &Expr| matches!(e, Expr::Add(..) | Expr::Sub(..)) && e.names_x();
+    match expr {
+        Expr::Neg(a) | Expr::Pow(a, _) => sum(a) || is_product(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) => is_product(a) || is_product(b),
+        Expr::Mul(a, b) | Expr::Div(a, b) => sum(a) || sum(b) || a.names_x() && b.names_x() || is_product(a) || is_product(b),
+        _ => false,
+    }
+}
+
+/// The sides of an equation, a nought on the left put on the right.
+fn asked_sides(line: &str) -> Option<(&str, &str)> {
+    let (left, right) = split_exact_equality(line)?;
+    Some(if rational_value(left) == Some(Rational::ZERO) { (right, left) } else { (left, right) })
+}
+
+fn same_function(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (parse(left), parse(right)) else { return false };
+    left == right || matches!(check_function_expressions(&left, &right), Ok(Step::Right))
 }
 
 /// Splits on the equals signs at the top level, for lines written as one
@@ -1302,6 +1405,12 @@ impl FunctionScope {
     }
 
     pub fn new(lines: &[&str]) -> Self {
+        Self::stated(lines).worked_out()
+    }
+
+    /// What the lines say of each function, enough to read off its letter
+    /// and its body. The page's claims are judged by `worked_out` too.
+    pub(crate) fn stated(lines: &[&str]) -> Self {
         let owned: Vec<String> = lines.iter().map(|line| line.trim().to_string()).collect();
         let mut given_names: HashSet<char> = HashSet::new();
         for line in &owned {
@@ -1590,6 +1699,7 @@ impl FunctionScope {
         let mut deriv_stmts: HashMap<(char, u8), DerivStmt> = HashMap::new();
         let mut point_derivs: Vec<PointDeriv> = Vec::new();
         let mut ivp_derivs: HashMap<char, (String, usize, char)> = HashMap::new();
+        let mut given_seconds: HashMap<char, (String, usize)> = HashMap::new();
         for (at, shape) in shapes.iter().enumerate() {
             let (lhs, rhs) = match shape {
                 LineShape::Deriv { lhs, rhs } => (lhs, rhs),
@@ -1623,7 +1733,11 @@ impl FunctionScope {
                                 body: rhs.clone(),
                                 at,
                             });
-                    } else if !given_names.contains(&lhs.name) {
+                    } else if given_names.contains(&lhs.name) {
+                        continue;
+                    } else if lhs.order == 2 {
+                        given_seconds.entry(lhs.name).or_insert_with(|| (rhs.clone(), at));
+                    } else if lhs.order == 1 {
                         ivp_derivs
                             .entry(lhs.name)
                             .or_insert_with(|| (rhs.clone(), at, var));
@@ -1633,16 +1747,26 @@ impl FunctionScope {
         }
 
         let mut ivps: HashMap<char, IvP> = HashMap::new();
-        let mut ivp_premise_ats: HashSet<usize> = HashSet::new();
+        let mut ivp_premise_ats: HashSet<usize> = given_seconds
+            .iter()
+            .filter(|(name, (_, at))| ivp_derivs.get(name).is_none_or(|(_, first, _)| at < first))
+            .map(|(_, (_, at))| *at)
+            .collect();
         for (name, (body, at, var)) in &ivp_derivs {
             if !defs.contains_key(name) {
-                ivp_premise_ats.insert(*at);
+                let second = given_seconds.get(name).filter(|(_, above)| above < at).cloned();
+                if second.is_none() {
+                    ivp_premise_ats.insert(*at);
+                }
+                // `f'(0) = 1` before `f'(x)` is known is given too.
+                ivp_premise_ats.extend(point_derivs.iter().filter(|pd| pd.name == *name && pd.at < *at).map(|pd| pd.at));
                 ivps.insert(
                     *name,
                     IvP {
                         deriv_body: body.clone(),
                         deriv_at: *at,
                         deriv_param: *var,
+                        second,
                         points: Vec::new(),
                         final_at: None,
                         final_body: String::new(),
@@ -1700,10 +1824,14 @@ impl FunctionScope {
         scope.linearisation_ats = scope.compute_linearisations();
         scope.numeric_linearisations = scope.compute_numeric_linearisations();
         scope.validate_definitions();
-        scope.chain_line = scope.compute_chain_lines();
-        scope.compute_limit_pages();
-        scope.has_function = !scope.defs.is_empty() || !scope.ivps.is_empty();
         scope
+    }
+
+    pub(crate) fn worked_out(mut self) -> Self {
+        self.chain_line = self.compute_chain_lines();
+        self.compute_limit_pages();
+        self.has_function = !self.defs.is_empty() || !self.ivps.is_empty();
+        self
     }
 
     fn definitions_map(&self) -> (HashMap<char, String>, HashMap<char, char>) {
@@ -2028,6 +2156,18 @@ impl FunctionScope {
         found
     }
 
+    /// The page's tangent point as line `at` finds it: not that of a function
+    /// left for another one, differentiated since. A line has no powers, so
+    /// `x^2 + y^2 = 16` is no tangent either.
+    fn tangent_fix_at(&self, at: usize) -> Option<(char, Rational, usize)> {
+        if self.lines.get(at)?.contains(['^', '²']) {
+            return None;
+        }
+        self.tangent_fix.filter(|(name, _, from)| {
+            !self.defs.iter().any(|(other, def)| other != name && (from + 1..at).contains(&def.at) && self.sloped_between(def.at, at, *other))
+        })
+    }
+
     /// Lines that spell the linearisation out in numbers
     /// (`L(x) = 2 + (x - 4)/4 at x = 4`), marked so the scope lane
     /// judges them where they stand.
@@ -2049,7 +2189,8 @@ impl FunctionScope {
                 let LineShape::CallDef { name, body, .. } = shape else {
                     continue;
                 };
-                if *name == fname {
+                // `g(x) = 3x - 2` that is differentiated is a function itself.
+                if *name == fname || self.deriv_stmts.keys().any(|(of, _)| of == name) {
                     continue;
                 }
                 let Some(def) = self.defs.get(name) else {
@@ -2192,7 +2333,7 @@ impl FunctionScope {
         {
             return false;
         }
-        let Some((_, right)) = split_exact_equality(&self.lines[at]) else {
+        let Some((_, right)) = asked_sides(&self.lines[at]) else {
             return false;
         };
         if rational_value(right) != Some(Rational::ZERO) && !(is_number(right) && self.stated_as_function(at, lhs.name, lhs.order)) {
@@ -2205,26 +2346,50 @@ impl FunctionScope {
             let Ok(expanded) = self.expand_text(&self.lines[at]) else {
                 continue;
             };
-            let Some((left, _)) = split_exact_equality(&expanded) else {
+            let Some((left, _)) = asked_sides(&expanded) else {
                 continue;
             };
-            let Ok(left_expr) = parse(left) else {
-                continue;
-            };
-            let Ok(body_expr) = parse(&body) else {
-                continue;
-            };
-            if left_expr == body_expr {
-                return true;
-            }
-            if matches!(
-                check_function_expressions(&left_expr, &body_expr),
-                Ok(Step::Right)
-            ) {
+            if same_function(left, &body) {
                 return true;
             }
         }
         false
+    }
+
+    /// Whether the line asks where one of the page's functions, or a slope of
+    /// one, is nought: `x^2 - 4x + 3 = 0` under `f(x) = x^2 - 4x + 3`, or where
+    /// the function as written has another value. That is a new question,
+    /// whatever was solved above it.
+    pub fn asks_for_zero(&self, at: usize) -> bool {
+        let written = |left: &str, right: &str| rational_value(right).is_some() && self.defs.values().any(|def| def.at < at && def.integral.is_none() && compact(left) == compact(&def.body));
+        if self.lines[at].split_once('=').is_some_and(|(left, right)| !is_number(left) && written(left, right)) {
+            return true;
+        }
+        let Ok(line) = self.expand_text(&self.lines[at]) else { return false };
+        let Some((left, _)) = asked_sides(&line).filter(|(_, right)| rational_value(right) == Some(Rational::ZERO)) else { return false };
+        self.defs.values().any(|def| def.at < at && def.integral.is_none())
+            && self.defs.iter().filter(|(_, def)| def.at < at).any(|(name, _)| {
+                (0..=2).filter_map(|order| self.deriv_body_text(*name, order, BodyMode::True)).any(|body| same_function(left, &body))
+            })
+    }
+
+    /// Whether the line only says what the variable is, `x = 3 or x = -1`,
+    /// `t = 2, 6` or `x = ±2`.
+    pub fn is_answer(&self, at: usize) -> bool {
+        let line = self.rewrite_params(&self.lines[at]);
+        let mut pieces = line.split(" or ").flat_map(|piece| piece.split(','));
+        let value = |piece: &str| piece.trim().strip_prefix('x').and_then(|rest| rest.trim_start().strip_prefix('=').map(str::to_string));
+        let closed = |text: &str| !text.trim().is_empty() && !text.contains('=') && !standalone_letters(text).contains(&'x');
+        pieces.next().and_then(value).is_some_and(|first| closed(&first)) && pieces.all(|piece| closed(&value(piece).unwrap_or_else(|| piece.to_string())))
+    }
+
+    /// Whether the line turns from an answer above it, `x = 2` on line `last`,
+    /// past a value of a function to another equation. That `x = 2` solves it
+    /// too says nothing.
+    pub fn turns_away(&self, last: usize, at: usize) -> bool {
+        let valued = |shape: &LineShape| matches!(shape, LineShape::PointCall { name, .. } if self.defs.contains_key(name));
+        self.is_answer(last) && !self.is_answer(at) && !self.asks_for_zero(at) && self.shapes[last + 1..at].iter().any(valued)
+            && asked_sides(&self.lines[at]).is_some_and(|(_, right)| rational_value(right) == Some(Rational::ZERO))
     }
 
     fn compute_chain_lines(&self) -> Vec<bool> {
@@ -2233,12 +2398,21 @@ impl FunctionScope {
             if self.deriv_eq_info(at).is_some()
                 || self.alias_eq_info(at).is_some()
                 || (self.is_plain_equation_at(at)
-                    && (self.is_starter_at(at) || (at > 0 && out[at - 1])))
+                    && (self.is_starter_at(at) || (at > 0 && out[at - 1] && !self.leaves_chain(at))))
             {
                 out[at] = true;
             }
         }
         out
+    }
+
+    /// Whether the line under a solved slope asks about the function itself,
+    /// or about another slope.
+    fn leaves_chain(&self, at: usize) -> bool {
+        self.asks_for_zero(at)
+            && self.chain_stmt(at).and_then(|(name, order, _)| self.deriv_body_text(name, order, BodyMode::True)).is_some_and(|body| {
+                asked_sides(&self.rewrite_params(&self.lines[at])).is_some_and(|(left, _)| !same_function(left, &body))
+            })
     }
 
     pub fn is_chain_eq(&self, at: usize) -> bool {
@@ -2311,6 +2485,11 @@ impl FunctionScope {
     ) -> Option<Result<super::ApplicationCheck, StepError>> {
         let defs = self.worded_defs();
         super::worded::worded_application(line, &defs)
+    }
+
+    /// Whether `f(x) = -4` asks where a function given above has a value.
+    pub fn asks_value(&self, at: usize) -> bool {
+        matches!(self.shapes.get(at), Some(LineShape::CallDef { name, body, .. }) if is_number(body) && self.defs.get(name).is_some_and(|def| def.at < at))
     }
 
     /// Whether this line only states a definition's domain
@@ -2457,7 +2636,7 @@ impl FunctionScope {
             return !self.defs.is_empty();
         }
         standalone_y_count(line) == 1
-            && self.tangent_fix.is_some()
+            && self.tangent_fix_at(at).is_some()
             && split_exact_equality(line.trim()).is_some()
     }
 
@@ -2610,7 +2789,7 @@ impl FunctionScope {
                         || contains_defined_call(right, &self.defs);
                 }
                 if standalone_y_count(text) == 1
-                    && self.tangent_fix.is_some()
+                    && self.tangent_fix_at(at).is_some()
                     && (self.tangent_word || self.has_explicit_point_deriv())
                     && split_exact_equality(text).is_some()
                 {
@@ -3802,6 +3981,12 @@ impl FunctionScope {
         match self.judge_derivative(&claimed, &deriv_rhs) {
             Ok(DerivativeCheck::Right { .. }) => {}
             Ok(DerivativeCheck::DomainOnly(evidence)) => return Ok(FunctionVerdict::DomainOnly { evidence, used }),
+            // Not from a first derivative that is wrong itself.
+            Ok(DerivativeCheck::Wrong { .. })
+                if ivp.second.is_some() && !matches!(self.check_ivp_first(name), Ok(FunctionVerdict::Right { .. } | FunctionVerdict::Context)) =>
+            {
+                return Err(StepError::UnsupportedGiven);
+            }
             Ok(DerivativeCheck::Wrong { evidence }) => {
                 return Ok(FunctionVerdict::Wrong {
                     counterexample: Counterexample::derivative(evidence),
@@ -3809,6 +3994,12 @@ impl FunctionScope {
                 });
             }
             Err(error) => return Err(error),
+        }
+        // It follows from the first derivative written, right or wrong.
+        if ivp.second.is_some() {
+            if let FunctionVerdict::Wrong { counterexample, .. } = self.check_ivp_first(name)? {
+                return Ok(FunctionVerdict::Carried { root: ivp.deriv_at, counterexample, used });
+            }
         }
         for (point, written, _) in &ivp.points {
             let expected = rational_value(written).ok_or(StepError::UnsupportedGiven)?;
@@ -3835,10 +4026,289 @@ impl FunctionScope {
                     !left.trim().is_empty() && (standalone_letters(left).contains(&'x') || standalone_letters(right).contains(&'x'))
                 })
         });
-        if solved && matches!(verdict, FunctionVerdict::Wrong { .. }) {
+        if !matches!(verdict, FunctionVerdict::Wrong { .. }) {
+            return Ok(verdict);
+        }
+        if solved {
             return Err(StepError::UnsupportedGiven);
         }
-        Ok(verdict)
+        self.check_line_beside(at, name, rhs).unwrap_or(Ok(verdict))
+    }
+
+    /// A straight `y = 6x - 9` under a curve that was differentiated is not
+    /// the curve again. It is the tangent when it is that at a point the page
+    /// stands at, and wrong only once the page has said it wants the tangent.
+    fn check_line_beside(&self, at: usize, name: char, rhs: &str) -> Option<Result<FunctionVerdict, StepError>> {
+        let def = self.defs.get(&name).filter(|_| matches!(self.shapes[at], LineShape::BareDef { .. }))?;
+        let straight = |body: &str| {
+            let function = self.rational_of(&self.expand_text(body).ok()?)?;
+            Some(function.numerator.degree().unwrap_or(0) <= 1 && function.denominator.degree() == Some(0))
+        };
+        if straight(rhs) != Some(true) || straight(&def.body) == Some(true) || !self.sloped_between(def.at, at, name) {
+            return None;
+        }
+        let slope_there = self.point_derivs.iter().rev().find(|pd| pd.name == name && pd.order == 1 && pd.at < at);
+        let standing = self.standing_point(at, name).and_then(|(point, i)| Some((rational_value(&point)?, i)));
+        let line = format!("y = {rhs}");
+        for (point, point_at) in slope_there.map(|pd| (pd.point, pd.at)).into_iter().chain(standing) {
+            let tangent = |line: &str, normal: bool| self.check_tangent_eq(line, name, point, Some(point_at), normal);
+            let holds = |line: &str, normal: bool| matches!(tangent(line, normal), Ok(FunctionVerdict::Right { .. }));
+            let verdict = tangent(&line, false);
+            if !matches!(verdict, Ok(FunctionVerdict::Wrong { .. })) {
+                return Some(verdict);
+            }
+            // `y - 9 = 6(x - 3)` above, or `y'(3) = 6`, or the word.
+            let wanted = self.tangent_word
+                || slope_there.is_some_and(|pd| pd.explicit)
+                || (def.at + 1..at).any(|i| matches!(self.shapes[i], LineShape::Other) && standalone_y_count(&self.lines[i]) == 1 && holds(&self.lines[i], false));
+            if wanted && !holds(&line, true) {
+                return Some(verdict);
+            }
+        }
+        Some(Err(StepError::UnsupportedGiven))
+    }
+
+    /// Whether the first derivative of `name` is written between two lines.
+    fn sloped_between(&self, from: usize, to: usize, name: char) -> bool {
+        (from + 1..to).any(|line| match &self.shapes[line] {
+            LineShape::Deriv { lhs, .. } | LineShape::DerivChain { lhs, .. } => lhs.name == name && lhs.order == 1,
+            // A typed fraction comes as `(dy)/(dx)`.
+            _ => compact(&self.lines[line]).starts_with(&['(', 'd', name, ')', '/', '(', 'd']),
+        })
+    }
+
+    /// The names line `at` starts the next exercise under, used before:
+    /// `y = 5x^3`, `y' = 15x^2` below `y = 3x^2`, `y' = 6x`, and with
+    /// `y = u^3` the `u` given under it. A derivative below that still fits
+    /// the first function speaks of that one.
+    fn used_again(&self, at: usize) -> Vec<NameUse> {
+        self.used_again_as(at).unwrap_or_default()
+    }
+
+    fn used_again_as(&self, at: usize) -> Option<Vec<NameUse>> {
+        if let Some(name) = self.solved_for_again(at) {
+            // An answer `y = 4x^2 - 3x + 5` would be read as what is given.
+            let clear = !self.shapes[at..].iter().any(|shape| matches!(shape, LineShape::BareDef { name: of, .. } if *of == name));
+            return Some(vec![NameUse { at, name, clear }]);
+        }
+        let (LineShape::CallDef { name, body, .. } | LineShape::BareDef { name, body }) = self.shapes.get(at)? else { return None };
+        let def = self.defs.get(name).filter(|def| def.at < at && def.integral.is_none())?;
+        // `u = x^2 + 1` may stand between `y = u^3` and its derivative.
+        let names = self.named_lines();
+        // And the function may be multiplied out first.
+        let again = |line: usize| match &self.shapes[line] {
+            LineShape::CallDef { body: again, .. } | LineShape::BareDef { body: again, .. } => {
+                self.expand_text(body).ok().zip(self.expand_text(again).ok()).is_some_and(|(body, again)| same_function(&body, &again))
+            }
+            _ => false,
+        };
+        let next = (at + 1..names.len()).find(|&line| names[line].is_none_or(|of| of == *name && !again(line)));
+        let Some((next, LineShape::Deriv { lhs, rhs })) = next.map(|next| (next, &self.shapes[next])) else {
+            // `g(x) = x^2 + 6x + 5` below finished work on `g`, and then
+            // `x^2 + 6x + 5 = -3` or `g(x) = 0`, is what is worked with from
+            // here.
+            let same = |side: &str| !is_number(body) && compact(side) == compact(body);
+            let solved = self.lines.get(at + 1).and_then(|line| line.split_once('=')).is_some_and(|(left, right)| same(left) || same(right))
+                || matches!(self.shapes.get(at + 1), Some(LineShape::CallDef { name: of, body, .. }) if of == name && is_number(body));
+            if solved
+                && self.sloped_between(def.at, at, *name)
+                && self.agree(&def.body, body) == Some(false)
+                && !(self.may_be_expanded(&def.body, body) && self.shares_a_term(&def.body, body))
+            {
+                return Some(vec![NameUse { at, name: *name, clear: true }]);
+            }
+            // `u = 3x^2 + 1` beside `y = u^2` once more, with only `dy/dx`
+            // to follow, is likely another `u`, and so another `y`.
+            let outer = self.outer_again(def.at, at, *name).filter(|_| def.body != *body)?;
+            return Some([*name, outer].map(|name| NameUse { at, name, clear: false }).into());
+        };
+        // Work done with the name above, `u' = 2x`, `du = 2x dx` or an answer.
+        let worked = |line: usize| {
+            self.is_answer(line) || compact(&self.lines[line]).starts_with(&['d', *name, '='])
+        };
+        if lhs.name != *name
+            || lhs.order != 1
+            || matches!(lhs.arg, DerivArg::Point(_))
+            || is_number(body)
+            || self.definition_error(def.at).is_some()
+            || !(self.sloped_between(def.at, at, *name) || (def.at + 1..at).any(worked) || self.outer_again(def.at, at, *name).is_some())
+        {
+            return None;
+        }
+        // `y = u^3` where what `u` stands for is not clear.
+        if standalone_letters(body).iter().any(|c| self.conflicted.contains(c)) {
+            return Some(vec![NameUse { at, name: *name, clear: false }]);
+        }
+        // The first function once more, after one that was not clear.
+        if self.conflicted.contains(name) && def.body == *body {
+            return Some(self.once_more(at, *name, body));
+        }
+        let letters = |text: &str| {
+            let mut found = standalone_letters(text);
+            found.retain(|c| *c != 'e');
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        let (written, before) = (letters(body), letters(&def.body));
+        // Another letter altogether is another function.
+        let apart = !written.is_empty() && !written.iter().any(|c| *c == def.param || before.contains(c));
+        if !apart {
+            // `y = u^2` and `y = u^3` are compared in their `u`.
+            let own = match (&written[..], lhs.arg) {
+                (&[letter], DerivArg::Symbolic(by)) if letter == by && letter != 'x' && before == written => Some(letter),
+                _ => None,
+            };
+            let read = |text: &str| match own {
+                Some(letter) => Some(super::givens::rewrite_param_word(text, letter)),
+                None => self.expand_text(text).ok(),
+            };
+            let (old, new, slope) = (read(&def.body)?, read(body)?, read(rhs)?);
+            let (from, to) = (parse(&old).ok()?, parse(&new).ok()?);
+            let (of_old, of_new) = (self.judge_derivative(&old, &slope), self.judge_derivative(&new, &slope));
+            let fits = matches!(of_new, Ok(DerivativeCheck::Right { .. }));
+            // `y' = 4` may only ask where, but it is what `g(x) = 4x + 1` has.
+            let straight = is_number(rhs) && !((matches!(self.shapes[at], LineShape::CallDef { .. }) || *name != 'y') && fits);
+            let differs = match of_old {
+                Ok(DerivativeCheck::Wrong { .. }) => fits || matches!(check_function_expressions(&from, &to), Ok(Step::Wrong { .. })),
+                // `u = 4x + 2` beside a new `y = ln(u)` begins another one,
+                // though it climbs as `u = 4x + 1` did.
+                Ok(_) => fits && other_constant(&def.body, body) || [at.checked_sub(1), Some(at + 1)].into_iter().flatten().any(|line| {
+                    matches!(&self.shapes[line], LineShape::BareDef { name: of, body } if of != name && letters(body).contains(name))
+                }),
+                // `e^u` has a slope that is not compared with that of `sqrt(u)`.
+                Err(_) => fits,
+            };
+            if straight || !differs {
+                return None;
+            }
+        }
+        // `y = 4t^3` over `dy/dx` is half of a curve, with an `x` beside it.
+        let given = |letter: &char| {
+            self.shapes[at + 1..next].iter().any(|shape| matches!(shape, LineShape::BareDef { name, body } | LineShape::CallDef { name, body, .. } if name == letter && !is_number(body)))
+        };
+        let above = |letter: &char| at > 0 && matches!(&self.shapes[at - 1], LineShape::BareDef { name, body } if name == letter && !is_number(body));
+        let whole = match lhs.arg {
+            DerivArg::Symbolic(letter) => written.iter().all(|c| *c == letter || given(c) || above(c)),
+            _ => true,
+        };
+        let last = self.shapes[..at].iter().rev().find_map(|shape| match shape {
+            LineShape::CallDef { name: of, body, .. } | LineShape::BareDef { name: of, body } if of == name => Some(body),
+            _ => None,
+        });
+        let near = |old: &&String| letters(old).iter().any(|c| written.contains(c));
+        let expanded = [(!apart).then_some(&def.body), last.filter(near)].into_iter().flatten().any(|old| self.may_be_expanded(old, body));
+        let clear = whole && !expanded;
+        let inner = written.iter().copied().filter(|c| clear && given(c));
+        Some(std::iter::once(*name).chain(inner).map(|name| NameUse { at, name, clear }).collect())
+    }
+
+    /// Whether two polynomials have a term under the first in common.
+    fn shares_a_term(&self, one: &str, other: &str) -> bool {
+        let read = |text: &str| self.rational_of(&self.expand_text(text).ok()?);
+        let (Some(one), Some(other)) = (read(one), read(other)) else { return true };
+        (0..one.numerator.degree().unwrap_or(0)).any(|power| {
+            let coeff = one.numerator.coeff(power);
+            !coeff.is_zero() && coeff == other.numerator.coeff(power)
+        })
+    }
+
+    /// The function that `y'' = 8`, `y'(2) = 13` and `y(2) = 15` set out to
+    /// find, below finished work on another one that none of it fits.
+    fn solved_for_again(&self, at: usize) -> Option<char> {
+        let LineShape::Deriv { lhs, rhs } = self.shapes.get(at)? else { return None };
+        let def = self.defs.get(&lhs.name).filter(|def| def.at < at && def.integral.is_none())?;
+        if lhs.order != 2 || matches!(lhs.arg, DerivArg::Point(_)) || !self.sloped_between(def.at, at, lhs.name) {
+            return None;
+        }
+        let misses = |line: usize, slope: bool| match self.shapes.get(line) {
+            Some(LineShape::PointCall { name, point, rhs }) if !slope && *name == lhs.name => Some(self.eval_def_at(*name, *point)? != rational_value(rhs)?),
+            Some(LineShape::Deriv { lhs: DerivLhs { name, order: 1, arg: DerivArg::Point(point) }, rhs }) if slope && *name == lhs.name => {
+                Some(self.true_deriv_value(*name, *point)? != rational_value(rhs)?)
+            }
+            _ => None,
+        };
+        let values = misses(at + 1, true).zip(misses(at + 2, false)).or_else(|| misses(at + 1, false).zip(misses(at + 2, true)))?;
+        let wrong = matches!(self.check_deriv_token(lhs, rhs), Ok(FunctionVerdict::Wrong { .. }));
+        (wrong && (values.0 || values.1)).then_some(lhs.name)
+    }
+
+    /// A function given again just as it was, and with it the `u` under it.
+    fn once_more(&self, at: usize, name: char, body: &str) -> Vec<NameUse> {
+        let inner = match self.shapes.get(at + 1) {
+            Some(LineShape::BareDef { name: inner, body: of }) if standalone_letters(body).contains(inner) && !is_number(of) => Some(*inner),
+            _ => None,
+        };
+        std::iter::once(name).chain(inner).map(|name| NameUse { at, name, clear: true }).collect()
+    }
+
+    /// Whether two bodies are one function, where that can be told.
+    fn agree(&self, one: &str, other: &str) -> Option<bool> {
+        let read = |text: &str| parse(&self.expand_text(text).ok()?).ok();
+        match check_function_expressions(&read(one)?, &read(other)?).ok()? {
+            Step::Right => Some(true),
+            Step::Wrong { .. } => Some(false),
+            Step::Unsupported(_) => None,
+        }
+    }
+
+    /// The function that `u` stands in, where that was differentiated since
+    /// line `from` and is given once more beside line `at`.
+    fn outer_again(&self, from: usize, at: usize, inner: char) -> Option<char> {
+        let gives = |line: usize| match self.shapes.get(line) {
+            Some(LineShape::BareDef { name, body }) if *name != inner && standalone_letters(body).contains(&inner) => Some(*name),
+            _ => None,
+        };
+        let mut beside = [at.checked_sub(1), Some(at + 1)].into_iter().flatten().filter(|line| *line > from);
+        beside.find_map(|line| {
+            // It may be left out of view as the set-up of other work.
+            let hidden = || self.lines.get(line).filter(|text| text.is_empty()).and_then(|_| {
+                self.defs.iter().find(|(name, def)| **name != inner && standalone_letters(&def.body).contains(&inner)).map(|(name, _)| *name)
+            });
+            gives(line).or_else(hidden).filter(|outer| self.sloped_between(from, line.min(at), *outer))
+        })
+    }
+
+    /// Whether `y = x^2 + 1` below `y = (x+1)^2` may be that one multiplied
+    /// out wrongly, and not the next exercise: the old function is a product
+    /// or a power of a bracket, the new one is neither, and it grows as fast.
+    fn may_be_expanded(&self, old: &str, new: &str) -> bool {
+        let (Ok(old), Ok(new)) = (self.expand_text(old), self.expand_text(new)) else { return true };
+        let (Ok(from), Ok(to)) = (parse(&old), parse(&new)) else { return true };
+        if !is_product(&from) || is_product(&to) {
+            return false;
+        }
+        let degree = |function: &RationalFunction| {
+            let of = |side: &Polynomial| side.degree().and_then(|degree| i64::try_from(degree).ok()).unwrap_or(0);
+            of(&function.numerator) - of(&function.denominator)
+        };
+        match (self.rational_of(&old), self.rational_of(&new)) {
+            (Some(old), Some(new)) => {
+                // Two polynomials with no term in common are two exercises,
+                // unless the first lost a factor: `(2x+1)^2` as `2x^2 + 1`.
+                let terms = |function: &RationalFunction| function.numerator.divide(function.denominator.leading()).ok().filter(|_| function.denominator.is_constant());
+                let related = terms(&old).zip(terms(&new)).is_none_or(|(old, new)| {
+                    let shared = |power| !old.coeff(power).is_zero() && old.coeff(power) == new.coeff(power);
+                    let lost = old.leading().over(new.leading()).is_none_or(|by| by.denom() == 1 && by.numer() >= -1);
+                    lost || (0..=old.degree().unwrap_or(0)).any(shared)
+                });
+                degree(&old) == degree(&new) && related
+            }
+            _ => (from.contains_trig(), from.has_exp_log()) == (to.contains_trig(), to.has_exp_log()),
+        }
+    }
+
+    /// The function each line speaks of by name.
+    fn named_lines(&self) -> Vec<Option<char>> {
+        let name = |shape: &LineShape| match shape {
+            LineShape::CallDef { name, .. }
+            | LineShape::BareDef { name, .. }
+            | LineShape::PointCall { name, .. }
+            | LineShape::DerivCompare { name, .. } => Some(*name),
+            LineShape::Deriv { lhs, .. } | LineShape::DerivChain { lhs, .. } => Some(lhs.name),
+            _ => None,
+        };
+        self.shapes.iter().map(name).collect()
     }
 
     fn check_second_statement(&self, name: char, rhs: &str) -> Result<FunctionVerdict, StepError> {
@@ -4209,9 +4679,11 @@ impl FunctionScope {
             Some(info) => info,
             None => return Err(StepError::UnsupportedGiven),
         };
+        // `6x = 0` under `f''(x) = 6x` asks anew, whatever was solved above.
+        let chain_prev = chain_prev.filter(|prev| prev + 1 == at || !self.is_starter_at(at));
         // The first equation asks where the slope is that number: nothing
         // above it says so, and nothing can be wrong with asking.
-        if chain_prev.is_none() && split_exact_equality(&current).is_some_and(|(_, right)| rational_value(right) != Some(Rational::ZERO)) {
+        if chain_prev.is_none() && asked_sides(&current).is_some_and(|(_, right)| rational_value(right) != Some(Rational::ZERO)) {
             return if self.is_starter_at(at) { Ok(FunctionVerdict::Context) } else { Err(StepError::UnsupportedGiven) };
         }
         let status = self.stmt_status(stmt_name, stmt_order);
@@ -4411,8 +4883,15 @@ impl FunctionScope {
     /// lines through a named inside function (`y = u^3, u = 2x + 1`).
     fn text_in_var(&self, text: &str, var: char) -> Option<String> {
         let (definitions, params) = self.definitions_map();
+        // `e^u(2x+1)` under `u = x^2 + x` is a product, no value of `u`.
+        let mut text = text.to_string();
+        for shape in &self.shapes {
+            if let LineShape::BareDef { name, .. } = shape {
+                text = text.replace(&format!("^{name}("), &format!("^{name}*("));
+            }
+        }
         let mut out =
-            super::givens::expand_calls(text, &definitions, &params, &self.conflicted).ok()?;
+            super::givens::expand_calls(&text, &definitions, &params, &self.conflicted).ok()?;
         for _ in 0..8 {
             let letters: Vec<char> = standalone_letters(&out)
                 .into_iter()
@@ -5145,7 +5624,15 @@ impl FunctionScope {
                 self.check_alias_eq(*name, body)
             }
             LineShape::BareDef { name, body } if is_number(body) => match self.standing_point(at, *name) {
-                Some((point, point_at)) => self.check_standing_value(*name, 0, &point, point_at, body),
+                Some((point, point_at)) => {
+                    let verdict = self.check_standing_value(*name, 0, &point, point_at, body)?;
+                    // It may be the height of a `y = 3x + 8` left open above.
+                    let open = |i: usize| matches!(&self.shapes[i], LineShape::BareDef { name: of, body } if of == name && !is_number(body) && self.second_statement_or_equation(i, *of, body).is_err());
+                    if matches!(verdict, FunctionVerdict::Wrong { .. }) && self.defs.get(name).is_some_and(|def| (def.at + 1..at).any(open)) {
+                        return Err(StepError::UnsupportedGiven);
+                    }
+                    Ok(verdict)
+                }
                 None => Err(StepError::UnsupportedGiven),
             },
             LineShape::BareDef { name, body } => self.second_statement_or_equation(at, *name, body),
@@ -5177,7 +5664,7 @@ impl FunctionScope {
             LineShape::CommaDefs { .. } => Err(StepError::UnsupportedGiven),
             LineShape::Deriv { lhs, rhs } => {
                 if self.ivps.contains_key(&lhs.name) && !self.defs.contains_key(&lhs.name) {
-                    return self.check_ivp_deriv_line(lhs, rhs);
+                    return self.check_ivp_deriv_line(at, lhs, rhs);
                 }
                 if let Some((name, order)) = self.deriv_eq_info(at) {
                     return self.check_deriv_eq(at, name, order);
@@ -5187,7 +5674,17 @@ impl FunctionScope {
                         return self.check_standing_value(lhs.name, lhs.order, &point, point_at, rhs);
                     }
                 }
-                self.check_deriv_token(lhs, rhs)
+                let verdict = self.check_deriv_token(lhs, rhs)?;
+                // `dy/dx = -x/y` under `x^2 + y^2 = 16` is that curve's slope,
+                // and `dy/dx = 3y` below finished work an equation to solve.
+                let curve = |line: &str| line.contains('=') && standalone_letters(line).contains(&lhs.name);
+                let beside = || self.defs.get(&lhs.name).is_some_and(|def| {
+                    (def.at + 1..at).any(|i| matches!(self.shapes[i], LineShape::Other) && curve(&self.lines[i])) || self.sloped_between(def.at, at, lhs.name)
+                });
+                if matches!(verdict, FunctionVerdict::Wrong { .. }) && standalone_letters(rhs).contains(&lhs.name) && beside() {
+                    return Err(StepError::UnsupportedGiven);
+                }
+                Ok(verdict)
             }
             LineShape::PointCall { name, point, rhs } => {
                 self.check_conflict(*name)?;
@@ -5231,8 +5728,17 @@ impl FunctionScope {
                 if standalone_y_count(text) == 1
                     && (self.tangent_word || self.has_explicit_point_deriv())
                 {
-                    if let Some((name, point, point_at)) = self.tangent_fix {
-                        return self.check_tangent_eq(text, name, point, Some(point_at), false);
+                    if let Some((name, point, point_at)) = self.tangent_fix_at(at) {
+                        let verdict = self.check_tangent_eq(text, name, point, Some(point_at), false);
+                        // The normal there is a right line too, but not one
+                        // the page has said it wants. Below `y_1 = 7` a line
+                        // may be the one through two points.
+                        let wrong = matches!(verdict, Ok(FunctionVerdict::Wrong { .. }));
+                        let through = !self.tangent_word && self.lines[..at].iter().skip(if point_at < at { point_at } else { 0 }).any(|line| compact(line).starts_with(&['y', '_']));
+                        if wrong && through || wrong && matches!(self.check_tangent_eq(text, name, point, Some(point_at), true), Ok(FunctionVerdict::Right { .. })) {
+                            return Err(StepError::UnsupportedGiven);
+                        }
+                        return verdict;
                     }
                 }
                 self.check_value_or_identity(text)
@@ -5240,12 +5746,44 @@ impl FunctionScope {
         }
     }
 
+    /// `f'(x) = 3x^2 + 1` under `f''(x) = 6x` and `f'(0) = 1`. Without a
+    /// value to fix the constant it claims nothing yet.
+    fn check_ivp_first(&self, name: char) -> Result<FunctionVerdict, StepError> {
+        let ivp = self.ivps.get(&name).ok_or(StepError::UnknownGiven)?;
+        let (second, second_at) = ivp.second.as_ref().ok_or(StepError::UnsupportedGiven)?;
+        let in_x = |text: &str| self.expand_text(text).map(|text| super::givens::rewrite_param_word(&text, ivp.deriv_param));
+        let mut used = vec![*second_at];
+        let claimed = in_x(&ivp.deriv_body)?;
+        match self.judge_derivative(&claimed, &in_x(second)?)? {
+            DerivativeCheck::Right { .. } => {}
+            DerivativeCheck::DomainOnly(evidence) => return Ok(FunctionVerdict::DomainOnly { evidence, used }),
+            DerivativeCheck::Wrong { evidence } => {
+                return Ok(FunctionVerdict::Wrong { counterexample: Counterexample::derivative(evidence), used });
+            }
+        }
+        let mut fixed = false;
+        for pd in self.point_derivs.iter().filter(|pd| pd.name == name && pd.order == 1 && pd.at < ivp.deriv_at) {
+            let expected = rational_value(&pd.rhs).ok_or(StepError::UnsupportedGiven)?;
+            let actual = self.eval_text_at(&claimed, pd.point).ok_or(StepError::UnsupportedGiven)?;
+            dedup_used(&mut used, pd.at);
+            if actual != expected {
+                return Ok(FunctionVerdict::Wrong { counterexample: Counterexample::numbers(actual, expected), used });
+            }
+            fixed = true;
+        }
+        Ok(if fixed { FunctionVerdict::Right { used } } else { FunctionVerdict::Context })
+    }
+
     fn check_ivp_deriv_line(
         &self,
+        at: usize,
         lhs: &DerivLhs,
         rhs: &str,
     ) -> Result<FunctionVerdict, StepError> {
         let ivp = self.ivps.get(&lhs.name).ok_or(StepError::UnknownGiven)?;
+        if ivp.deriv_at == at {
+            return self.check_ivp_first(lhs.name);
+        }
         let used = vec![ivp.deriv_at];
         if let DerivArg::Point(point) = lhs.arg {
             let claimed = rational_value(rhs).ok_or(StepError::UnsupportedGiven)?;

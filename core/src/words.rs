@@ -408,7 +408,7 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
     // Named functions leave a page worked as an implicit derivation alone,
     // as they do in the checker.
     let claims = |at: usize, line: &str| !implicit_scope.owns(at) && functions.claims_at(at, line);
-    let defines = |at: usize| !implicit_scope.owns(at) && functions.is_definition(at);
+    let defines = |at: usize| !implicit_scope.owns(at) && (functions.is_definition(at) || functions.asks_value(at));
     // A lone `on [a, b]` line only states a definition's domain; it
     // rides inside a run like a declaration and stays unmarked.
     let domain_line = |at: usize| !implicit_scope.owns(at) && functions.is_domain_line(at);
@@ -460,6 +460,14 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
             || is_one_sided_unit_line(paras[at])
             || (discrete.is_definition(at) && discrete.definition_error(at).is_none())
             || (!discrete.is_definition(at) && is_discrete_set_claim(paras[at]))
+    };
+    // `= 36 + 4` goes on with `c = 6^2 + 2^2` above it, and not with the work
+    // before that. Under a bare `n = 3` it still does.
+    let follows_sum = |at: usize| {
+        crate::math::is_chain_continuation(paras[at])
+            && at.checked_sub(1).filter(|&above| quantities.owns(above)).is_some_and(|above| {
+                paras[above].split_once('=').is_some_and(|(_, sum)| sum.trim().parse::<f64>().is_err())
+            })
     };
     let mut at = 0;
     while at < paras.len() {
@@ -660,7 +668,8 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
             .find(|&i| {
                 let p = paras[i].trim();
                 !transparent(i)
-                    && ((!edge(i) && !stats.is_declaration(i) && !domain_line(i))
+                    && ((i > at && follows_sum(i))
+                        || (!edge(i) && !stats.is_declaration(i) && !domain_line(i))
                         || givens.is_definition(i)
                         || triangles.is_given_line(i)
                         || triangles.claims_line(paras[i].trim())
