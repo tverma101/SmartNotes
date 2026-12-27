@@ -391,6 +391,7 @@ fn preprocess(text: &str) -> (String, Vec<Spec>) {
     while i < chars.len() {
         // `\frac{dX}{dY}` written raw.
         if chars.get(i) == Some(&'\\') {
+            let from = i;
             let rest: String = chars[i..].iter().collect();
             for cmd in ["\\frac", "\\dfrac"] {
                 if let Some(after) = rest.strip_prefix(cmd) {
@@ -425,14 +426,12 @@ fn preprocess(text: &str) -> (String, Vec<Spec>) {
                     }
                 }
             }
-            if i < chars.len() && chars.get(i) == Some(&'\\') && !out.ends_with(&[SPEC_END]) {
+            // Any other command is kept as written.
+            if i == from {
                 out.push(chars[i]);
                 i += 1;
-                continue;
             }
-            if out.last() == Some(&SPEC_END) {
-                continue;
-            }
+            continue;
         }
         // Parenthesized `(dX)/(dY)` fraction form.
         if chars.get(i) == Some(&'(') && boundary_before(&chars, i) {

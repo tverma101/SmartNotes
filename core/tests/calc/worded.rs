@@ -163,6 +163,14 @@ fn tangent_and_linearisation_in_words() {
 }
 
 #[test]
+fn worded_lines_take_the_real_minus_and_other_wide_signs() {
+    let f = "f(x) = x^3-12x";
+    assert!(green(&[f, "critical points at x = 2 and x = −2"]));
+    assert!(wrong(&[f, "critical points at x = 2 and x = −3"]));
+    assert!(!wrong(&[f, "increasing on x ≥ 2"]));
+}
+
+#[test]
 fn worded_integral_chains_are_read() {
     for line in [
         "area = int_0^1 x^2 dx = 1/3",
