@@ -1401,9 +1401,10 @@ impl FunctionScope {
             }
         }
 
+        let values = super::givens::unknown_values(lines);
         let mut defs: HashMap<char, FuncDef> = HashMap::new();
         for (name, at) in &call_first {
-            if ivp_names.contains(name) || given_names.contains(name) {
+            if ivp_names.contains(name) || given_names.contains(name) || values[*at] {
                 continue;
             }
             // A probability call (`E(X) = ...`) belongs to the

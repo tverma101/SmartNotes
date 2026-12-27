@@ -7179,6 +7179,32 @@ fn infinite_sums_bind_any_admissible_index_letter() {
 }
 
 #[test]
+fn a_sequence_leaves_sums_quartiles_and_other_quantities_alone() {
+    let last = |lines: &[&str]| {
+        let at = lines.len() - 1;
+        SequenceScope::new(lines).check_at(at, lines[at])
+    };
+    for lines in [
+        &["2, 5, 8, 11", "S_10 = 155"][..],
+        &["2, 4, 6, 8", "Q_1 = 3"],
+        &["2, 5, 8, 11", "a_10 = 29", "b_3 = 7"],
+        &["r = 3", "m_1 = 5", "m_2 = 10"],
+        &["d = 50", "v_1 = 10", "v_2 = 20"],
+    ] {
+        assert_eq!(last(lines), Ok(SequenceVerdict::Context), "{lines:?}");
+    }
+    for lines in [
+        &["2, 5, 8, 11", "a_10 = 30"][..],
+        &["2, 5, 8, 11", "u_2 = 6"],
+        &["d = 4", "a_1 = 3", "a_2 = 8"],
+        &["d = 3", "t_1 = 1", "t_10 = 29"],
+        &["d = 3", "t_1 = 1", "t_n = 3n"],
+    ] {
+        assert!(matches!(last(lines), Ok(SequenceVerdict::Wrong { .. })), "{lines:?}");
+    }
+}
+
+#[test]
 fn nth_term_claims_are_exact_against_the_stated_sequence() {
     let right_a = Ok(SequenceVerdict::Right { name: 'a' });
     // A listed arithmetic start: exact identity green, off-by-one red at the

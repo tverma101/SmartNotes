@@ -239,7 +239,12 @@ named givens, drawings, bare unit expressions and a mass-to-volume conversion
 stay grey: mass and volume differ by a density that the claim does not state.
 Write a space between a number and its unit: `2m = 10` is ambiguous with
 `2*m = 10`, and `1 m = 1` could be a variable equation, so both stay grey
-instead of becoming a false dimensional mismatch. A degree sign cannot start
+instead of becoming a false dimensional mismatch. So does `3 m + 6 = 5 m`,
+where one letter is the only unit and stands beside a bare number. A fraction
+before a unit is read whole, so `30 min = 1/2 h` and `60 km/h * 1/2 h = 30 km`
+are green. With a space beside its bar it can also be a number over a quantity,
+so `10 / 2 s = 5 s^-1` is green. A line that is right only in the reading its
+spaces do not suggest is grey, and so is `60 km / 1/2 h`. A degree sign cannot start
 a variable, so `100°C` is read as one quantity. `m = 2` is likewise not
 classified as a unit claim.
 
@@ -861,7 +866,11 @@ forms. A listed start is a line of comma-separated exact rationals, as in
 `2, 5, 8, 11`, whose first listed value is the first term. A stated term is a
 point line `a_s = value`; stated terms at index 0 or 1 together with the
 common difference line `d = value` state an arithmetic sequence, and together
-with the ratio line `r = value`, with `r` nonzero, state a geometric one. A
+with the ratio line `r = value`, with `r` nonzero, state a geometric one. The
+list gives the terms of the first name written with a subscript, never of `S`
+or `Q`, which are sums and quartiles. A stated term of a name other than `a` or
+`u` needs that list, a general claim or a point claim from index 4 on beside
+it: `m_1`, `m_2` and `r = 3` can be two masses and a distance. A
 `given a(p) = body` definition with parameter `p` states the general term
 directly when the body is an exact polynomial or geometric form in `p`. Every
 context source in the box must state the same exact general term: disagreement
@@ -1950,6 +1959,8 @@ division is the typed claim above).
 | `A = pi*r^2`, `r = 3`, then `A = C*r^2` | Grey: one unknown and no earlier formula for `C` |
 | `given f(x) = x^2`, then `f(x) = x` | Grey: an equation, not an identity claim |
 | `f(2) = 5` in a box with no definition | Grey: no given in this box |
+| `n(S) = 36`, then `n(E) = 6` | Grey: neither line gives a rule for `n` |
+| `y = 2x+3`, `y(1) = 5`, then `y(2) = 7` | Grey: values of `y`, as no one number times 1 and 2 gives both |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = 3` | Green: the branch makes the inverse unique |
 | `given f(x) = x^2, x >= 0`, then `f^-1(9) = -3` | Red: `-3` is outside the written branch |
 | `given f(x) = x^2`, then `f^-1(4) = 2` | Grey: two branches, so no unique inverse |

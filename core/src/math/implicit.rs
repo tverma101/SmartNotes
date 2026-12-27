@@ -3311,6 +3311,7 @@ fn find_exercises(lines: &[&str], claims: &[Vec<String>]) -> (Vec<Exercise>, BTr
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut speaks: BTreeMap<usize, usize> = BTreeMap::new();
     let mut budget = 200usize;
+    let values = super::givens::unknown_values(lines);
     for (i, parts) in claims.iter().enumerate() {
         let Some(claim) = parts.first() else { continue };
         let floor = lines[..i].iter().rposition(|line| defines_function(line)).map_or(0, |at| at + 1);
@@ -3320,7 +3321,11 @@ fn find_exercises(lines: &[&str], claims: &[Vec<String>]) -> (Vec<Exercise>, BTr
         let is_rate = is_differentiated_line(claim) && !has_operator_one_side(claim);
         if !is_rate {
             // Every rate left out starts the lane too, right under its
-            // relation, so it can be shown what it lost.
+            // relation, so it can be shown what it lost. A value `y(0) = -3`
+            // lost none.
+            if values[i] {
+                continue;
+            }
             if let Some(at) = candidates.iter().copied().find(|at| {
                 (*at + 1..i).all(|k| stated(k, &[])) && equations[*at].as_ref().is_some_and(|rel| rel.vars.len() > 1 && is_missing_factor_line(rel, claim))
             }) {
