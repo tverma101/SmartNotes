@@ -409,6 +409,14 @@ fn implicit_deps_list_the_lines_a_red_verdict_used() {
 }
 
 #[test]
+fn a_command_right_after_a_raw_derivative_ends_the_read() {
+    for line in [r"\frac{dy}{dx}\cdot 2 = 4", r"2x + 2y dy/dx\text{ } = 0"] {
+        assert!(matches!(states(&[line])[0], LineState::Unsupported(_)), "{line}");
+    }
+    assert_true(&["x^2 + y^2 = 25", r"2x + 2y\frac{dy}{dx} = 0"]);
+}
+
+#[test]
 fn implicit_verdicts_do_not_depend_on_the_cache() {
     // Derivation verdicts here are fresh, never pair-cached: warming the
     // cache on the same pair in another box changes nothing.
@@ -447,4 +455,34 @@ fn implicit_hostile_lines_stay_grey_without_hanging() {
     assert!(!proved(&got[1]) && !wrong(&got[1]), "{got:?}");
     let got = states(&["y = x^x", "ln(y) = x ln(x)", "y'/y = ln(x) + 1", "y' = x^(10^10) (ln(x) + 1)"]);
     assert!(!proved(&got[3]), "{got:?}");
+}
+
+/// A relation that factors is zero along more than one curve, and dividing
+/// by it in the wrong letter would prove anything.
+#[test]
+fn a_relation_with_a_common_factor_proves_only_what_follows() {
+    let got = states(&["x*y^2 = 4x", "y^2 + 2x y y' = 4"]);
+    assert!(proved(&got[1]), "{got:?}");
+    let got = states(&["x*y^2 = 4x", "y^2 + 2x y y' = 7"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    let got = states(&["(x+1)y^2 = 4(x+1)", "y^2 + 2(x+1) y y' = 7"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    let got = states(&["x^2 y + 3y = 0", "2x y + (x^2 + 3) y' = 2"]);
+    assert!(wrong(&got[1]), "{got:?}");
+    // Take the axis away and only upright lines are left. On the axis itself
+    // the slip `2y` for `-2y` would hold too.
+    for (relation, right, slip) in [
+        ("4y = -2x y", "4y' = -2y - 2x y'", "4y' = -2y - 2x y' + 1"),
+        ("4y = -2x y", "4y' + 2x y' = -2y", "4y' = 2y - 2x y'"),
+        ("y sin(x) = x y", "y' sin(x) + y cos(x) = y + x y'", "y' sin(x) + y cos(x) = y + x y' + 1"),
+        ("x sin(y) = 3sin(y)", "sin(y) + x cos(y) y' = 3cos(y) y'", "sin(y) + x cos(y) y' = 3cos(y) y' + 1"),
+    ] {
+        let got = states(&[relation, right]);
+        assert!(proved(&got[1]), "{got:?}");
+        let got = states(&[relation, slip]);
+        assert!(!proved(&got[1]), "{got:?}");
+    }
+    // Leaving out only the axis `y = 0` is what everyone does.
+    let got = states(&["y^3 = x y", "2y y' = 1"]);
+    assert!(proved(&got[1]), "{got:?}");
 }

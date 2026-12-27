@@ -1371,9 +1371,9 @@ fn trig_turn_value(arg: &Expr, kind: TrigKind) -> Option<ExactConst> {
     let value = const_value(arg)?;
     if value.is_zero() {
         return Some(match kind {
-            TrigKind::Sin | TrigKind::Tan | TrigKind::Cot => ExactConst::zero(),
+            TrigKind::Sin | TrigKind::Tan => ExactConst::zero(),
             TrigKind::Cos | TrigKind::Sec => ExactConst::rational(Rational::ONE),
-            TrigKind::Csc => return None,
+            TrigKind::Csc | TrigKind::Cot => return None,
         });
     }
     let (atom, coeff) = value.as_monomial()?;

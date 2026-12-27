@@ -391,6 +391,7 @@ fn preprocess(text: &str) -> (String, Vec<Spec>) {
     while i < chars.len() {
         // `\frac{dX}{dY}` written raw.
         if chars.get(i) == Some(&'\\') {
+            let from = i;
             let rest: String = chars[i..].iter().collect();
             for cmd in ["\\frac", "\\dfrac"] {
                 if let Some(after) = rest.strip_prefix(cmd) {
@@ -425,14 +426,12 @@ fn preprocess(text: &str) -> (String, Vec<Spec>) {
                     }
                 }
             }
-            if i < chars.len() && chars.get(i) == Some(&'\\') && !out.ends_with(&[SPEC_END]) {
+            // Any other command is kept as written.
+            if i == from {
                 out.push(chars[i]);
                 i += 1;
-                continue;
             }
-            if out.last() == Some(&SPEC_END) {
-                continue;
-            }
+            continue;
         }
         // Parenthesized `(dX)/(dY)` fraction form.
         if chars.get(i) == Some(&'(') && boundary_before(&chars, i) {
@@ -1690,13 +1689,75 @@ struct Relation {
     elim: Option<char>,
 }
 
+/// Whether dividing by the polynomial in this letter keeps to its curve.
+/// What the coefficients share is lost: in `x`, `x y^2 - 4x` keeps the line
+/// `x = 0` and loses `y = 2` and `y = -2`, and everything divides there. A
+/// letter they share (`y x - y^3`) is only an axis, and in any letter but
+/// the one the rates are taken in only upright lines are lost.
+fn keeps_curve(num: &Poly, letter: char) -> bool {
+    if !matches!(letter, 'x' | 't') {
+        return true;
+    }
+    let parts: Vec<Poly> = split_poly_elim(num, &Atom::Var(letter))
+        .into_values()
+        .filter(|part| !part.terms.is_empty())
+        .map(|part| without_shared_letters(&part))
+        .collect();
+    parts.iter().any(|part| part.terms.len() == 1)
+        || parts.iter().enumerate().any(|(i, a)| parts[i + 1..].iter().any(|b| never_both_zero(a, b)))
+}
+
+/// Whether the axis and upright lines are all there is: `4y = -2x y` is `y = 0`
+/// or `x = -2`. Nobody means either as the curve, and a line that holds on
+/// one of them says nothing about the working.
+fn only_lines(num: &Poly) -> bool {
+    let rest = without_shared_letters(num);
+    ['x', 't'].iter().any(|&letter| names_other_letter(num, letter) && !names_other_letter(&rest, letter))
+}
+
+/// Whether a letter other than this one stands in the polynomial, alone or
+/// inside a sine, root or power.
+fn names_other_letter(poly: &Poly, letter: char) -> bool {
+    let other = |text: &str| {
+        text.split(|c: char| !c.is_alphabetic()).any(|word| word.len() == 1 && word != "e" && !word.starts_with(letter))
+    };
+    poly.terms.keys().flat_map(|mono| mono.keys()).any(|atom| match atom {
+        Atom::Var(c) => *c != letter,
+        Atom::Pi | Atom::Eu => false,
+        Atom::Ln(text) | Atom::Pow(text) | Atom::Root(text, _) | Atom::Sin(text) | Atom::Cos(text) => other(text),
+    })
+}
+
+/// A polynomial divided by the letters every one of its terms has.
+fn without_shared_letters(poly: &Poly) -> Poly {
+    let mut shared = poly.terms.keys().next().cloned().unwrap_or_default();
+    shared.retain(|atom, by| {
+        *by = poly.terms.keys().map(|mono| mono.get(atom).copied().unwrap_or(0)).min().unwrap_or(0);
+        *by > 0
+    });
+    let terms = poly.terms.iter().map(|(mono, coeff)| {
+        let mut mono = mono.clone();
+        for (atom, by) in &shared {
+            if let Some(power) = mono.get_mut(atom) {
+                *power -= by;
+            }
+        }
+        mono.retain(|_, power| *power > 0);
+        (mono, *coeff)
+    });
+    Poly { terms: terms.collect() }
+}
+
 /// The elimination letter: smallest positive degree in the polynomial,
-/// ties to the last letter written.
+/// ties to the last letter written. None where only lines are left.
 fn choose_elim(vars: &[char], num: &Poly) -> Option<char> {
+    if only_lines(num) {
+        return None;
+    }
     let mut best: Option<(u32, char)> = None;
     for v in vars {
         let deg = num.degree_in(&Atom::Var(*v));
-        if deg == 0 {
+        if deg == 0 || !keeps_curve(num, *v) {
             continue;
         }
         match best {
@@ -3323,6 +3384,7 @@ fn find_exercises(lines: &[&str], claims: &[Vec<String>]) -> (Vec<Exercise>, BTr
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut speaks: BTreeMap<usize, usize> = BTreeMap::new();
     let mut budget = 200usize;
+    let values = super::givens::unknown_values(lines);
     for (i, parts) in claims.iter().enumerate() {
         let Some(claim) = parts.first() else { continue };
         let floor = lines[..i].iter().rposition(|line| defines_function(line)).map_or(0, |at| at + 1);
@@ -3332,7 +3394,11 @@ fn find_exercises(lines: &[&str], claims: &[Vec<String>]) -> (Vec<Exercise>, BTr
         let is_rate = is_differentiated_line(claim) && !has_operator_one_side(claim);
         if !is_rate {
             // Every rate left out starts the lane too, right under its
-            // relation, so it can be shown what it lost.
+            // relation, so it can be shown what it lost. A value `y(0) = -3`
+            // lost none.
+            if values[i] {
+                continue;
+            }
             if let Some(at) = candidates.iter().copied().find(|at| {
                 (*at + 1..i).all(|k| stated(k, &[])) && equations[*at].as_ref().is_some_and(|rel| rel.vars.len() > 1 && is_missing_factor_line(rel, claim))
             }) {
