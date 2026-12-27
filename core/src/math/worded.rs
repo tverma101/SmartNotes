@@ -42,8 +42,8 @@ fn split_on_words(text: &str, words: &[&str]) -> Vec<String> {
             b')' | b']' | b'}' => depth -= 1,
             _ => {
                 if depth == 0 {
-                    let rest = &text[at..];
-                    if let Some(word) = words.iter().find(|word| rest.starts_with(**word)) {
+                    let rest = &bytes[at..];
+                    if let Some(word) = words.iter().find(|word| rest.starts_with(word.as_bytes())) {
                         parts.push(text[start..at].trim().to_string());
                         at += word.len();
                         start = at;

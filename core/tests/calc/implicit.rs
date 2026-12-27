@@ -304,6 +304,14 @@ fn implicit_deps_list_the_lines_a_red_verdict_used() {
 }
 
 #[test]
+fn a_command_right_after_a_raw_derivative_ends_the_read() {
+    for line in [r"\frac{dy}{dx}\cdot 2 = 4", r"2x + 2y dy/dx\text{ } = 0"] {
+        assert!(matches!(states(&[line])[0], LineState::Unsupported(_)), "{line}");
+    }
+    assert_true(&["x^2 + y^2 = 25", r"2x + 2y\frac{dy}{dx} = 0"]);
+}
+
+#[test]
 fn implicit_verdicts_do_not_depend_on_the_cache() {
     // Derivation verdicts here are fresh, never pair-cached: warming the
     // cache on the same pair in another box changes nothing.

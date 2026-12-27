@@ -96,7 +96,7 @@ pub(in crate::math) use self::derivative::{
     calc_exprs_equal, derivative_claim_exprs, diff_expr, entire_everywhere, expr_node_count,
     expr_restrictions, exact_value, poly_term_expr, restrictions_all_covered, Restrict,
 };
-pub(crate) use self::definite::{no_value_at, rounds_to};
+pub(crate) use self::definite::{no_value_at, rounds_to, rounds_to_whole};
 // Used by the worked steps, which come over in a later PR.
 #[allow(unused_imports)]
 pub(crate) use self::exp_solve::{closed_roots, solves, solves_alone};
@@ -206,6 +206,7 @@ pub use self::functions::{FunctionScope, FunctionVerdict};
 pub use self::subscripts::{SubscriptScope, SubscriptVerdict};
 pub use self::givens::{is_claim as is_given_claim, is_definition_line, GivenScope};
 pub(in crate::math) use self::givens::one_var_definition;
+pub(crate) use self::givens::unknown_values;
 pub use self::probability::{
     is_claim as is_probability_claim, is_model_line as is_probability_model_line, ProbabilityScope,
 };

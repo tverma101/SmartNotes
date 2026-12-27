@@ -1461,13 +1461,20 @@ pub(crate) fn rounds_to(actual: &str, claimed: &str) -> bool {
     let Some((_, places)) = claimed.split_once('.') else {
         return false;
     };
-    if !places.bytes().all(|b| b.is_ascii_digit()) || places.is_empty() || places.len() > 12 {
-        return false;
-    }
+    places.bytes().all(|b| b.is_ascii_digit()) && (1..=12).contains(&places.len()) && nearest(actual, claimed, places.len() as i32)
+}
+
+/// Whether a claim is the true value rounded to a whole number, such as `4`
+/// for `sqrt(17)`.
+pub(crate) fn rounds_to_whole(actual: &str, claimed: &str) -> bool {
+    crate::numeric::is_whole(claimed) && nearest(actual, claimed.trim(), 0)
+}
+
+fn nearest(actual: &str, claimed: &str, places: i32) -> bool {
     let (Some(actual), Ok(claimed)) = (decimal(actual), claimed.parse::<f64>()) else {
         return false;
     };
-    (actual - claimed).abs() <= 0.5 * 10f64.powi(-(places.len() as i32)) * (1.0 + 1e-6)
+    (actual - claimed).abs() <= 0.5 * 10f64.powi(-places) * (1.0 + 1e-6)
 }
 
 /// A closed value as a decimal.
