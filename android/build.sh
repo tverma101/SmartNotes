@@ -383,9 +383,9 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     fi
     check_sha "$BT_SHA" "$BUNDLETOOL"
     java -jar "$BUNDLETOOL" build-bundle --modules="$OUT/base.zip" --output="$OUT/SmartNotes.unsigned.aab"
-    jarsigner -keystore "$RELEASE_KS" -storetype "${SMARTNOTES_RELEASE_KEYSTORE_TYPE:-PKCS12}" \
-        -storepass "$RELEASE_KS_PASS" -keypass "$RELEASE_KEY_PASS" \
-        "$OUT/SmartNotes.unsigned.aab" "$RELEASE_ALIAS"
+    . ./signing.sh
+    sign_bundle "$RELEASE_KS" "${SMARTNOTES_RELEASE_KEYSTORE_TYPE:-PKCS12}" \
+        "$OUT/SmartNotes.unsigned.aab" "$RELEASE_ALIAS" "$RELEASE_KS_PASS" "$RELEASE_KEY_PASS"
     mv "$OUT/SmartNotes.unsigned.aab" "$OUT/SmartNotes.aab"
     jarsigner -verify "$OUT/SmartNotes.aab" >/dev/null
     ls -lh "$OUT/SmartNotes.aab"
