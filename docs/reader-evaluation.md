@@ -15,7 +15,7 @@ This was a screening pass, not an accuracy claim about real handwriting.
   Python 3.12 environment outside the repository. Model files stayed in
   out-of-Git caches and were not committed.
 - One setup attempt per candidate, both inside the 60-minute cap. No training,
-  fine-tuning, device lane, cloud account or network call during inference.
+  fine-tuning, device run, cloud account or network call during inference.
 - Raw exact means the candidate's string matched the fixture transcript
   byte-for-byte. Mapped exact applies only syntax normalization: Unicode
   minus/hyphen equivalence, `²` ↔ `^2`, and `x^{2}` → `x^2`. No mathematical
@@ -95,7 +95,7 @@ Revisit only when one of these is true:
 
 1. A candidate exposes calibrated per-line confidence and an offline Android
    runtime path, with a measured p95 latency budget on a real tablet.
-2. A device lane is authorized to measure these same two candidates on the
+2. A device run is authorized to measure these same two candidates on the
    target hardware with a public, licensed fixture set.
 
 Next small slices if revisited, in order:

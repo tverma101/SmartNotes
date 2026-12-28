@@ -6,7 +6,7 @@
 
 use app::app::{App, Ask, Can, ExplainerSave, Keys, Kind, Phase, Pointer};
 use app::explainer::{
-    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, Transport,
+    ExplainerReply, ExplainerRequest, ExplainerSettings, ExplainerSink, HttpMethod, Transport,
 };
 use app::gpu::Screen;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle};
@@ -53,7 +53,9 @@ enum Msg {
     },
     Hover,
     Back(SyncSender<bool>),
+    Escape(SyncSender<bool>),
     Save(SyncSender<()>),
+    Restore(SyncSender<bool>),
     Key(char),
     Done {
         what: c_int,
@@ -122,6 +124,7 @@ const READER_CANCEL: i64 = 21;
 #[allow(dead_code)]
 const READER_ENABLED: i64 = 22;
 const READER_DELETE: i64 = 23;
+const FULL: i64 = 24;
 
 /// What Java should do next: `(what, full 64-bit id)`.
 static ASKS: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
@@ -210,6 +213,7 @@ fn pass_on(asks: Vec<Ask>) {
                     Keys::Off => 0,
                     Keys::Text => 1,
                     Keys::Literal => 2,
+                    Keys::Address => 3,
                 },
             ),
             Ask::Picture(id) => (PICTURE, id),
@@ -229,6 +233,7 @@ fn pass_on(asks: Vec<Ask>) {
             Ask::Owner => (OWNER, 0),
             Ask::Awake(on) => (AWAKE, on as u64),
             Ask::Dark(on) => (DARK, on as u64),
+            Ask::Full(on) => (FULL, on as u64),
             Ask::Record(id) => (RECORD, id),
             Ask::StopRecording => (STOP_RECORDING, 0),
             Ask::Play(id) => (PLAY, id),
@@ -482,7 +487,12 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     let same_window = out.as_ref().is_some_and(|(_, cur)| cur.0 == window.0);
                     let (dw, dh) = (w as f32 / density, h as f32 / density);
                     match &mut app {
-                        Some(a) => a.resize(dw, dh, density),
+                        Some(a) => {
+                            a.resize(dw, dh, density);
+                            // A new surface can mean a new activity, which
+                            // starts with the system's bars shown.
+                            a.shell_attached();
+                        }
                         None => {
                             let cfg = config().clone();
                             // Older builds left a plaintext key file here
@@ -574,6 +584,15 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     }
                     let _ = done.send(());
                 }
+                Msg::Restore(done) => {
+                    let available = if let Some(a) = &mut app {
+                        a.restored();
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = done.send(available);
+                }
                 Msg::Key(c) => {
                     if let Some(a) = &mut app {
                         a.key(c);
@@ -584,7 +603,6 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     match what as i64 {
                         KEYBOARD => a.keyboard_gone(),
                         PICTURE | CAMERA => a.picture_ready(id),
-                        RESTORE => a.restored(),
                         OWNER => a.owner_here(),
                         PDF => {
                             let name = take_pdf_name(id);
@@ -698,12 +716,18 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                 Msg::Back(done) => {
                     let _ = done.send(app.as_mut().is_some_and(|a| a.back()));
                 }
+                Msg::Escape(done) => {
+                    let _ = done.send(app.as_mut().is_some_and(|a| a.escape()));
+                }
             }
             next = rx.try_recv().ok();
         }
         let Some(a) = &mut app else { continue };
         pass_on(std::mem::take(&mut a.asks));
         let Some((screen, _)) = &mut out else {
+            // Nothing is drawn out of view, so no frame saves what just came
+            // in, and Android may end the process at any time.
+            a.save_pending();
             continue;
         };
         let t = now();
@@ -738,11 +762,19 @@ struct ExplainSink;
 
 impl ExplainerSink for ExplainSink {
     fn send(&self, request: ExplainerRequest) -> bool {
+        let method = match request.method {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+        };
         let _ = std::fs::write(
             dir().join(format!("explain-{}.json", request.id)),
             serde_json::json!({
                 "url": request.url,
                 "body": request.body,
+                "method": method,
+                "key_optional": request.key_optional,
+                "with_key": request.with_key,
+                "max_bytes": request.max_bytes,
                 "timeout_ms": request.timeout_secs * 1000,
             })
             .to_string(),
@@ -1083,6 +1115,16 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_back(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_escape(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u8 {
+    let (tx, rx) = sync_channel(1);
+    send(Msg::Escape(tx));
+    rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false) as u8
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_tverma101_smartnotes_Pad_night(
     _: *mut c_void,
     _: *mut c_void,
@@ -1118,6 +1160,19 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_key(
     if let Some(c) = char::from_u32(c as u32) {
         send(Msg::Key(c));
     }
+}
+
+/// A validated restore owns the fixed staging directory until core returns.
+/// No timeout: only a file worker waits, and releasing it earlier would let
+/// another operation replace staging while the queued restore still needs it.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_restored(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u8 {
+    let (tx, rx) = sync_channel(1);
+    send(Msg::Restore(tx));
+    rx.recv().unwrap_or(false) as u8
 }
 
 /// Something Java was asked for is ready, or failed.

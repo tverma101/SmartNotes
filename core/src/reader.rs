@@ -14,16 +14,17 @@
 
 use crate::check::{check_with_cache, check_with_cache_and_deps, CheckCache, LineState};
 use crate::line_input::{build, Input};
-use crate::lines::Group;
+use crate::lines::{Group, Layout};
 use crate::math::{check_bracket, check_partial, parse_cell, CellVerdict, DivKind, StepError};
 use crate::model::{Id, Item, Note};
+use crate::reading::typed;
 use crate::transcript::{canonical, VERSION as TRANSCRIPT_VERSION};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 46;
+pub(crate) const CHECKER_VERSION: u64 = 50;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;
@@ -206,10 +207,19 @@ pub struct Stats {
 
 /// The checker states and the confident transcript lines they came from.
 /// Transcripts stay with the open note for feedback and are never saved.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
     pub states: Vec<LineState>,
     pub texts: Vec<String>,
+    /// Aligned with `texts`: what a line ending in a bare '=' comes to when
+    /// every reading agrees on it, else None. A hint for drawing, never a
+    /// verdict, and never saved.
+    pub answers: Vec<Option<String>>,
+    /// One per line: its read as the checker took it, strength and
+    /// alternatives included, in the exact notation. When the writer types
+    /// one line, the others are checked again from these, never made any
+    /// surer by it. Empty for long-division cells.
+    pub reads: Vec<Read>,
 }
 
 /// One settled question handed to a reader outside core. A missing input is
@@ -232,8 +242,20 @@ pub struct Batch {
     pub freeform: bool,
     /// Optional spatial block id per grouped line for freeform blank pages,
     /// computed from page-space line geometry so separate columns or problems
-    /// separated by a blank gap are checked independently.
-    pub freeform_blocks: Option<Vec<usize>>,
+    /// separated by a blank gap are checked independently, and each line's
+    /// neighbour on its row, so a row cut in two is not judged in pieces.
+    pub freeform_blocks: Option<Layout>,
+    /// What the writer typed each line says, in line order; empty when
+    /// nothing was typed. Travels with the batch like the premise does.
+    pub stated: Vec<Option<String>>,
+}
+
+impl Batch {
+    /// Whether a shell should read line `at`. One the writer typed needs no
+    /// read, and does not stop the lines below it from being read.
+    pub fn needs_read(&self, at: usize) -> bool {
+        !matches!(self.stated.get(at), Some(Some(_)))
+    }
 }
 
 /// How a scaffold batch's cell reads assemble into line states. Cell
@@ -390,7 +412,7 @@ impl LineReadCache {
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {
     entries: HashMap<(Id, usize), Entry>,
-    order: VecDeque<(Id, usize)>,
+    order: crate::lru::Lru<(Id, usize)>,
     capacity: usize,
     stats: Stats,
 }
@@ -430,9 +452,9 @@ struct Entry {
     reader: u32,
     format: TextFormat,
     reads: HashMap<u64, Read>,
-    read_order: VecDeque<u64>,
+    read_order: crate::lru::Lru<u64>,
     proofs: HashMap<ProofKey, Vec<LineState>>,
-    proof_order: VecDeque<ProofKey>,
+    proof_order: crate::lru::Lru<ProofKey>,
     steps: CheckCache,
 }
 
@@ -442,9 +464,9 @@ impl Default for Entry {
             reader: 1,
             format: TextFormat::Exact,
             reads: HashMap::new(),
-            read_order: VecDeque::new(),
+            read_order: crate::lru::Lru::new(),
             proofs: HashMap::new(),
-            proof_order: VecDeque::new(),
+            proof_order: crate::lru::Lru::new(),
             steps: CheckCache::new(),
         }
     }
@@ -452,13 +474,13 @@ impl Default for Entry {
 
 impl Cache {
     pub fn new() -> Self {
-        Cache { entries: HashMap::new(), order: VecDeque::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
+        Cache { entries: HashMap::new(), order: crate::lru::Lru::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
     }
 
     pub fn set_capacity(&mut self, questions: usize) {
         self.capacity = questions.max(1);
         while self.entries.len() > self.capacity {
-            if let Some(old) = self.order.pop_front() {
+            if let Some(old) = self.order.pop_oldest() {
                 self.entries.remove(&old);
             }
         }
@@ -506,18 +528,29 @@ impl Cache {
         let format = reader.format();
         let freeform = note.questions.get(q).is_some_and(|qq| qq.auto);
         let (mut reads, mut proofs) = (0, 0);
-        let (states, texts) = {
+        let (states, texts, answers, heard) = {
             let entry = self.entry((note.id, q));
             entry.ready(version, format);
             let mut texts = Vec::new();
             let mut raw_alternatives: Vec<Vec<String>> = Vec::new();
             let mut min_probs: Vec<Option<f64>> = Vec::new();
+            let mut heard: Vec<Read> = Vec::new();
+            // A line the writer typed is taken as typed, never read.
+            let stated = note.stated(q);
             if freeform {
-                for input in inputs.iter() {
+                for (input, said) in inputs.iter().zip(&stated) {
+                    if let Some(said) = said {
+                        heard.push(typed(said));
+                        texts.push(said.clone());
+                        raw_alternatives.push(Vec::new());
+                        min_probs.push(Some(1.0));
+                        continue;
+                    }
                     let read = match input {
                         Ok(input) => entry.read(input, reader, &mut reads),
                         Err(_) => Read::unsure(),
                     };
+                    heard.push(exact_read(&read, format));
                     if let Some(text) = transcript(&read, format) {
                         texts.push(text);
                         raw_alternatives.push(read.alternatives.clone());
@@ -529,15 +562,24 @@ impl Cache {
                     }
                 }
             } else {
-                for input in inputs.iter() {
+                for (input, said) in inputs.iter().zip(&stated) {
+                    if let Some(said) = said {
+                        heard.push(typed(said));
+                        texts.push(said.clone());
+                        raw_alternatives.push(Vec::new());
+                        min_probs.push(Some(1.0));
+                        continue;
+                    }
                     let Ok(input) = input else { break };
                     let read = entry.read(input, reader, &mut reads);
                     let Some(text) = transcript(&read, format) else { break };
+                    heard.push(exact_read(&read, format));
                     texts.push(text);
                     raw_alternatives.push(read.alternatives.clone());
                     min_probs.push(read.min_prob);
                 }
             }
+            heard.resize(groups.len(), Read::unsure());
             // An accepted printed premise is the previous line the ink is
             // judged against: exact text-layer text (never the handwriting
             // reader's LaTeX format), with no alternatives. It takes part only
@@ -595,7 +637,7 @@ impl Cache {
                 }
                 _ => raw_alternatives.clone(),
             };
-            let blocks = freeform.then(|| crate::lines::freeform_blocks(&groups));
+            let blocks = freeform.then(|| layout(note, q));
             let key = proof_key(
                 version,
                 format,
@@ -604,10 +646,11 @@ impl Cache {
                 &full_probs,
                 count,
                 freeform,
-                blocks.clone(),
+                blocks.as_ref().map(Layout::key),
             );
-            let states = if let Some(states) = entry.proofs.get(&key) {
-                states.clone()
+            let states = if entry.proofs.contains_key(&key) {
+                entry.proof_order.touch(&key);
+                entry.proofs[&key].clone()
             } else {
                 proofs += 1;
                 let states = if freeform {
@@ -615,7 +658,7 @@ impl Cache {
                         &full_texts,
                         &full_alts,
                         &full_probs,
-                        blocks.as_deref(),
+                        blocks.as_ref(),
                         &mut entry.steps,
                     )
                 } else {
@@ -631,24 +674,43 @@ impl Cache {
                 entry.remember(key, &states);
                 states
             };
+            // Live answers are worked out from the readings either way: one
+            // exact evaluation per line, from alternatives the proof cache
+            // does not keep.
+            let mut answers = crate::live::answers(&full_texts, &full_alts, &vec![freeform; full_texts.len()]);
+            if freeform {
+                hush_torn(&mut answers, &full_texts, blocks.as_ref());
+            }
             match premise {
-                Some(_) if !texts.is_empty() => (strip_premise(states), texts),
-                _ => (states, texts),
+                Some(_) if !texts.is_empty() => {
+                    answers.drain(..1);
+                    (strip_premise(states), texts, answers, heard)
+                }
+                _ => (states, texts, answers, heard),
             }
         };
         self.stats.reads += reads;
         self.stats.proofs += proofs;
-        Outcome { states, texts }
+        Outcome { states, texts, answers, reads: heard }
+    }
+
+    /// Drops every cached question for one note, called when the note is
+    /// deleted so its readings and proofs do not stay resident.
+    pub fn forget_note(&mut self, note: Id) {
+        self.entries.retain(|(id, _), _| *id != note);
+        self.order.retain(|(id, _)| *id != note);
     }
 
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
-        if !self.entries.contains_key(&key) {
+        if self.entries.contains_key(&key) {
+            self.order.touch(&key);
+        } else {
             while self.entries.len() >= self.capacity {
-                let Some(old) = self.order.pop_front() else { break };
+                let Some(old) = self.order.pop_oldest() else { break };
                 self.entries.remove(&old);
             }
             self.entries.insert(key, Entry::default());
-            self.order.push_back(key);
+            self.order.touch(&key);
         }
         self.entries.get_mut(&key).expect("entry")
     }
@@ -673,31 +735,35 @@ impl Entry {
     }
 
     fn read(&mut self, input: &Input, reader: &mut dyn LineReader, misses: &mut usize) -> Read {
-        if let Some(read) = self.reads.get(&input.fingerprint) {
-            return read.clone();
+        if self.reads.contains_key(&input.fingerprint) {
+            self.read_order.touch(&input.fingerprint);
+            return self.reads[&input.fingerprint].clone();
         }
         *misses += 1;
         // The reader's one declaration governs every line; a read carries
         // text and confidence only.
         let read = reader.read(input);
-        if self.reads.len() >= MAX_READS {
-            if let Some(old) = self.read_order.pop_front() {
-                self.reads.remove(&old);
-            }
+        while self.reads.len() >= MAX_READS {
+            let Some(old) = self.read_order.pop_oldest() else { break };
+            self.reads.remove(&old);
         }
         self.reads.insert(input.fingerprint, read.clone());
-        self.read_order.push_back(input.fingerprint);
+        self.read_order.touch(&input.fingerprint);
         read
     }
 
     fn remember(&mut self, key: ProofKey, states: &[LineState]) {
-        if self.proofs.len() >= MAX_PROOFS {
-            if let Some(old) = self.proof_order.pop_front() {
-                self.proofs.remove(&old);
-            }
+        if self.proofs.contains_key(&key) {
+            self.proof_order.touch(&key);
+            self.proofs.insert(key, states.to_vec());
+            return;
+        }
+        while self.proofs.len() >= MAX_PROOFS {
+            let Some(old) = self.proof_order.pop_oldest() else { break };
+            self.proofs.remove(&old);
         }
         self.proofs.insert(key.clone(), states.to_vec());
-        self.proof_order.push_back(key);
+        self.proof_order.touch(&key);
     }
 }
 
@@ -969,6 +1035,29 @@ fn translated_alternatives(raw: &[String], format: TextFormat, main: &str) -> Ve
     kept
 }
 
+/// A read as the checker takes it: its transcript and alternatives in the
+/// exact notation, its strength unchanged, and unsure when it has no
+/// transcript. An alternative with no translation stays as an empty one,
+/// which has none in the exact notation either.
+fn exact_read(read: &Read, format: TextFormat) -> Read {
+    let Some(text) = transcript(read, format) else { return Read::unsure() };
+    let alternatives = translated_alternatives(&read.alternatives, format, &text).into_iter().map(Option::unwrap_or_default).collect();
+    Read { alternatives, min_prob: read.min_prob, ..Read::sure(text) }
+}
+
+/// The reads of one question in the exact notation, with every line the
+/// writer typed in place of its read.
+pub(crate) fn with_stated(reads: &[Read], format: TextFormat, stated: &[Option<String>]) -> Vec<Read> {
+    reads
+        .iter()
+        .enumerate()
+        .map(|(l, read)| match stated.get(l) {
+            Some(Some(said)) => typed(said),
+            _ => exact_read(read, format),
+        })
+        .collect()
+}
+
 /// The outcome for reads returned from outside core. Only confident
 /// transcripts reach the checker; the first unsure row ends the prefix and
 /// every row after it stays grey. Alternatives on the confident prefix
@@ -1025,7 +1114,7 @@ pub fn outcome_with_options_and_blocks_cached(
     cache: &mut CheckCache,
     premise: Option<&str>,
     freeform: bool,
-    freeform_blocks: Option<&[usize]>,
+    freeform_blocks: Option<&Layout>,
 ) -> Outcome {
     let premise = premise
         .and_then(|t| canonical(TextFormat::Exact, t))
@@ -1053,9 +1142,13 @@ pub fn outcome_with_options_and_blocks_cached(
     }
     let ink_texts: Vec<String> = texts[1..].to_vec();
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len() + 1, cache, freeform);
+    let mut answers = crate::live::answers(&texts, &alternatives, &vec![freeform; texts.len()]);
+    answers.drain(..1);
     Outcome {
         states: strip_premise(states),
         texts: ink_texts,
+        answers,
+        reads: reads.iter().map(|read| exact_read(read, format)).collect(),
     }
 }
 
@@ -1064,7 +1157,7 @@ fn outcome_inner(
     format: TextFormat,
     cache: &mut CheckCache,
     freeform: bool,
-    freeform_blocks: Option<&[usize]>,
+    freeform_blocks: Option<&Layout>,
 ) -> Outcome {
     if freeform {
         return outcome_freeform(reads, format, cache, freeform_blocks);
@@ -1080,7 +1173,9 @@ fn outcome_inner(
         min_probs.push(read.min_prob);
     }
     let states = states_for_texts(&texts, &alternatives, &min_probs, reads.len(), cache, false);
-    Outcome { states, texts }
+    let answers = crate::live::answers(&texts, &alternatives, &[]);
+    let reads = reads.iter().map(|read| exact_read(read, format)).collect();
+    Outcome { states, texts, answers, reads }
 }
 
 /// Checks a blank freeform page partitioned by spatial block ids (when given)
@@ -1091,7 +1186,7 @@ fn outcome_freeform(
     reads: &[Read],
     format: TextFormat,
     cache: &mut CheckCache,
-    freeform_blocks: Option<&[usize]>,
+    freeform_blocks: Option<&Layout>,
 ) -> Outcome {
     let n = reads.len();
     let mut texts = Vec::with_capacity(n);
@@ -1109,10 +1204,13 @@ fn outcome_freeform(
         }
     }
     let states = states_for_freeform_blocks(&texts, &alternatives, &min_probs, freeform_blocks, cache);
-    Outcome { states, texts }
+    let mut answers = crate::live::answers(&texts, &alternatives, &vec![true; texts.len()]);
+    hush_torn(&mut answers, &texts, freeform_blocks);
+    let reads = reads.iter().map(|read| exact_read(read, format)).collect();
+    Outcome { states, texts, answers, reads }
 }
 
-fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
+fn block_index_lists(len: usize, blocks: Option<&Layout>) -> Vec<Vec<usize>> {
     let Some(blocks) = blocks.filter(|b| b.len() == len) else {
         return if len == 0 { Vec::new() } else { vec![(0..len).collect()] };
     };
@@ -1129,20 +1227,100 @@ fn block_index_lists(len: usize, blocks: Option<&[usize]>) -> Vec<Vec<usize>> {
     groups
 }
 
+/// The lines of a blank page that are only pieces of a row its grouping cut
+/// at a wide gap: `5 +` and `1 = 6` from `5 + 1 = 6`. Two whole equations
+/// side by side leave no operator hanging between them, so they stay lines.
+/// So does a line the writer typed the rest of its row into: the pieces
+/// beside it are then said already.
+fn torn_pieces(texts: &[String], layout: Option<&Layout>) -> Vec<usize> {
+    let relation = |c: char| "=<>≤≥≠≈→".contains(c);
+    let operator = |c: char| "+*×·/÷^".contains(c);
+    let minus = |c: char| "-−±".contains(c);
+    let n = texts.len();
+    let layout = layout.filter(|layout| layout.len() == n && layout.typed.len() == n);
+    let texts: Vec<String> = texts.iter().map(|text| text.split_whitespace().collect()).collect();
+    let left = |i: usize| layout.and_then(|layout| layout.left[i]);
+    let typed = |i: usize| layout.is_some_and(|layout| layout.typed[i]);
+    // Unread, and narrow enough to be the sign between its neighbours.
+    let sign = |i: usize| texts[i].is_empty() && layout.is_some_and(|layout| layout.small[i]);
+    // A typed line that also says this part of its row.
+    let says = |i: usize, part: &str| typed(i) && !part.is_empty() && part.len() < texts[i].len();
+    let mut torn = vec![false; n];
+    let (mut says_left, mut says_right) = (vec![false; n], vec![false; n]);
+    for i in 0..n {
+        // What the row says from each line further left up to this one, but
+        // for this one and but for that one.
+        let (mut before, mut after) = (String::new(), texts[i].clone());
+        let mut row = vec![i];
+        while let Some(l) = left(row[row.len() - 1]) {
+            before.insert_str(0, &texts[l]);
+            row.push(l);
+            if says(i, &before) && texts[i].starts_with(&before) {
+                says_left[i] = true;
+                row[1..].iter().for_each(|&piece| torn[piece] = true);
+            }
+            if says(l, &after) && texts[l].ends_with(&after) {
+                says_right[l] = true;
+                row[..row.len() - 1].iter().for_each(|&piece| torn[piece] = true);
+            }
+            after.insert_str(0, &texts[l]);
+        }
+    }
+    for (i, text) in texts.iter().enumerate() {
+        let beside = left(i);
+        let before = beside.map_or("", |l| texts[l].as_str());
+        // A minus may also open an equation of its own (`-x = 3`), but
+        // beside other work nothing tells the two apart.
+        let hangs = text.starts_with(operator)
+            || before.ends_with(|c| operator(c) || minus(c))
+            || text.starts_with(minus) && !before.is_empty() && !is_label(before);
+        // `=` beside a whole equation goes on from the line above it.
+        let goes_on = text.starts_with(relation) && !before.is_empty() && !before.contains(relation);
+        // Beside a typed line, an unread one is a sign only between two.
+        let after_sign = beside.is_some_and(|l| sign(l) && (!typed(i) || left(l).is_some()));
+        torn[i] |= (hangs || goes_on || after_sign) && !says_left[i];
+        if let Some(l) = beside {
+            let before_sign = sign(i) && (!typed(l) || (0..n).any(|r| left(r) == Some(i)));
+            torn[l] |= (hangs || before_sign) && !says_right[l];
+        }
+    }
+    (0..n).filter(|&i| torn[i] && !texts[i].is_empty()).collect()
+}
+
+/// Whether text beside an equation numbers it, as `(a)`, `2)` or `1.` does.
+fn is_label(text: &str) -> bool {
+    let name = text.trim_start_matches('(').trim_end_matches([')', '.']);
+    name.len() < text.len() && name.len() <= 2 && name.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Takes back the live answers of [`torn_pieces`]: `1 =` after `10 -` is not 1.
+fn hush_torn(answers: &mut [Option<String>], texts: &[String], layout: Option<&Layout>) {
+    for torn in torn_pieces(texts, layout) {
+        answers[torn] = None;
+    }
+}
+
 fn states_for_freeform_blocks(
     texts: &[String],
     alternatives: &[Vec<Option<String>>],
     min_probs: &[Option<f64>],
-    blocks: Option<&[usize]>,
+    blocks: Option<&Layout>,
     cache: &mut CheckCache,
 ) -> Vec<LineState> {
     let n = texts.len();
     let mut states = vec![LineState::Unsupported(StepError::Unreadable); n];
+    // A piece of a row says nothing on its own, so it is neither judged nor
+    // the line before another.
+    let mut whole: Vec<bool> = texts.iter().map(|text| !text.is_empty()).collect();
+    for torn in torn_pieces(texts, blocks) {
+        whole[torn] = false;
+        states[torn] = LineState::Unsupported(StepError::TornRow);
+    }
     for group in block_index_lists(n, blocks) {
         let mut pos = 0;
         while pos < group.len() {
             let first_idx = group[pos];
-            if texts[first_idx].is_empty() {
+            if !whole[first_idx] {
                 pos += 1;
                 continue;
             }
@@ -1153,7 +1331,7 @@ fn states_for_freeform_blocks(
             let mut end = pos + 1;
             while end < group.len() {
                 let idx = group[end];
-                if texts[idx].is_empty() {
+                if !whole[idx] {
                     break;
                 }
                 seg_indices.push(idx);
@@ -1211,7 +1389,7 @@ pub(crate) fn outcome_from_reads(reads: &[Read], format: TextFormat) -> Outcome 
     outcome_from_reads_cached(reads, format, &mut CheckCache::new())
 }
 
-pub(crate) type LineBatchInputs = (Vec<Option<Input>>, Option<Vec<usize>>);
+pub(crate) type LineBatchInputs = (Vec<Option<Input>>, Option<Layout>);
 
 /// Returns a question's reader inputs and, for blank freeform (`auto`) pages,
 /// the spatial block id per grouped line.
@@ -1223,8 +1401,15 @@ pub(crate) fn inputs_and_blocks(note: &Note, q: usize) -> Option<LineBatchInputs
     if groups.is_empty() {
         return None;
     }
-    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| crate::lines::freeform_blocks(&groups));
+    let blocks = note.questions.get(q).is_some_and(|qq| qq.auto).then(|| layout(note, q));
     Some((groups.iter().map(|g| build(&strokes, g).ok()).collect(), blocks))
+}
+
+/// How the lines of a blank page's question sit, and which were typed over.
+pub(crate) fn layout(note: &Note, q: usize) -> Layout {
+    let mut layout = crate::lines::freeform_blocks(&note.rows(q).groups);
+    layout.typed = note.stated(q).iter().map(Option::is_some).collect();
+    layout
 }
 
 /// The per-cell reader inputs for a question's long-division scaffold,
@@ -1331,6 +1516,8 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
         return Outcome {
             states: vec![LineState::Unsupported(StepError::LongDivisionForm); batch.lines],
             texts: vec![String::new(); batch.lines],
+            answers: vec![None; batch.lines],
+            reads: Vec::new(),
         };
     }
     let transcripts: Vec<Option<String>> = reads.iter().map(|r| transcript(r, format)).collect();
@@ -1495,12 +1682,14 @@ pub fn scaffold_outcome(reads: &[Read], format: TextFormat, batch: &ScaffoldBatc
             *state = LineState::LongDivision;
         }
     }
-    Outcome { states, texts }
+    let answers = vec![None; texts.len()];
+    Outcome { states, texts, answers, reads: Vec::new() }
 }
 
 /// The checked outcome for one shell batch: a scaffold batch assembles
 /// from its cell reads, every other batch goes through the line
-/// derivation exactly as [`outcome_from_reads_cached`] does. Shells
+/// derivation exactly as [`outcome_from_reads_cached`] does, with the
+/// lines the writer typed in place of their reads. Shells
 /// decide nothing here; they hand core the batch and its reads.
 pub fn outcome_from_batch_cached(
     batch: &Batch,
@@ -1511,12 +1700,12 @@ pub fn outcome_from_batch_cached(
     match &batch.scaffold {
         Some(scaffold) => scaffold_outcome(reads, format, scaffold),
         None => outcome_with_options_and_blocks_cached(
-            reads,
-            format,
+            &with_stated(reads, format, &batch.stated),
+            TextFormat::Exact,
             cache,
             batch.premise.as_deref(),
             batch.freeform,
-            batch.freeform_blocks.as_deref(),
+            batch.freeform_blocks.as_ref(),
         ),
     }
 }

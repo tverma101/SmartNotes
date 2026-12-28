@@ -89,9 +89,9 @@ never as passes.
   only power. Pairs are a premise sample and a step sample whose true
   texts the exact checker judges coloured (proven or wrong); the primary
   set uses each step sample once.
-- Android: headless lane on a real SM-X800 (Android 16) through a virtual
-  display, reader APK built from this branch, bundle pushed to the lane
-  app, synthetic boxed derivations written with the lane pen injector.
+- Android: a test build on an Android 16 tablet, driven headlessly, reader
+  APK built from this branch, bundle pushed to the test app, synthetic boxed
+  derivations written with injected pen input.
   Per-line `ms=` log lines and `dumpsys meminfo` are the measurements.
   Pen injection on a virtual display is not real S Pen input; pressure and
   physical-display behaviour were not run.
@@ -163,14 +163,14 @@ addendum in `docs/calc-qualification.md`.
 
 ### Android latency and memory (platform gates): GO
 
-SM-X800 headless lane, this branch's reader APK, pinned bundle:
+Android 16 tablet test build, this branch's reader APK, pinned bundle:
 
 | Metric | Result | Gate |
 | --- | --- | --- |
 | Bundle load (once) | 339 ms | reported |
 | Per-line read | 8 lines, 99–122 ms each (mean 110 ms, p95 122 ms) | p95 at most 1000 ms: pass (small n) |
 | Memory | PSS 430,048 KiB (420 MiB), RSS 528,800 KiB (516 MiB), no process death | PSS at most 750 MiB: pass |
-| On-tablet behaviour | 3 synthetic boxed derivations displayed the correct colours (two proven chains green, one wrong step red) | reported; one premise digit was clipped by the lane box edge, a lane setup artefact |
+| On-tablet behaviour | 3 synthetic boxed derivations displayed the correct colours (two proven chains green, one wrong step red) | reported; one premise digit was clipped by the box edge, a test setup artefact |
 
 Desktop latency passes on both harnesses (p95 59–66 ms). Latency and
 memory are not blockers anywhere in this qualification.
@@ -223,6 +223,6 @@ cargo run --release -p smartnotes-onnx-reader --bin calcqual -- /path/outside/re
 
 Reports are written outside the repository and contain no weights, ink,
 dataset rows, or machine paths. The MathWriting and Android numbers above
-come from local-only measurement runs (scratch tools and a headless lane)
+come from local-only measurement runs (scratch tools and a headless test build)
 whose constructions are described under "How each number was produced";
 their raw outputs stay outside the repo.

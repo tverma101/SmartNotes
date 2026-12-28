@@ -107,7 +107,7 @@ and a working reader stays installed. The downloaded reader can be turned
 off or deleted from the same page, and downloaded again later. A plain
 `http://127.0.0.1` base is accepted only when the build also sets
 `SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1`, which release bundles refuse;
-that combination exists for lane builds against a local server. Ink never
+that combination exists for test builds against a local server. Ink never
 leaves the device either way; the download only fetches the bundle.
 
 Opt in with these environment variables:

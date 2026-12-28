@@ -247,6 +247,16 @@ const SEMI_BYTES: &[u8] = include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"
 const MATH_BYTES: &[u8] = include_bytes!("../../assets/fonts/KaTeX_Main-Regular.ttf");
 const MATH_ITALIC_BYTES: &[u8] = include_bytes!("../../assets/fonts/KaTeX_Math-Italic.ttf");
 
+/// A bundled face's font file, for embedding in a PDF.
+pub(crate) fn face_bytes(face: Face) -> &'static [u8] {
+    match face {
+        Face::Regular => REGULAR_BYTES,
+        Face::SemiBold => SEMI_BYTES,
+        Face::Math => MATH_BYTES,
+        Face::MathItalic => MATH_ITALIC_BYTES,
+    }
+}
+
 /// The bundled faces, parsed once per process instead of once per scene.
 /// Tests and the snapshot tool make a scene per screen; parsing the same
 /// font bytes every time was most of `App::new`.
@@ -342,6 +352,11 @@ impl Text {
     /// Whether `face` contains a real glyph (not `.notdef`) for `ch`.
     pub(crate) fn has_glyph(&self, face: Face, ch: char) -> bool {
         font_of(face).lookup_glyph_index(ch) != 0
+    }
+
+    /// The glyph's index in `face`'s font file, or 0 when it has none.
+    pub(crate) fn glyph_index(&self, face: Face, ch: char) -> u16 {
+        font_of(face).lookup_glyph_index(ch)
     }
 
     /// Advance width, ink above the baseline and ink below it for one glyph,
