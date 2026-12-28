@@ -3301,6 +3301,7 @@ impl App {
                 let id = self.new_id();
                 let mut n = self.notes[i].tidy();
                 (n.id, n.edited, n.made, n.name) = (id, store::now(), store::now(), format!("{} copy", n.name));
+                n.demo = false;
                 n.items_mut().iter_mut().for_each(|i| i.heard = None);
                 // Recordings stay with the original.
                 n.clips.clear();
@@ -3425,6 +3426,7 @@ impl App {
                 if !ids.is_empty() {
                     n.record(Undo::Flip(ids));
                 }
+                self.selection = None;
                 self.ink_changed();
             }
             Hit::Undo => self.undo(),

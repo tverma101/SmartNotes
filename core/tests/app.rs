@@ -618,6 +618,32 @@ fn copied_ink_pastes_into_another_note() {
     assert_eq!(d.ink(), 0);
 }
 
+#[test]
+fn duplicating_a_demo_note_makes_an_ordinary_note() {
+    let mut d = Desk::new();
+    d.app.notes[0].demo = true;
+    d.app.tap(Hit::CopyNote(0));
+    let copy = d.app.notes.last().expect("the copy");
+    assert!(!copy.demo, "the copy is an ordinary note");
+    assert!(copy.name.ends_with(" copy"));
+}
+
+#[test]
+fn clearing_a_page_drops_its_selection() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::ClearPage);
+    assert_eq!(d.ink(), 0, "the page is empty");
+    d.app.tap(Hit::Copy);
+    d.app.new_note();
+    d.wait(1.0);
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 0, "cleared ink is not still on the clipboard");
+}
+
 // ---- text ----
 
 #[test]
