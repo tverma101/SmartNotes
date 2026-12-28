@@ -5,6 +5,7 @@
 #   SMARTNOTES_TARGET_DIR=/path  (or CARGO_TARGET_DIR)
 #   CARGO_BUILD_JOBS=4
 #   SMARTNOTES_NO_SCCACHE=1
+#   SMARTNOTES_INCREMENTAL=0|1  (overrides wrapper incremental choice)
 # `--print-target` prints the target directory for the Android build script.
 set -eu
 if [ -z "${SMARTNOTES_TARGET_DIR:-}" ]; then
@@ -31,28 +32,66 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
         mem_kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
     fi
     case "$mem_kb" in ''|*[!0-9]*) mem_kb=0 ;; esac
-    if [ "$mem_kb" -gt 0 ] && [ "$mem_kb" -le 16777216 ]; then
-        max_jobs=4
+    if [ "$mem_kb" -gt 0 ]; then
+        if [ "$mem_kb" -le 8388608 ]; then
+            max_jobs=2
+        elif [ "$mem_kb" -le 16777216 ]; then
+            max_jobs=4
+        fi
     fi
     [ "$cores" -gt "$max_jobs" ] && cores="$max_jobs"
     export CARGO_BUILD_JOBS="$cores"
 fi
+# Cargo reads wrapper settings from the global config and from .cargo/config
+# in the repository or any ancestor, so check all of those before deciding
+# whether sccache is already configured.
+has_config_wrapper() {
+    for cfg in "${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml"; do
+        if [ -f "$cfg" ] && grep -Eq \
+            -e '^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
+            -e "^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cfg" 2>/dev/null; then
+            return 0
+        fi
+    done
+    cfg_dir=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+    while :; do
+        for cfg in "$cfg_dir/.cargo/config" "$cfg_dir/.cargo/config.toml"; do
+            if [ -f "$cfg" ] && grep -Eq \
+                -e '^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
+                -e "^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cfg" 2>/dev/null; then
+                return 0
+            fi
+        done
+        [ "$cfg_dir" = "/" ] && break
+        cfg_dir=$(dirname "$cfg_dir")
+    done
+    return 1
+}
 has_wrapper=0
-if [ -n "${RUSTC_WRAPPER:-}" ]; then
+if [ -n "${RUSTC_WRAPPER:-}" ] || [ -n "${RUSTC_WORKSPACE_WRAPPER:-}" ]; then
     has_wrapper=1
-elif [ "${SMARTNOTES_NO_SCCACHE:-}" != "1" ]; then
-    # Cargo prefers the legacy extensionless file if both exist.
-    cargo_cfg="${CARGO_HOME:-$HOME/.cargo}/config"
-    [ -f "$cargo_cfg" ] || cargo_cfg="$cargo_cfg.toml"
-    if grep -Eq -e '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
-        -e "^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cargo_cfg" 2>/dev/null; then
-        has_wrapper=1
-    elif command -v sccache >/dev/null 2>&1; then
-        export RUSTC_WRAPPER=sccache
-        has_wrapper=1
-    fi
+elif has_config_wrapper; then
+    has_wrapper=1
+elif [ "${SMARTNOTES_NO_SCCACHE:-}" != "1" ] && command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER=sccache
+    has_wrapper=1
 fi
 if [ "$has_wrapper" = "1" ] && [ -z "${CARGO_INCREMENTAL:-}" ]; then
-    export CARGO_INCREMENTAL=0
+    case "${SMARTNOTES_INCREMENTAL:-}" in
+        0|1) export CARGO_INCREMENTAL="$SMARTNOTES_INCREMENTAL" ;;
+        *)
+            # Incremental artifacts are slower to cache-hit, so CI and
+            # release builds turn incremental off; local dev builds keep it
+            # unless SMARTNOTES_INCREMENTAL says otherwise.
+            if [ -n "${CI:-}" ]; then
+                export CARGO_INCREMENTAL=0
+            else
+                case " $* " in
+                    *" --release "*|*" --profile dist "*|*" --profile=dist "*)
+                        export CARGO_INCREMENTAL=0 ;;
+                esac
+            fi
+            ;;
+    esac
 fi
 exec cargo "$@"

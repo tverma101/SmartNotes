@@ -78,9 +78,16 @@ if [ -n "$HEAD_CODE" ] && [ "$VERSION_CODE" != "$HEAD_CODE" ] && [ "$VERSION_COD
 fi
 
 check_sha() {
-    actual=$(shasum -a 256 "$2" | awk '{print $1}')
-    if [ "$actual" != "$1" ]; then
-        echo "SHA-256 mismatch for $2: got $actual" >&2
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$2" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$2" | awk '{print $1}')
+    else
+        echo "no SHA-256 tool found (need sha256sum or shasum)" >&2
+        exit 1
+    fi
+    if [ -z "$actual" ] || [ "$actual" != "$1" ]; then
+        echo "SHA-256 mismatch for $2: got ${actual:-nothing}" >&2
         exit 1
     fi
 }
@@ -229,6 +236,8 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     fi
 fi
 
+# Never dex stale class files from an earlier source tree.
+rm -rf "$OUT/classes"
 mkdir -p "$OUT/classes" "$OUT/apk/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android30-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
@@ -391,6 +400,7 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     ls -lh "$OUT/SmartNotes.aab"
 else
     "$TOOLS/aapt2" link -I "$JAR" --manifest "$MANIFEST" --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" -o "$OUT/raw.apk" "$OUT/res.zip"
+    check_16kb "$OUT/apk/lib"
     (cd "$OUT/apk" && zip -q0 ../raw.apk classes.dex lib/arm64-v8a/libsmartnotes.so $ONNX_SO)
     # Fresh every time, so no build ever packs an earlier one's weights.
     rm -rf "$OUT/packed"
