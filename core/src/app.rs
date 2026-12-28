@@ -2294,7 +2294,7 @@ impl App {
             n.forget_verdicts();
         }
         self.read_cache = crate::reader::Cache::new();
-        self.live_answers.clear();
+        self.heard.clear();
         self.invalidate_reader(false);
         // Clear any stuck in-flight batch on disable/delete so re-enabling
         // or re-downloading the reader starts cleanly without waiting on a
@@ -3947,7 +3947,7 @@ impl App {
     /// Drops every per-note cached value for `id` after the note is deleted.
     fn prune_note_caches(&mut self, id: Id) {
         self.read_cache.forget_note(id);
-        self.live_answers.retain(|(note, _), _| *note != id);
+        self.heard.retain(|(note, _), _| *note != id);
         self.dismissed_tips.retain(|(note, _, _, _)| *note != id);
         self.typeset_cache.retain(|(note, _, _), _| *note != id);
         self.typeset_order.retain(|(note, _, _)| *note != id);
