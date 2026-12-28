@@ -879,10 +879,78 @@ fn complex_arithmetic_claims_are_proved_exactly() {
 }
 
 #[test]
-fn unsupported_complex_forms_stay_grey_by_name() {
-    // Modulus, argument and conjugate spellings are outside this slice:
-    // claimed here only to be refused by name, never approximated.
-    for line in ["|1+i| = 2", "arg(1+i) = pi/4", "conj(1+i) = 1-i"] {
+fn complex_modulus_argument_and_conjugate_are_exact() {
+    for line in [
+        "|3+4i| = 5",
+        "|3+4i|^2 = 25",
+        "|3+4i|² = 25",
+        "|1+i| = sqrt(2)",
+        "|1+i|^2 = 2",
+        "|1-i| = sqrt(2)",
+        "|2i| = 2",
+        "|0i|^2 = 0",
+        "|1/2 + i/2| = sqrt(1/2)",
+        "arg(1+i) = pi/4",
+        "arg(1+i) = 45 deg",
+        "arg(1+i) = 45°",
+        "arg(1+i) = pi/4 + 2pi",
+        "arg(1+i) = pi/4 + 200pi",
+        "arg(1+i) = pi/4 - 200pi",
+        "arg(1+i) = 3645 deg",
+        "arg(1-i) = 3555 deg",
+        "arg(1-i) = -3645 deg",
+        "arg(1-i) = -pi/4",
+        "arg(1-i) = 7pi/4",
+        "arg(-1+i) = 3pi/4",
+        "arg(-1-i) = 5pi/4",
+        "arg(i) = pi/2",
+        "arg(-i) = 3pi/2",
+        "conj(3+4i) = 3-4i",
+        "conj(3-4i) = 3+4i",
+        "conj(1+i) = 1-i",
+        "conj(i) = -i",
+        "conj(2i) = -2i",
+    ] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // Wrong twins are red with both exact values, never a decimal.
+    assert_eq!(
+        constant_values(&check_step("|3+4i| = 6", "|3+4i| = 6")),
+        Some(("5".to_string(), "6".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("|1+i| = 2", "|1+i| = 2")),
+        Some(("√2".to_string(), "2".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = pi/3", "arg(1+i) = pi/3")),
+        Some(("π/4".to_string(), "pi/3".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = 30 deg", "arg(1+i) = 30 deg")),
+        Some(("π/4".to_string(), "30°".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = 3646 deg", "arg(1+i) = 3646 deg")),
+        Some(("π/4".to_string(), "3646°".to_string()))
+    );
+    // A non-pi constant cannot be checked for every coterminal turn, so it
+    // stays grey rather than risking a false red.
+    let far = "arg(1+i) = pi/4 + 200pi + 1";
+    assert_eq!(check_step(far, far), Step::Unsupported(StepError::UnsupportedComplex));
+    assert_eq!(
+        constant_values(&check_step("conj(3+4i) = 3+4i", "conj(3+4i) = 3+4i")),
+        Some(("3 - 4i".to_string(), "3 + 4i".to_string()))
+    );
+    // A non-special rational argument and malformed shapes stay grey by name.
+    for line in [
+        "arg(1+2i) = pi/4",
+        "arg(2+3i) = 30 deg",
+        "|1+i = 2",
+        "arg 1+i = pi/4",
+        "conj 1+i = 1-i",
+    ] {
         assert!(is_complex_claim(line), "{line}");
         assert_eq!(
             check_step(line, line),
@@ -891,7 +959,7 @@ fn unsupported_complex_forms_stay_grey_by_name() {
         );
     }
     // Division by zero complex, `0^0` and an oversized power stay grey.
-    for line in ["1/(1-1)i = 1", "0^0i = 0", "i^65 = i"] {
+    for line in ["1/(1-1)i = 1", "0^0i = 0", "i^65 = i", "arg(0i) = 0"] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line}"
@@ -937,6 +1005,62 @@ fn i_keeps_every_other_meaning() {
 }
 
 #[test]
+fn complex_argument_uses_exact_coterminal_angles() {
+    for line in [
+        "arg(1+i) = 1845°",
+        "arg(1+i) = -1755 degrees",
+        "arg(1+i) = 41*pi/4",
+        "arg(1+i) = -39*pi/4",
+        "arg(1+i) = 36000000000045 deg",
+        "arg(1-i) = -36000000000045°",
+        "arg(1+0i) = 0",
+        "arg(1+0i) = 40*pi",
+    ] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in [
+        "arg(1+i) = 1846°",
+        "arg(1+i) = -1756 degrees",
+        "arg(1+i) = 42*pi/4",
+        "arg(1+i) = 36000000000046 deg",
+        "arg(1+i) = 18451/10 deg",
+        "arg(1+i) = 45",
+    ] {
+        assert!(matches!(check_step(line, line), Step::Wrong { .. }), "{line}");
+    }
+    // An exact constant that is not a rational or pure pi multiple is not
+    // compared against a bounded sample of possible turns.
+    for line in [
+        "arg(1+i) = 41*pi/4 + sqrt(2)",
+        "arg(1+i) = 41*pi/4 + 1",
+    ] {
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn complex_malformed_unicode_prefix_stays_grey() {
+    let valid = "−−2i = 2i";
+    assert!(is_complex_claim(valid));
+    assert_eq!(check_step(valid, valid), Step::Right);
+    // The left side has no valid complex call, but the right-side arg or
+    // conjugate name dispatches this line to the complex lane.
+    for line in ["π²i = arg(1+i)", "2π²i = conj(1+i)"] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn complex_claims_are_self_contained_in_a_derivation() {
     // Judged on its own line, green even first, and it neither supplies
     // nor breaks the algebra context around it.
@@ -970,7 +1094,11 @@ fn complex_claims_are_judged_in_a_typed_box() {
         states[1],
         Some(crate::check::LineState::Wrong { .. })
     ));
+    let states = crate::words::checks("|1+i| = sqrt(2)");
+    assert!(matches!(states[0], Some(crate::check::LineState::Proven)));
     let states = crate::words::checks("|1+i| = 2");
+    assert!(matches!(states[0], Some(crate::check::LineState::Wrong { .. })));
+    let states = crate::words::checks("arg(1+2i) = pi/4");
     assert!(matches!(
         states[0],
         Some(crate::check::LineState::Unsupported(
@@ -6709,6 +6837,27 @@ fn mixed_antiderivatives_are_checked_by_exact_differentiation() {
 }
 
 #[test]
+fn fundamental_theorem_does_not_cross_zero_power_holes() {
+    // A zero-power body is not entire when the written base may be zero.
+    // A fixed endpoint at that zero has no integrand value.
+    for line in [
+        "d/dx (int_0^x t^0 dt) = x^0",
+        "d/dx (int_x^0 t^0 dt) = -x^0",
+        "d/dx (int_1^x (t-1)^0 dt) = (x-1)^0",
+    ] {
+        assert!(matches!(check_step(line, line), Step::Unsupported(_)), "{line}");
+    }
+    // The whole-line route remains valid when the zero-power base is
+    // proved nonzero everywhere, and ordinary positive powers are intact.
+    for line in [
+        "d/dx (int_0^x (t^2+1)^0 dt) = 1",
+        "d/dx (int_0^x t^2 dt) = x^2",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
 fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     for line in [
         "int_0^1 x^2 dx = 1/3",
@@ -6718,6 +6867,7 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
         "int_-1^1 x^3 dx = 0",
         "int_1^2 1/x^2 dx = 1/2",
         "int_1^2 (x^2+1)/x^2 dx = 3/2",
+        "int_1^2 x^0 dx = 1",
     ] {
         assert_eq!(integral_claim(line), Ok(IntegralCheck::Definite), "{line}");
     }
@@ -6742,6 +6892,12 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     }
     // A written hole makes the theorem inapplicable: grey, never evaluated.
     assert_eq!(integral_claim("int_0^2 (x^2-1)/(x-1) dx = 4"), Err(StepError::ImproperIntegral));
+    // `x^0` has no value at zero (`0^0`), so an interval through zero is
+    // grey, never a green value.
+    assert!(matches!(
+        integral_claim("int_0^1 x^0 dx = 1"),
+        Err(StepError::UnsupportedIntegral | StepError::ImproperIntegral)
+    ));
     // An unrepresentable bound or primitive is grey too: never substitute a
     // decimal, and never apply the theorem to an unsupported integrand.
     // A proved antiderivative with an exact constant value decides the
@@ -10479,6 +10635,18 @@ fn conic_property_claims_are_exact() {
         check_step(ellipse, "asymptote: y = x"),
         Step::Wrong { .. }
     ));
+    // Lines with unit or fractional slopes and a leading minus are read
+    // exactly, including ones with no digit at all.
+    let unit = "x^2 - y^2 = 1";
+    assert_eq!(check_step(unit, "asymptote: y = x"), Step::Right);
+    assert_eq!(check_step(unit, "asymptote: y = -x"), Step::Right);
+    let half = "x^2/4 - y^2 = 1";
+    assert_eq!(check_step(half, "asymptote: y = x/2"), Step::Right);
+    assert_eq!(check_step(half, "asymptote: y = -x/2"), Step::Right);
+    assert!(matches!(
+        check_step(half, "asymptote: y = 2x"),
+        Step::Wrong { .. }
+    ));
     // Parabola vertex, focus, directrix and eccentricity.
     let parabola = "y = x^2 - 4x + 7";
     assert_eq!(check_step(parabola, "vertex: (2, 3)"), Step::Right);
@@ -10513,6 +10681,50 @@ fn conic_property_claims_are_exact() {
     let states = crate::words::checks("x^2/9 + y^2/4 = 1\ncentre: (0, 0)\ncentre: (1, 0)");
     assert_eq!(states[1], Some(crate::check::LineState::Proven));
     assert!(matches!(states[2], Some(crate::check::LineState::Wrong { .. })));
+}
+
+#[test]
+fn conic_fractional_slope_refuses_ungrouped_divisor_products() {
+    let unit = "x^2 - y^2 = 1";
+    let three_halves = "x^2/4 - y^2/9 = 1";
+    // A following multiplication or division must not become part of
+    // the divisor. These unsupported chains stay grey rather than being
+    // interpreted as x/(2*2), x/(2/2), or x/(2/3).
+    for (curve, claim) in [
+        (unit, "asymptote: y = x/2*2"),
+        (unit, "asymptote: y = x/2/2"),
+        (three_halves, "asymptote: y = x/2/3"),
+        (unit, "asymptote: y = x/2(2)"),
+        (unit, "asymptote: y = x/(2)*2"),
+    ] {
+        assert!(matches!(check_step(curve, claim), Step::Unsupported(_)), "{curve}; {claim}");
+    }
+    // A parenthesised denominator and a single scalar factor are exact.
+    assert_eq!(check_step(three_halves, "asymptote: y = x/(2/3)"), Step::Right);
+    assert_eq!(check_step(three_halves, "asymptote: y = -x/(2/3)"), Step::Right);
+    assert_eq!(check_step("x^2/4 - y^2 = 1", "asymptote: y = x/sqrt(4)"), Step::Right);
+    assert!(matches!(check_step(unit, "asymptote: y = x/(2*2)"), Step::Wrong { .. }));
+    assert!(matches!(check_step(unit, "asymptote: y = x/0"), Step::Unsupported(_)));
+    let states = crate::words::checks("x^2 - y^2 = 1\nasymptote: y = x/2/2");
+    assert!(matches!(states[1], Some(crate::check::LineState::Unsupported(_))));
+}
+
+#[test]
+fn conic_explicit_slope_multiplication_requires_a_factor() {
+    let half = "x^2/4 - y^2 = 1";
+    for claim in [
+        "asymptote: y = *x/2",
+        "asymptote: y = 2**x/4",
+        "asymptote: y = +*x/2",
+        "asymptote: y = -*x/2",
+    ] {
+        assert!(matches!(check_step(half, claim), Step::Unsupported(_)), "{claim}");
+    }
+    assert_eq!(check_step(half, "asymptote: y = 2*x/4"), Step::Right);
+    assert_eq!(check_step(half, "asymptote: y = -2*x/4"), Step::Right);
+    assert_eq!(check_step(half, "asymptote: y = x/2"), Step::Right);
+    let typed = crate::words::checks("x^2/4 - y^2 = 1\nasymptote: y = *x/2");
+    assert!(matches!(typed[1], Some(crate::check::LineState::Unsupported(_))));
 }
 
 #[test]
@@ -10676,6 +10888,45 @@ fn conic_randomised_cross_check() {
     }
 }
 
+
+#[test]
+fn triangle_area_rejects_unused_givens() {
+    for line in [
+        "triangle area a=6,b=8,C=pi/6,c=999 -> 12",
+        "triangle area a=6,b=8,C=pi/6,A=pi/2 -> 12",
+        "triangle area a=6,b=8,C=pi/6,c=999 -> 999",
+    ] {
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::TrigForm),
+            "{line} must stay grey"
+        );
+    }
+    for line in [
+        "triangle area a=6,b=8,C=pi/6 -> 12",
+        "triangle area b=6,c=8,A=pi/6 -> 12",
+        "triangle area c=6,a=8,B=pi/6 -> 12",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn rectangular_conversion_evidence_checks_back_projected_claim() {
+    let line = "rectangular (1, 1) = (2, pi/4)";
+    match check_step(line, line) {
+        Step::Wrong { counterexample } => assert_eq!(
+            counterexample.integral_evidence(),
+            Some(&IntegralEvidence::TwoVariable {
+                expected: "(1, 1)".to_string(),
+                claimed: "(√2, √2)".to_string(),
+            })
+        ),
+        other => panic!("expected wrong evidence, got {other:?}"),
+    }
+    let right = "rectangular (1, 1) = (sqrt(2), pi/4)";
+    assert_eq!(check_step(right, right), Step::Right);
+}
 
 #[test]
 fn polar_point_conversions_are_exact() {
@@ -11250,10 +11501,88 @@ fn sign_charts_are_exact() {
         sign_scope(&with_solution).check("x < -2 or x > 2"),
         Ok(MethodCheck::Wrong { .. })
     ));
+    // A solution line after a chart is compared by its solution set even
+    // when it is scaled differently from the stated inequality.
+    let scaled = [
+        "2x > 4",
+        "signs: (-inf, 2) -, (2, inf) +",
+        "x > 2",
+    ];
+    assert!(matches!(
+        sign_scope(&scaled).check("x > 2"),
+        Ok(MethodCheck::Right)
+    ));
+    let scaled_wrong = [
+        "2x > 4",
+        "signs: (-inf, 2) -, (2, inf) +",
+        "x > 3",
+    ];
+    assert!(matches!(
+        sign_scope(&scaled_wrong).check("x > 3"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
     // Infinity glyphs read the same way.
     let glyph = "signs: (-\u{221e}, -2) +, (-2, 3) -, (3, \u{221e}) +";
     let glyph_lines = ["x^2 - x - 6 > 0", glyph];
     assert!(matches!(sign_scope(&glyph_lines).check(glyph), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn sign_charts_with_an_ambiguous_second_premise_stay_grey() {
+    let lines = [
+        "2x > 4",
+        "signs: (-inf,2) -, (2,inf) +",
+        "x > 2",
+        "4-2x > 0",
+        "signs: (-inf,2) +, (2,inf) -",
+        "x < 2",
+    ];
+    // A second chart may be another problem, not a correction of the
+    // first chart. Never judge it against an unrelated first premise.
+    let scope = sign_scope(&lines);
+    for line in [lines[1], lines[2], lines[4], lines[5]] {
+        assert!(scope.check(line).is_err(), "{line}");
+    }
+    let typed = crate::words::checks(&lines.join("\n"));
+    for index in [1, 2, 4, 5] {
+        assert!(matches!(typed[index], Some(crate::check::LineState::Unsupported(_))), "{}", lines[index]);
+    }
+
+    // Multiple chart attempts for a single unambiguous premise retain
+    // their verdicts; so does the existing single-chart scaled solution.
+    let corrected = [
+        "2x > 4",
+        "signs: (-inf,2) +, (2,inf) -",
+        "signs: (-inf,2) -, (2,inf) +",
+        "x > 2",
+    ];
+    let scope = sign_scope(&corrected);
+    assert!(matches!(scope.check(corrected[1]), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(scope.check(corrected[2]), Ok(MethodCheck::Right)));
+    assert!(matches!(scope.check(corrected[3]), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn sign_charts_refuse_intervening_compound_or_unsupported_relations() {
+    let premise = "x^2 - 1 > 0";
+    let first = "signs: (-inf,-1) +, (-1,1) -, (1,inf) +";
+    let second = "signs: (-inf,-1) -, (-1,1) +, (1,inf) -";
+    // A chain or disjunction is an exact solution-line shape but not a
+    // single stated rational inequality. If another chart follows it,
+    // the second chart may belong to a different problem.
+    for intervening in ["-1 < x < 1", "x < -1 or x > 1", "sin(x) > 0"] {
+        let lines = [premise, first, intervening, second];
+        let scope = sign_scope(&lines);
+        assert!(scope.check(second).is_err(), "{intervening}");
+        let typed = crate::words::checks(&lines.join("\n"));
+        assert!(matches!(typed[3], Some(crate::check::LineState::Unsupported(_))), "{intervening}");
+    }
+
+    // A compound solution after the only chart is still judged exactly.
+    let chain = ["x^2 - 1 < 0", first, "-1 < x < 1"];
+    assert!(matches!(sign_scope(&chain).check(chain[2]), Ok(MethodCheck::Right)));
+    let union = [premise, first, "x < -1 or x > 1"];
+    assert!(matches!(sign_scope(&union).check(union[2]), Ok(MethodCheck::Right)));
 }
 
 #[test]
@@ -11307,6 +11636,31 @@ fn rational_function_claims_are_exact() {
     // Two distinct given functions make claims grey.
     let two = ["given f(x) = 1/(x - 2)", "given g(x) = 1/(x - 3)"];
     assert!(sign_scope(&two).check("domain: x != 2").is_err());
+}
+
+#[test]
+fn rational_function_constant_denominator_preserves_written_holes() {
+    // Both written expressions reduce to a polynomial with denominator 1,
+    // but their original domains still exclude x = 0.
+    for (given, hole, wrong_hole) in [
+        ("given f(x) = 1/(1/x)", "hole: (0, 0)", "hole: (0, 1)"),
+        ("given f(x) = x^0", "hole: (0, 1)", "hole: (0, 0)"),
+    ] {
+        let scope = sign_scope(&[given]);
+        assert!(matches!(scope.check("domain: x != 0"), Ok(MethodCheck::Right)), "{given}");
+        assert!(matches!(scope.check(hole), Ok(MethodCheck::Right)), "{given}");
+        assert!(matches!(scope.check("domain: x != 1"), Ok(MethodCheck::Wrong { .. })), "{given}");
+        assert!(matches!(scope.check(wrong_hole), Ok(MethodCheck::Wrong { .. })), "{given}");
+        assert!(matches!(scope.check("vertical asymptote: x = 0"), Ok(MethodCheck::Wrong { .. })), "{given}");
+
+        // The typed-box path uses the same scoped checker result.
+        let states = crate::words::checks(&format!("{given}\ndomain: x != 0\n{hole}"));
+        assert_eq!(states[1], Some(crate::check::LineState::Proven), "{given}");
+        assert_eq!(states[2], Some(crate::check::LineState::Proven), "{given}");
+    }
+    // An ordinary polynomial has no written hole.
+    let plain = sign_scope(&["given f(x) = x+1"]);
+    assert!(matches!(plain.check("hole: (0, 1)"), Ok(MethodCheck::Wrong { .. })));
 }
 
 #[test]
