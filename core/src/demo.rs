@@ -117,7 +117,7 @@ pub fn untouched(n: &Note) -> bool {
     let fresh = equations();
     let played: Vec<Item> = replay().into_iter().filter_map(|s| if let Step::Write(i) = s { Some(i) } else { None }).collect();
     let own = |i: &Item| fresh.items().iter().chain(&played).any(|o| o.body == i.body);
-    n.demo && n.pages == fresh.pages && n.questions == fresh.questions && n.live_items().all(own)
+    n.pages == fresh.pages && n.questions == fresh.questions && n.live_items().all(own)
 }
 
 /// Puts the demo back to where it started, keeping what you've named it.
