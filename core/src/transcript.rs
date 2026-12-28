@@ -157,6 +157,9 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                     out.push_str(piece.trim_end());
                     out.push(')');
                 } else {
+                    if joins_word(&out, chars, at, &piece) {
+                        out.push(' ');
+                    }
                     out.push_str(&piece);
                 }
                 at = next;
@@ -208,18 +211,7 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
                 }
             }
             '_' => {
-                let (content, next) = script_at(chars, at, depth)?;
-                out.push('_');
-                // A braced fraction subscript keeps its braces, so the
-                // slash stays inside the script instead of escaping onto
-                // the baseline as a division by the subscripted whole.
-                let braced = chars.get(spaces(chars, at + 1)) == Some(&'{');
-                if braced && content.contains('/') {
-                    out.push_str(&format!("{{{content}}}"));
-                } else {
-                    out.push_str(&content);
-                }
-                at = next;
+                at = lowered(chars, at, depth, &mut out)?;
             }
             '&' => {
                 // The cell separator of an array environment. Alignment
@@ -247,6 +239,26 @@ fn scan(chars: &[char], mut at: usize, depth: usize) -> Option<(String, usize)> 
         }
     }
     (array_depth == 0).then_some((out, at))
+}
+
+/// Whether the word a command spells as `piece` would run into the letter
+/// before it and read as another name: `a\cos(x)` is a times a cosine, never
+/// `acos(x)`, and `z\eta` is no `zeta`. Three pairs stay tight because they
+/// already read right: a lone `x` and a function (`xln(2)`), a `d` and a
+/// Greek letter (the differential `dtheta`), and a letter and a wrapped
+/// single letter (`\mathrm{c}\mathrm{m}`, `\mathrm{d}x`).
+fn joins_word(out: &str, chars: &[char], at: usize, piece: &str) -> bool {
+    let before = out.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let word = &out[before.len()..];
+    let letters = piece.chars().take_while(char::is_ascii_alphabetic).count();
+    if word.is_empty() || letters == 0 {
+        return false;
+    }
+    match command_token(chars, at) {
+        Some((name, _)) if value_command(&name).is_some() => !word.ends_with('d'),
+        Some((name, _)) if matches!(name.as_str(), "text" | "mathrm" | "operatorname") => letters > 1,
+        _ => word != "x",
+    }
 }
 
 /// Whether `out` ends with a bare integer (optionally signed, decimal
@@ -520,6 +532,26 @@ fn raised(raw: &str, exponent: &str) -> String {
     format!("^({exponent})")
 }
 
+/// Spells the subscript at `chars[at]` onto `out` and returns the index past
+/// it. A braced one longer than a name or a number keeps its braces, so
+/// `a_{n-1}` never reads as `a_n - 1` and a slash never escapes onto the
+/// baseline as a division. So does one with a digit straight after it
+/// (`x_{1}2` is not `x_12`). Its own function for the same reason as
+/// [`raised`].
+fn lowered(chars: &[char], at: usize, depth: usize, out: &mut String) -> Option<usize> {
+    let (content, next) = script_at(chars, at, depth)?;
+    let braced = chars.get(spaces(chars, at + 1)) == Some(&'{');
+    let one_name = content.trim().chars().all(char::is_alphanumeric);
+    let digit_follows = chars.get(next).is_some_and(char::is_ascii_digit);
+    if braced && (!one_name || digit_follows) {
+        out.push_str(&format!("_{{{content}}}"));
+    } else {
+        out.push('_');
+        out.push_str(&content);
+    }
+    Some(next)
+}
+
 /// One script at the `_` or `^` in `chars[marker]`: a braced group
 /// translated whole, or one signed token (a letter, a digit, `π`, or a
 /// value command). A second digit after a digit refuses, as after `^`
@@ -598,6 +630,25 @@ fn paren_group(chars: &[char], open: usize) -> Option<(Vec<char>, usize)> {
         at += 1;
     }
     None
+}
+
+/// The `|...|` function argument starting at `open`, translated, with the
+/// index just past its closing bar: the next one that no brace or
+/// parenthesis holds. `|2|x|-3|` closes there too early, which what follows
+/// that bar gives away, so anything but a clear boundary refuses.
+fn bar_group(chars: &[char], open: usize, depth: usize) -> Option<(String, usize)> {
+    let mut nested = 0i32;
+    let close = chars[open + 1..].iter().position(|c| {
+        match c {
+            '{' | '(' => nested += 1,
+            '}' | ')' => nested -= 1,
+            _ => {}
+        }
+        *c == '|' && nested == 0
+    })?;
+    let close = open + 1 + close;
+    let inner = translate(&chars[open + 1..close], depth + 1)?;
+    (!inner.trim().is_empty() && at_boundary(chars, close + 1)).then(|| (format!("|{inner}|"), close + 1))
 }
 
 /// Whether a bare function argument that ends just before `at` is
@@ -703,8 +754,8 @@ fn left_group(chars: &[char], at: usize, depth: usize) -> Option<(String, String
 /// A function command (`\sin`, `\ln`, `\log_{b}`, ...) with the argument
 /// as written. The typed grammar parenthesizes every argument, so a
 /// parenthesized group, a braced group, a `\left..\right` group, or one
-/// bare token at a clear boundary becomes that argument; anything else
-/// refuses. A `^` power between the name and the argument belongs to
+/// bare token or `|..|` group at a clear boundary becomes that argument;
+/// anything else refuses. A `^` power between the name and the argument belongs to
 /// the function (`\sin^{2}x` reads `sin(x)^(2)`), except `-1` on
 /// `\sin`/`\cos`/`\tan`, which is the inverse name every reader means.
 fn function_command(chars: &[char], end: usize, name: &str, depth: usize) -> Option<(String, usize)> {
@@ -777,6 +828,7 @@ fn function_command(chars: &[char], end: usize, name: &str, depth: usize) -> Opt
             };
             (text, after)
         }
+        Some('|') => bar_group(chars, probe, depth)?,
         _ => {
             let (atom, after) = atom_at(chars, probe, depth)?;
             if !at_boundary(chars, after) {
@@ -1473,6 +1525,39 @@ mod tests {
         assert_eq!(canon("\\log(x)"), "log(x)");
         assert_eq!(canon("\\exp(x)"), "exp(x)");
         assert_eq!(canon("\\tan\\theta"), "tan(theta)");
+    }
+
+    #[test]
+    fn a_letter_before_a_command_stays_its_own_factor() {
+        // Never `asin`, `acos` or `atan`, the inverse names.
+        assert_eq!(canon("\\frac{d}{dx}(a\\sin(x))=a\\cos(x)"), "((d)/(dx)) (a sin(x))=a cos(x)");
+        assert_eq!(canon("ka\\tan x"), "ka tan(x)");
+        assert_eq!(canon("a\\operatorname{sin}(x)"), "a sin(x)");
+        assert_eq!(canon("\\pi\\sqrt{4}=2\\pi"), "pi sqrt(4)=2pi");
+        assert_eq!(canon("z\\eta"), "z eta");
+        // What already reads right stays tight.
+        assert_eq!(canon("\\arcsin(x)+x\\sin(x)"), "asin(x)+xsin(x)");
+        assert_eq!(canon("\\int\\sin(\\theta)\\,d\\theta"), "int sin(theta) dtheta");
+        assert_eq!(canon("5\\mathrm{c}\\mathrm{m}"), "5cm");
+    }
+
+    #[test]
+    fn bars_after_a_function_name_are_its_argument() {
+        assert_eq!(canon("\\int\\frac{1}{x}dx=\\ln|x|+C"), "int (1)/(x)dx=ln(|x|)+C");
+        assert_eq!(canon("2\\ln|\\cos x|"), "2ln(|cos(x)|)");
+        assert_eq!(canon("\\frac{\\ln|x-1|}{2}"), "(ln(|x-1|))/(2)");
+        // Which bar closes, or what a script raises, is not written down.
+        for refused in ["\\ln|2|x|-3|", "\\ln||x|-3|", "\\ln|x|^2", "\\ln|x|y", "\\ln|x", "\\ln||"] {
+            assert_eq!(line(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_longer_subscript_keeps_its_braces() {
+        assert_eq!(canon("a_{n}=a_{n-1}+3"), "a_n=a_{n-1}+3");
+        assert_eq!(canon("a_{n-1}^{2}"), "a_{n-1}^(2)");
+        assert_eq!(canon("x_{1}2"), "x_{1}2");
+        assert_eq!(canon("x_{12}+x_{1}y"), "x_12+x_1y");
     }
 
     #[test]

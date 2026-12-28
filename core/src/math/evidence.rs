@@ -95,9 +95,9 @@ pub enum AlgebraicEvidence {
     /// One exact point where the two solution sets differ, and whether the
     /// proven line has it while the written one does not.
     Point { at: Surd, missing: bool },
-    /// A written root, in exact text such as `e^(1/2)`, that the line above
-    /// does not have.
-    Root { at: String },
+    /// A root in exact text, such as `e^(1/2)`, that only one of the two lines
+    /// has, and whether it is the line above.
+    Root { at: String, missing: bool },
 }
 
 /// The written domain on which a derivative claim was proven. `Excludes` is
@@ -863,6 +863,9 @@ pub enum MatrixEvidence {
     /// The computed matrix and the written side differ in shape or kind;
     /// both sides are rendered exactly.
     Shape { actual: String, claimed: String },
+    /// A determinant claim has a different exact value from the written
+    /// scalar.
+    Value { actual: Rational, claimed: Rational },
 }
 
 /// Exact evidence for one wrong cell of a structured long-division
