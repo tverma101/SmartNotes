@@ -10528,6 +10528,32 @@ fn conic_property_claims_are_exact() {
 }
 
 #[test]
+fn conic_fractional_slope_refuses_ungrouped_divisor_products() {
+    let unit = "x^2 - y^2 = 1";
+    let three_halves = "x^2/4 - y^2/9 = 1";
+    // A following multiplication or division must not become part of
+    // the divisor. These unsupported chains stay grey rather than being
+    // interpreted as x/(2*2), x/(2/2), or x/(2/3).
+    for (curve, claim) in [
+        (unit, "asymptote: y = x/2*2"),
+        (unit, "asymptote: y = x/2/2"),
+        (three_halves, "asymptote: y = x/2/3"),
+        (unit, "asymptote: y = x/2(2)"),
+        (unit, "asymptote: y = x/(2)*2"),
+    ] {
+        assert!(matches!(check_step(curve, claim), Step::Unsupported(_)), "{curve}; {claim}");
+    }
+    // A parenthesised denominator and a single scalar factor are exact.
+    assert_eq!(check_step(three_halves, "asymptote: y = x/(2/3)"), Step::Right);
+    assert_eq!(check_step(three_halves, "asymptote: y = -x/(2/3)"), Step::Right);
+    assert_eq!(check_step("x^2/4 - y^2 = 1", "asymptote: y = x/sqrt(4)"), Step::Right);
+    assert!(matches!(check_step(unit, "asymptote: y = x/(2*2)"), Step::Wrong { .. }));
+    assert!(matches!(check_step(unit, "asymptote: y = x/0"), Step::Unsupported(_)));
+    let states = crate::words::checks("x^2 - y^2 = 1\nasymptote: y = x/2/2");
+    assert!(matches!(states[1], Some(crate::check::LineState::Unsupported(_))));
+}
+
+#[test]
 fn conic_malformed_huge_and_deep_inputs_stay_grey() {
     let ellipse = "x^2/9 + y^2/4 = 1";
     for bad in [

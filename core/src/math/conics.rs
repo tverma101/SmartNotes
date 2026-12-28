@@ -834,6 +834,10 @@ struct SurdReader<'a> {
 }
 
 pub(super) fn parse_surd_text(text: &str) -> Option<Surd> {
+    parse_surd_value(text, false)
+}
+
+fn parse_surd_value(text: &str, factor_only: bool) -> Option<Surd> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 512 {
         return None;
@@ -843,7 +847,11 @@ pub(super) fn parse_surd_text(text: &str) -> Option<Surd> {
         at: 0,
         deep: 0,
     };
-    let value = reader.add()?;
+    let value = if factor_only {
+        reader.unary()?
+    } else {
+        reader.add()?
+    };
     reader.space();
     if reader.at != reader.bytes.len() {
         return None;
@@ -1157,7 +1165,10 @@ fn parse_affine(text: &str, var: char) -> Option<(Surd, Surd)> {
                 base
             } else {
                 let divisor = after.strip_prefix('/')?;
-                base.div(parse_surd_text(divisor)?)?
+                // A slash applies to one factor, not an ungrouped product
+                // or quotient following it. Refuse those chains rather
+                // than changing x/2/3 into x/(2/3).
+                base.div(parse_surd_value(divisor, true)?)?
             };
             (coefficient, true)
         } else if term.contains(|c: char| c.is_ascii_alphabetic()) {
