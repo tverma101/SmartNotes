@@ -775,6 +775,16 @@ mod tests {
     }
 
     #[test]
+    fn supported_system_variables_are_exactly_x_y_z() {
+        for c in 'a'..='z' {
+            assert_eq!(is_variable(c), ['x', 'y', 'z'].contains(&c), "{c}");
+        }
+        for c in ['X', 'Y', 'Z', '{', 'ÿ', '0', ' '] {
+            assert!(!is_variable(c), "{c}");
+        }
+    }
+
+    #[test]
     fn and_is_only_a_separator_at_the_top_level() {
         assert!(has_and("x+y=3 and x-y=1"));
         assert!(!has_and("x+y=3"));
