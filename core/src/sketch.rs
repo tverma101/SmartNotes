@@ -485,7 +485,7 @@ pub fn check(all: &[Stroke], s: &Sketch, f: &Formula, drop: P, worth: f32, squar
     // The x axis counts as it's set to, or else as people do: waves in
     // radians, and the rest in whole numbers with bigger ones up the side.
     let round = |x: f32| x == PI || x == FRAC_PI_2;
-    let likely = |x: f32, y: f32| x == worth || if f.waves() { x == 1.0 || round(x) } else { x >= 1.0 && !round(x) && y > x };
+    let likely = |x: f32, y: f32| x == worth || if f.waves() { x == 1.0 || round(x) } else { x >= 1.0 && !round(x) && y != x };
     let along = std::iter::once(worth).chain(WORTHS.into_iter().filter(|w| *w != worth));
     let mut pairs = along.flat_map(|x| worths_up().map(move |y| (x, y))).filter(|(x, y)| likely(*x, *y));
     let own = |(x, y): &(f32, f32)| clear && fits(&drawn, View { at: s.origin, one: [gap[0] / x, gap[1] / y] });
@@ -583,6 +583,10 @@ mod tests {
         assert_eq!(see("y = x^2", &|x| x * x / 5.0, 4.0), unread("Right if y is 5 per tick"));
         // Twos along, tens up.
         assert_eq!(see("y = x^2 - 5", &|x| (4.0 * x * x - 5.0) / 10.0, 3.0), unread("Right if x is 2 and y is 10 per tick"));
+        // Compressed up: tens along, ones up, stays grey rather than wrong.
+        let compressed = see("y = 0.01x^2", &|x| x * x, 2.2);
+        assert_eq!(compressed.0, State::Unread, "{}", compressed.1);
+        assert!(compressed.1.starts_with("Right if "), "{}", compressed.1);
         // No scale makes these right.
         assert_eq!(see("y = 10x", &|x| 1.0 - x, 3.0).0, State::Wrong);
         assert_eq!(see("y = x^2 - 5", &|x| (5.0 - x * x) / 5.0, 4.0).0, State::Wrong);
