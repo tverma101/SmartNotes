@@ -1338,12 +1338,23 @@ is a vector or a single value where a matrix is required, the claim is red
 with the exact result and the written side. An operation whose sizes do
 not fit stays grey rather than red or green: adding or subtracting matrices
 of different shapes, and multiplying matrices whose inner dimensions
-differ, have no result to compare with, so they are refused. Determinants
-(written `det([[1, 2], [3, 4]])` or with bars `|[[1, 2], [3, 4]]|`),
-inverses `[[1, 2], [3, 4]]^-1`, transposes, matrix division, chains such as
-`A + B + C`, a matrix added to a scalar, and the dot operator between
-matrices all stay grey by name, as do systems written as augmented
-matrices. A ragged matrix whose rows differ in length, a variable or
+differ, have no result to compare with, so they are refused. A
+determinant is judged exactly for any square matrix up to the cap, written
+`det([[1, 2], [3, 4]])`, `det(...)` on a matrix product, or with bars
+`|[[1, 2], [3, 4]]|`, so `det([[1, 2], [3, 4]]) = -2` is green and a wrong
+value is red with both exact numbers (or with the computed scalar against
+a written matrix). An inverse is judged exactly by Gauss-Jordan elimination
+for any square matrix with a nonzero determinant, written `[[1, 2], [3, 4]]^-1`,
+`[[1, 2], [3, 4]]^{-1}`, `inverse(...)` or `inv(...)`, so
+`[[1, 2], [3, 4]]^-1 = [[-2, 1], [3/2, -1/2]]` is green and a wrong entry is
+red with the exact expected inverse. A transpose is judged exactly for any
+shape, written `[[1, 2], [3, 4]]^T`, `[[1, 2], [3, 4]]^{T}` or
+`transpose(...)`, so `[[1, 2], [3, 4]]^T = [[1, 3], [2, 4]]` is green. A
+non-square determinant or inverse and a singular inverse have no result to
+compare with, so they stay grey. Matrix division, chains such as
+`A + B + C`, a matrix added to a scalar, higher powers, and the dot
+operator between matrices all stay grey by name, as do systems written as
+augmented matrices. A ragged matrix whose rows differ in length, a variable or
 decimal entry, more than five rows or entries, a malformed bracket list
 and any overflow stay grey too. A matrix line is never compared with a
 non-matrix line, so mixing the two kinds is grey rather than judged by

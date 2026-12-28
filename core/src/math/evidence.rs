@@ -863,6 +863,9 @@ pub enum MatrixEvidence {
     /// The computed matrix and the written side differ in shape or kind;
     /// both sides are rendered exactly.
     Shape { actual: String, claimed: String },
+    /// A determinant claim has a different exact value from the written
+    /// scalar.
+    Value { actual: Rational, claimed: Rational },
 }
 
 /// Exact evidence for one wrong cell of a structured long-division

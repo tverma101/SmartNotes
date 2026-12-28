@@ -1813,8 +1813,45 @@ fn matrix_claims_are_proven_exactly() {
         "[[1, 2]] + [[3, 4]] = [[4, 6]]",
         "[[1, 2]] * [[3], [4]] = [[11]]",
         "[[1, 0, 0], [0, 1, 0], [0, 0, 1]] * [[5, 6, 7], [8, 9, 10], [11, 12, 13]] = [[5, 6, 7], [8, 9, 10], [11, 12, 13]]",
+        "det([[1, 2], [3, 4]]) = -2",
+        "|[[1, 2], [3, 4]]| = -2",
+        "det([[5]]) = 5",
+        "det([[1, 2], [3, 4]] * [[2, 0], [0, 2]]) = -8",
+        "det([[6, 1, 1], [4, -2, 5], [2, 8, 7]]) = -306",
+        "det([[1, 0, 0, 0], [0, 2, 0, 0], [0, 0, 3, 0], [0, 0, 0, 4]]) = 24",
+        "[[1, 2], [3, 4]]^-1 = [[-2, 1], [3/2, -1/2]]",
+        "[[1, 2], [3, 4]]^{-1} = [[-2, 1], [3/2, -1/2]]",
+        "inverse([[1, 2], [3, 4]]) = [[-2, 1], [3/2, -1/2]]",
+        "inv([[2, 1], [1, 1]]) = [[1, -1], [-1, 2]]",
+        "[[2]]^-1 = [[1/2]]",
+        "[[1, 0, 0], [0, 1, 0], [0, 0, 2]]^-1 = [[1, 0, 0], [0, 1, 0], [0, 0, 1/2]]",
+        "[[1, 2], [3, 4]]^T = [[1, 3], [2, 4]]",
+        "[[1, 2], [3, 4]]^{T} = [[1, 3], [2, 4]]",
+        "transpose([[1, 2], [3, 4]]) = [[1, 3], [2, 4]]",
+        "[[1, 2, 3], [4, 5, 6]]^T = [[1, 4], [2, 5], [3, 6]]",
+        "transpose([[1, 2, 3]]) = [[1], [2], [3]]",
     ] {
         assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
+fn unicode_matrix_claims_are_safe() {
+    for line in [
+        "12×[[1]] = [[12]]",
+        "[[−1]]^T = [[−1]]",
+        "[[−1]] = [[−1]]",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in [
+        "[[−x]]^T = [[1]]",
+        "[[−]] = [[1]]",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
     }
 }
 
@@ -1899,6 +1936,55 @@ fn a_wrong_matrix_claim_is_red_with_exact_evidence() {
             claimed: "1".to_string(),
         }))
     );
+    // Determinants, inverses and transposes carry their exact evidence.
+    assert_eq!(
+        wrong("det([[1, 2], [3, 4]]) = 2"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Value {
+            actual: Rational::from_int(-2),
+            claimed: Rational::from_int(2),
+        }))
+    );
+    assert_eq!(
+        wrong("|[[1, 2], [3, 4]]| = 1/2"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Value {
+            actual: Rational::from_int(-2),
+            claimed: Rational::new(1, 2).unwrap(),
+        }))
+    );
+    assert_eq!(
+        wrong("det([[1, 2], [3, 4]]) = [[-2]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Shape {
+            actual: "-2".to_string(),
+            claimed: "[[-2]]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]]^T = [[1, 3], [2, 5]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 2,
+            col: 2,
+            actual: Rational::from_int(4),
+            claimed: Rational::from_int(5),
+            expected: "[[1, 3], [2, 4]]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("[[1, 2], [3, 4]]^-1 = [[-2, 1], [3/2, 1/2]]"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Entry {
+            row: 2,
+            col: 2,
+            actual: Rational::new(-1, 2).unwrap(),
+            claimed: Rational::new(1, 2).unwrap(),
+            expected: "[[-2, 1], [3/2, -1/2]]".to_string(),
+        }))
+    );
+    assert_eq!(
+        wrong("inverse([[1, 2], [3, 4]]) = 1"),
+        Some(IntegralEvidence::Matrix(MatrixEvidence::Shape {
+            actual: "[[-2, 1], [3/2, -1/2]]".to_string(),
+            claimed: "1".to_string(),
+        }))
+    );
 }
 
 #[test]
@@ -1917,12 +2003,17 @@ fn unsupported_matrix_claims_stay_grey() {
         "[[1, 2, 3, 4, 5, 6]] = [[1, 2, 3, 4, 5, 6]]",
         "[[1, 2], [3, 4] = [[1, 2], [3, 4]]",
         "[[1, 2], [3, 4]] = [[1, 2], [3]]",
-        // Determinants, inverses, transposes, division, chains and a
-        // matrix added to a scalar stay grey by name.
-        "det([[1, 2], [3, 4]]) = -2",
-        "|[[1, 2], [3, 4]]| = -2",
-        "[[1, 2], [3, 4]]^-1 = [[-2, 1], [3/2, -1/2]]",
-        "[[1, 2], [3, 4]]^T = [[1, 3], [2, 4]]",
+        // A non-square determinant or inverse, a singular inverse, a
+        // higher power, division, chains and a matrix added to a scalar
+        // stay grey by name.
+        "det([[1, 2, 3], [4, 5, 6]]) = 0",
+        "[[1, 2, 3], [4, 5, 6]]^-1 = [[1, 0], [0, 1], [0, 0]]",
+        "[[1, 2], [2, 4]]^-1 = [[0, 0], [0, 0]]",
+        "inverse([[1, 2], [2, 4]]) = [[0, 0], [0, 0]]",
+        "det([[1, 2], [3, 4]])^2 = 4",
+        "det([[1, 2], [3, 4]] = -2",
+        "det([[x, 2], [3, 4]]) = 0",
+        "[[1, 2], [3, 4]]^2 = [[7, 10], [15, 22]]",
         "[[1, 2], [3, 4]] / 2 = [[1/2, 1], [3/2, 2]]",
         "[[1, 0], [0, 1]] + [[1, 0], [0, 1]] + [[1, 0], [0, 1]] = [[3, 0], [0, 3]]",
         "[[1, 2], [3, 4]] + 2 = [[3, 4], [5, 6]]",

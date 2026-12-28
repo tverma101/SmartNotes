@@ -6579,6 +6579,11 @@ impl App {
                         crate::math::MatrixEvidence::Shape { actual, claimed } => {
                             format!("the result is {actual}, not {claimed}")
                         }
+                        crate::math::MatrixEvidence::Value { actual, claimed } => format!(
+                            "the value is {}, not {}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
                     },
                     crate::math::IntegralEvidence::TwoVariableDifference {
                         at_x,

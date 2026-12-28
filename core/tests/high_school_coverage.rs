@@ -931,7 +931,8 @@ fn cases() -> Vec<Case> {
         one("Complex numbers", "conj(3+4i) = 3+4i", Red),
         twice("Complex numbers", "i + 1 = 3", Grey),
         // Vectors and matrices: bracket vectors and nested-bracket
-        // matrices (add, subtract, scalar multiple, product) are covered.
+        // matrices (add, subtract, scalar multiple, product, determinant,
+        // inverse, transpose) are covered.
         twice("Vectors and matrices", "[1, 2] + [3, 4] = [4, 6]", Green),
         two(
             "Vectors and matrices",
@@ -984,6 +985,44 @@ fn cases() -> Vec<Case> {
             "[[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]]",
             "[[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,51]]",
             Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "det([[1,2],[3,4]]) = -2",
+            Green,
+        ),
+        two(
+            "Vectors and matrices",
+            "det([[1,2],[3,4]]) = -2",
+            "det([[1,2],[3,4]]) = 2",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "[[1,2],[3,4]]^-1 = [[-2,1],[3/2,-1/2]]",
+            Green,
+        ),
+        two(
+            "Vectors and matrices",
+            "[[1,2],[3,4]]^-1 = [[-2,1],[3/2,-1/2]]",
+            "[[1,2],[3,4]]^-1 = [[-2,1],[3/2,1/2]]",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "[[1,2],[3,4]]^T = [[1,3],[2,4]]",
+            Green,
+        ),
+        two(
+            "Vectors and matrices",
+            "[[1,2],[3,4]]^T = [[1,3],[2,4]]",
+            "[[1,2],[3,4]]^T = [[1,3],[2,5]]",
+            Red,
+        ),
+        twice(
+            "Vectors and matrices",
+            "[[1,2],[2,4]]^-1 = [[0,0],[0,0]]",
+            Grey,
         ),
         twice(
             "Vectors and matrices",
