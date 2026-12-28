@@ -599,6 +599,9 @@ pub struct Note {
     /// payload, never inside it (see `reading`).
     #[serde(skip)]
     pub corrections: Vec<crate::reading::Correction>,
+    /// The ink those corrections are about. Never saved.
+    #[serde(skip)]
+    pub(crate) known_ink: crate::reading::KnownInk,
     /// Goes up when reader verdicts change, so page copies redraw.
     #[serde(skip)]
     states: u32,

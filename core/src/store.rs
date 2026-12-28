@@ -248,6 +248,7 @@ fn read_note(path: &Path) -> Option<Note> {
     if note.pages.is_empty() {
         note.pages.push(Default::default());
     }
+    crate::reading::know_ink(&mut note);
     Some(note)
 }
 
@@ -430,21 +431,11 @@ impl Serialize for Save<'_> {
     }
 }
 
-/// The statements whose ink is still on this note, for saving. The live
-/// note keeps the rest for undo.
-fn live_corrections(n: &Note) -> Vec<crate::reading::Correction> {
-    if n.corrections.is_empty() {
-        return Vec::new();
-    }
-    let keys = crate::reading::live_keys(n);
-    n.corrections.iter().filter(|c| keys.contains(&c.key)).cloned().collect()
-}
-
 /// Saves a note file atomically without fsyncing the parent directory.
 /// Callers saving a batch of notes should follow up with [`sync_dir`].
 pub fn save_note_nosync_dir(dir: &Path, n: &Note) -> io::Result<()> {
     let mut bytes = postcard::to_extend(&Save(n), vec![VERSION]).map_err(io::Error::other)?;
-    bytes.extend_from_slice(&crate::reading::trailer(&live_corrections(n)));
+    bytes.extend_from_slice(&crate::reading::trailer(&crate::reading::to_save(n)));
     write_no_dir_sync(&note_file(dir, n.id), &bytes)
 }
 
