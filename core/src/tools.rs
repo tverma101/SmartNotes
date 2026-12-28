@@ -615,17 +615,20 @@ impl App {
         self.selection = if ids.is_empty() { None } else { b.map(|bounds| Selection { ids, bounds }) };
     }
 
-    pub(crate) fn copy_selected(&mut self) {
-        let (Some(s), Some(n)) = (&self.selection, self.note()) else { return };
+    /// Copies live items, or leaves the existing clipboard alone if none remain.
+    pub(crate) fn copy_selected(&mut self) -> bool {
+        let (Some(s), Some(n)) = (&self.selection, self.note()) else { return false };
         let copied: Vec<Item> = s
             .ids
             .iter()
             .filter(|&&i| n.items().get(i).is_some_and(|it| it.alive))
             .map(|&i| Item { reading: None, question: None, heard: None, ..n.items()[i].clone() })
             .collect();
-        if !copied.is_empty() {
-            self.clipboard = copied;
+        if copied.is_empty() {
+            return false;
         }
+        self.clipboard = copied;
+        true
     }
 
     pub(crate) fn delete_selected(&mut self) {

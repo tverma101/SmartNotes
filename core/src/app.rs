@@ -3658,12 +3658,14 @@ impl App {
                 self.delete_selected();
             }
             Hit::Copy => {
-                self.copy_selected();
-                self.say("Copied");
+                if self.copy_selected() {
+                    self.say("Copied");
+                }
             }
             Hit::Twin => {
-                self.copy_selected();
-                self.paste([28.0, 28.0], true);
+                if self.copy_selected() {
+                    self.paste([28.0, 28.0], true);
+                }
             }
             Hit::Tidy => {
                 if !self.tidy_selection() {
