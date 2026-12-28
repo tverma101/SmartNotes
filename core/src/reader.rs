@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use crate::transcript::TextFormat;
 
 /// Bumped when the proof meaning changes.
-pub(crate) const CHECKER_VERSION: u64 = 50;
+pub(crate) const CHECKER_VERSION: u64 = 51;
 const MAX_QUESTIONS: usize = 64;
 const MAX_READS: usize = 512;
 const MAX_PROOFS: usize = 16;

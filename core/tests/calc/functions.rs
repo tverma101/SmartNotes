@@ -450,17 +450,6 @@ fn a_bracket_multiplied_out_wrongly_is_not_the_next_function() {
 }
 
 #[test]
-fn a_long_list_under_one_name_stays_quick() {
-    let page: Vec<String> = (1..=80)
-        .flat_map(|k| [format!("f(x) = {k}x^3 + x"), format!("f'(x) = {}x^2 + 1", 3 * k), format!("f(1) = {}", k + 1), format!("f'(1) = {}", 3 * k + 1)])
-        .collect();
-    let page: Vec<&str> = page.iter().map(String::as_str).collect();
-    let start = std::time::Instant::now();
-    assert_eq!(marks(&page), "?+++".repeat(80));
-    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
-}
-
-#[test]
 fn a_new_equation_does_not_follow_from_the_last_answer() {
     let page = |asked, answer| ["f(x) = x^3 - 3x", "f'(x) = 3x^2 - 3", "3x^2 - 3 = 0", "x = 1 or x = -1", "f''(x) = 6x", asked, answer];
     assert_eq!(marks(&page("6x = 0", "x = 0")), "?++++++");

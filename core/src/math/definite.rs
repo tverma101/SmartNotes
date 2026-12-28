@@ -292,6 +292,7 @@ fn fraction(f: &Expr) -> (Vec<Expr>, Vec<Expr>) {
 fn search_body(f: &Expr, over: &[Expr], under: &[Expr], depth: usize) -> Option<Expr> {
     let good = |found: Option<Expr>| found.filter(|found| proves(found, f));
     good(antiderivative_candidate(f))
+        .or_else(|| good(crate::worked::antiderivative(f)))
         .or_else(|| good(over_quadratic(f)))
         .or_else(|| good(wave_square(f)))
         .or_else(|| good(substitution(over, under)))
