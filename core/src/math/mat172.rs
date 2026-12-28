@@ -1225,7 +1225,10 @@ fn check_triangle_area(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "triangle area").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
     let map = parse_kv_map(givens_s)?;
-    if has_duplicate_keys(&map)
+    // This formula supports exactly two sides and their included angle.
+    // Additional givens cannot be ignored; they may contradict the triangle.
+    if map.len() != 3
+        || has_duplicate_keys(&map)
         || !map
             .iter()
             .all(|(k, _)| matches!(k.as_str(), "a" | "b" | "c" | "A" | "B" | "C"))
