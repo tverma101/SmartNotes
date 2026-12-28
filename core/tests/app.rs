@@ -5351,6 +5351,26 @@ fn a_backup_brings_back_only_what_is_missing() {
 }
 
 #[test]
+fn a_failed_backup_copy_keeps_the_unpacked_backup_for_retry() {
+    use smartnotes::model::{Item, Note};
+    let to = folder("restore-keep-to");
+    let restore = to.join("restore");
+    std::fs::create_dir_all(&restore).unwrap();
+    let mut n = Note::blank(1, "bad pic", smartnotes::theme::INK);
+    n.items_mut().push(Item::new(Body::Picture(7), smartnotes::draw::rect(0.0, 0.0, 10.0, 10.0)));
+    smartnotes::store::save_note(&restore, &n).unwrap();
+    smartnotes::store::save_shelf(&restore, &smartnotes::store::Shelf::default()).unwrap();
+    // A directory where the picture file belongs makes the copy fail.
+    std::fs::create_dir_all(restore.join("asset-7.png")).unwrap();
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    let before = app.notes.len();
+    app.restored();
+    assert_eq!(app.notes.len(), before, "no note comes back");
+    assert!(restore.join("note-1.bin").exists(), "the unpacked backup stays for a retry");
+    std::fs::remove_dir_all(to).unwrap();
+}
+
+#[test]
 fn notes_from_the_last_version_still_open() {
     let dir = folder("old");
     std::fs::create_dir_all(&dir).unwrap();

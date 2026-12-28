@@ -4593,6 +4593,7 @@ impl App {
     pub fn restored(&mut self) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
+        let mut keep = false;
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
             Ok(v) => {
                 let n = v.len();
@@ -4606,9 +4607,16 @@ impl App {
                 });
             }
             Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
-            Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
+            Err(store::RestoreError::Copy(_)) => {
+                self.say("Couldn't bring back the backup. Is the tablet full?");
+                keep = true;
+            }
         }
-        let _ = std::fs::remove_dir_all(from);
+        // A copy that failed may work on a retry once space is freed, so
+        // keep the unpacked backup for that retry.
+        if !keep {
+            let _ = std::fs::remove_dir_all(from);
+        }
         self.measure();
     }
 
