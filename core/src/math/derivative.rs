@@ -2288,7 +2288,9 @@ fn collect_restrictions(expr: &Expr, out: &mut Vec<Restrict>) -> Option<()> {
         }
         Expr::Pow(base, by) => {
             collect_restrictions(base, out)?;
-            if *by < 0 {
+            // A zero power is `0^0` at a zero base, so it needs a nonzero base
+            // too, exactly like a negative power.
+            if *by <= 0 {
                 push_ne(out, base);
             }
             Some(())

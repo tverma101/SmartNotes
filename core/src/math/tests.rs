@@ -6718,6 +6718,7 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
         "int_-1^1 x^3 dx = 0",
         "int_1^2 1/x^2 dx = 1/2",
         "int_1^2 (x^2+1)/x^2 dx = 3/2",
+        "int_1^2 x^0 dx = 1",
     ] {
         assert_eq!(integral_claim(line), Ok(IntegralCheck::Definite), "{line}");
     }
@@ -6742,6 +6743,12 @@ fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     }
     // A written hole makes the theorem inapplicable: grey, never evaluated.
     assert_eq!(integral_claim("int_0^2 (x^2-1)/(x-1) dx = 4"), Err(StepError::ImproperIntegral));
+    // `x^0` has no value at zero (`0^0`), so an interval through zero is
+    // grey, never a green value.
+    assert!(matches!(
+        integral_claim("int_0^1 x^0 dx = 1"),
+        Err(StepError::UnsupportedIntegral | StepError::ImproperIntegral)
+    ));
     // An unrepresentable bound or primitive is grey too: never substitute a
     // decimal, and never apply the theorem to an unsupported integrand.
     // A proved antiderivative with an exact constant value decides the
