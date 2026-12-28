@@ -589,7 +589,7 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
         .ok_or(StepError::UnsupportedMatrix)?;
     let left = left.trim();
     if let Some(inner) = call_argument(left, "det").or_else(|| bars_argument(left)) {
-        let actual = matrix(inner)?.determinant()?;
+        let actual = left_value(inner)?.determinant()?;
         return check_scalar(actual, right);
     }
     if let Some(inner) = call_argument(left, "inverse").or_else(|| call_argument(left, "inv")) {
