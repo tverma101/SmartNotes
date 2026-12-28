@@ -9009,6 +9009,20 @@ fn a_live_uncertain_step_breaks_the_chain_in_grey() {
 }
 
 #[test]
+fn a_live_fix_is_written_in_the_letter_on_the_page() {
+    use smartnotes::reader::Fixture;
+    for (above, wrong, fix) in [("-n=5", "n=5", "-n=5"), ("6(x+1)=48", "x+1=48", "x+1=8")] {
+        let mut d = live_desk();
+        draw_line(&mut d, 280.0);
+        let n = d.app.note().unwrap().clone();
+        let mut reader = Fixture::for_lines(&n, 0, &[strong_read(above), strong_read(wrong)]);
+        assert!(d.app.read_due(&mut reader));
+        assert!(d.app.place(Hit::LiveStep(0, 1)).is_some(), "the live row is tappable");
+        assert_eq!(d.app.live_tip_answer(), Some(fix));
+    }
+}
+
+#[test]
 fn a_wrong_live_step_explains_its_exact_witness() {
     use smartnotes::reader::Fixture;
     let mut d = live_desk();
