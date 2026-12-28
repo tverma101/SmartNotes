@@ -869,3 +869,27 @@ fn a_rounded_value_is_proven_after_approx_and_never_red_after_equals() {
         assert!(matches!(last(page), Some(LineState::Unsupported(_))), "{page:?}: {:?}", states(page));
     }
 }
+
+#[test]
+fn a_whole_number_after_approx_is_proven_or_grey_but_never_red() {
+    let last = |page: &[&str]| states(page).pop();
+    for page in [
+        &["√17 ≈ 4"][..],
+        &["5π ≈ 16"],
+        &["3x = 50", "x ≈ 17"],
+        &["x^2 = 50", "x ≈ ±7"],
+        &["1/2 = 0.5", "2.7 ≈ 3"],
+        &["1/2 = 0.5", "24.6 × 3 ≈ 74"],
+    ] {
+        assert_eq!(last(page), Some(LineState::Proven), "{page:?}: {:?}", states(page));
+    }
+    // To the nearest ten or hundred, or a rough guess.
+    for page in [&["347 ≈ 350"][..], &["2.7 ≈ 2"], &["√17 ≈ 5"], &["3x = 50", "x ≈ 20"], &["int_1^2 1/x dx ≈ 2"]] {
+        assert_eq!(last(page), Some(LineState::Unsupported(StepError::UnclearPrecision)), "{page:?}: {:?}", states(page));
+    }
+    // It leaves the work around it alone, and `=` is still exact.
+    assert_eq!(last(&["2x = 4", "347 ≈ 350", "x = 2"]), Some(LineState::Proven));
+    for page in [&["3x = 50", "x = 17"][..], &["int_1^2 1/x dx = 1"], &["25 × 3 = 74 ≈ 70"]] {
+        assert!(matches!(last(page), Some(LineState::Wrong { .. })), "{page:?}: {:?}", states(page));
+    }
+}

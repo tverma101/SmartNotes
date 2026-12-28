@@ -3,7 +3,7 @@
 //! that is the verdict on the line.
 
 use crate::check::LineState;
-use crate::math::{closed_roots, is_integral_claim, is_limit, is_subscript_name, names_var, parse, rounds_to, sole_letter, substitute_var, StepError};
+use crate::math::{closed_roots, is_integral_claim, is_limit, is_subscript_name, names_var, parse, rounds_to, rounds_to_whole, sole_letter, substitute_var, StepError};
 
 /// The exact line to judge for each `≈` line, and None for the others.
 pub(crate) fn read(lines: &[&str]) -> Vec<Option<String>> {
@@ -11,13 +11,25 @@ pub(crate) fn read(lines: &[&str]) -> Vec<Option<String>> {
 }
 
 /// The verdict on a `≈` line, from the one on its exact line.
-pub(crate) fn settle(state: &mut LineState) {
+pub(crate) fn settle(state: &mut LineState, line: &str) {
     match state {
+        LineState::Wrong { .. } if to_whole(line) => *state = LineState::Unsupported(StepError::UnclearPrecision),
         LineState::Unsupported(StepError::Rounded) => *state = LineState::Proven,
         // Read as a premise, so nothing was judged.
         LineState::Premise => *state = LineState::Unsupported(StepError::NoEquals),
         _ => {}
     }
+}
+
+/// Whether a line rounds to a whole number. Its last place is not stated, so
+/// `347 ≈ 350` may be to the nearest ten: it can be right, but never wrong.
+pub(crate) fn to_whole(line: &str) -> bool {
+    line.rsplit_once('≈').is_some_and(|(_, value)| crate::numeric::is_whole(value.trim().trim_start_matches('±')))
+}
+
+/// Whether a value rounds to a claim, to the places it writes.
+fn rounds(actual: &str, claimed: &str) -> bool {
+    rounds_to(actual, claimed) || rounds_to_whole(actual, claimed)
 }
 
 /// `ln(2) ≈ 0.693`, a limit, an integral or a Newton iterate, a function at
@@ -39,10 +51,10 @@ fn value(line: &str, above: &[&str]) -> Option<String> {
     // does round that way.
     if let Some((_, last)) = left.rsplit_once('=').filter(|(_, last)| !last.contains('{')) {
         let closed = parse(last).is_ok_and(|e| !e.names_x());
-        return (closed && rounds_to(last, right)).then(|| left.to_string());
+        return (closed && rounds(last, right)).then(|| left.to_string());
     }
     let equal = format!("{left} = {right}");
-    if is_limit(left) || is_limit(&equal) || is_integral_claim(&equal) || is_subscript_name(left) {
+    if is_limit(left) || is_limit(&equal) || is_integral_claim(&equal) || is_subscript_name(left) && !to_whole(line) {
         return Some(equal);
     }
     // `f(1.1)` is what its definition above comes to.
@@ -51,13 +63,13 @@ fn value(line: &str, above: &[&str]) -> Option<String> {
     if !parse(text).is_ok_and(|e| !e.names_x()) {
         return None;
     }
-    if rounds_to(text, right) {
+    if rounds(text, right) {
         return Some(format!("{text} = {text}"));
     }
     // A tangent line gives `f(4.5) ≈ 2.125`, near the value but not it
     // rounded: no mistake that can be shown.
     let tangent = above.iter().any(|line| definition(line).is_some_and(|(name, ..)| name == 'L') || line.contains('≈') && line.contains("(x"));
-    (called.is_none() && !tangent).then_some(equal)
+    (called.is_none() && !tangent && !to_whole(line)).then_some(equal)
 }
 
 /// `f(x) = body` as its name, letter and body.
@@ -114,6 +126,9 @@ fn answers(line: &str, above: &[&str]) -> Option<String> {
         own.then(|| closed_roots(line)).flatten().filter(|roots| !roots.is_empty())
     })?;
     let texts: Vec<String> = roots.iter().filter_map(crate::insight::render_nice).collect();
-    let exact = |value: &String| texts.iter().find(|text| rounds_to(text, value)).unwrap_or(value).clone();
-    Some(written.iter().map(|value| format!("{letter} = {}", exact(value))).collect::<Vec<_>>().join(" or "))
+    let exact = |value: &String| {
+        let found = texts.iter().find(|text| rounds(text, value));
+        found.or((!crate::numeric::is_whole(value)).then_some(value)).map(|value| format!("{letter} = {value}"))
+    };
+    Some(written.iter().map(exact).collect::<Option<Vec<_>>>()?.join(" or "))
 }
