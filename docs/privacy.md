@@ -28,6 +28,13 @@ Android's automatic cloud backup is turned off for SmartNotes. Your notes
 leave the tablet only when you send them yourself: when you save, share or
 print a PDF or picture, or export a backup file to a place you choose.
 
+The optional note PIN hides content inside the app; it is a screen lock,
+not encryption. SmartNotes does not encrypt individual note files or ZIP
+backups with that PIN. A backup includes locked notes, their pictures
+and recordings, and the PIN verifier. Someone who has the backup can
+read the contents without opening them in SmartNotes. Keep exported
+backups in a trusted, private location.
+
 ## Permissions
 
 - **Microphone:** used only to record a sound clip when you press record.
