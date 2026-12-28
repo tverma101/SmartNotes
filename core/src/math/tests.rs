@@ -879,10 +879,78 @@ fn complex_arithmetic_claims_are_proved_exactly() {
 }
 
 #[test]
-fn unsupported_complex_forms_stay_grey_by_name() {
-    // Modulus, argument and conjugate spellings are outside this slice:
-    // claimed here only to be refused by name, never approximated.
-    for line in ["|1+i| = 2", "arg(1+i) = pi/4", "conj(1+i) = 1-i"] {
+fn complex_modulus_argument_and_conjugate_are_exact() {
+    for line in [
+        "|3+4i| = 5",
+        "|3+4i|^2 = 25",
+        "|3+4i|² = 25",
+        "|1+i| = sqrt(2)",
+        "|1+i|^2 = 2",
+        "|1-i| = sqrt(2)",
+        "|2i| = 2",
+        "|0i|^2 = 0",
+        "|1/2 + i/2| = sqrt(1/2)",
+        "arg(1+i) = pi/4",
+        "arg(1+i) = 45 deg",
+        "arg(1+i) = 45°",
+        "arg(1+i) = pi/4 + 2pi",
+        "arg(1+i) = pi/4 + 200pi",
+        "arg(1+i) = pi/4 - 200pi",
+        "arg(1+i) = 3645 deg",
+        "arg(1-i) = 3555 deg",
+        "arg(1-i) = -3645 deg",
+        "arg(1-i) = -pi/4",
+        "arg(1-i) = 7pi/4",
+        "arg(-1+i) = 3pi/4",
+        "arg(-1-i) = 5pi/4",
+        "arg(i) = pi/2",
+        "arg(-i) = 3pi/2",
+        "conj(3+4i) = 3-4i",
+        "conj(3-4i) = 3+4i",
+        "conj(1+i) = 1-i",
+        "conj(i) = -i",
+        "conj(2i) = -2i",
+    ] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    // Wrong twins are red with both exact values, never a decimal.
+    assert_eq!(
+        constant_values(&check_step("|3+4i| = 6", "|3+4i| = 6")),
+        Some(("5".to_string(), "6".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("|1+i| = 2", "|1+i| = 2")),
+        Some(("√2".to_string(), "2".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = pi/3", "arg(1+i) = pi/3")),
+        Some(("π/4".to_string(), "pi/3".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = 30 deg", "arg(1+i) = 30 deg")),
+        Some(("π/4".to_string(), "30°".to_string()))
+    );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = 3646 deg", "arg(1+i) = 3646 deg")),
+        Some(("π/4".to_string(), "3646°".to_string()))
+    );
+    // A non-pi constant cannot be checked for every coterminal turn, so it
+    // stays grey rather than risking a false red.
+    let far = "arg(1+i) = pi/4 + 200pi + 1";
+    assert_eq!(check_step(far, far), Step::Unsupported(StepError::UnsupportedComplex));
+    assert_eq!(
+        constant_values(&check_step("conj(3+4i) = 3+4i", "conj(3+4i) = 3+4i")),
+        Some(("3 - 4i".to_string(), "3 + 4i".to_string()))
+    );
+    // A non-special rational argument and malformed shapes stay grey by name.
+    for line in [
+        "arg(1+2i) = pi/4",
+        "arg(2+3i) = 30 deg",
+        "|1+i = 2",
+        "arg 1+i = pi/4",
+        "conj 1+i = 1-i",
+    ] {
         assert!(is_complex_claim(line), "{line}");
         assert_eq!(
             check_step(line, line),
@@ -891,7 +959,7 @@ fn unsupported_complex_forms_stay_grey_by_name() {
         );
     }
     // Division by zero complex, `0^0` and an oversized power stay grey.
-    for line in ["1/(1-1)i = 1", "0^0i = 0", "i^65 = i"] {
+    for line in ["1/(1-1)i = 1", "0^0i = 0", "i^65 = i", "arg(0i) = 0"] {
         assert!(
             matches!(check_step(line, line), Step::Unsupported(_)),
             "{line}"
@@ -937,6 +1005,62 @@ fn i_keeps_every_other_meaning() {
 }
 
 #[test]
+fn complex_argument_uses_exact_coterminal_angles() {
+    for line in [
+        "arg(1+i) = 1845°",
+        "arg(1+i) = -1755 degrees",
+        "arg(1+i) = 41*pi/4",
+        "arg(1+i) = -39*pi/4",
+        "arg(1+i) = 36000000000045 deg",
+        "arg(1-i) = -36000000000045°",
+        "arg(1+0i) = 0",
+        "arg(1+0i) = 40*pi",
+    ] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in [
+        "arg(1+i) = 1846°",
+        "arg(1+i) = -1756 degrees",
+        "arg(1+i) = 42*pi/4",
+        "arg(1+i) = 36000000000046 deg",
+        "arg(1+i) = 18451/10 deg",
+        "arg(1+i) = 45",
+    ] {
+        assert!(matches!(check_step(line, line), Step::Wrong { .. }), "{line}");
+    }
+    // An exact constant that is not a rational or pure pi multiple is not
+    // compared against a bounded sample of possible turns.
+    for line in [
+        "arg(1+i) = 41*pi/4 + sqrt(2)",
+        "arg(1+i) = 41*pi/4 + 1",
+    ] {
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn complex_malformed_unicode_prefix_stays_grey() {
+    let valid = "−−2i = 2i";
+    assert!(is_complex_claim(valid));
+    assert_eq!(check_step(valid, valid), Step::Right);
+    // The left side has no valid complex call, but the right-side arg or
+    // conjugate name dispatches this line to the complex lane.
+    for line in ["π²i = arg(1+i)", "2π²i = conj(1+i)"] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn complex_claims_are_self_contained_in_a_derivation() {
     // Judged on its own line, green even first, and it neither supplies
     // nor breaks the algebra context around it.
@@ -970,7 +1094,11 @@ fn complex_claims_are_judged_in_a_typed_box() {
         states[1],
         Some(crate::check::LineState::Wrong { .. })
     ));
+    let states = crate::words::checks("|1+i| = sqrt(2)");
+    assert!(matches!(states[0], Some(crate::check::LineState::Proven)));
     let states = crate::words::checks("|1+i| = 2");
+    assert!(matches!(states[0], Some(crate::check::LineState::Wrong { .. })));
+    let states = crate::words::checks("arg(1+2i) = pi/4");
     assert!(matches!(
         states[0],
         Some(crate::check::LineState::Unsupported(
