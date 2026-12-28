@@ -11330,6 +11330,31 @@ fn rational_function_claims_are_exact() {
 }
 
 #[test]
+fn rational_function_constant_denominator_preserves_written_holes() {
+    // Both written expressions reduce to a polynomial with denominator 1,
+    // but their original domains still exclude x = 0.
+    for (given, hole, wrong_hole) in [
+        ("given f(x) = 1/(1/x)", "hole: (0, 0)", "hole: (0, 1)"),
+        ("given f(x) = x^0", "hole: (0, 1)", "hole: (0, 0)"),
+    ] {
+        let scope = sign_scope(&[given]);
+        assert!(matches!(scope.check("domain: x != 0"), Ok(MethodCheck::Right)), "{given}");
+        assert!(matches!(scope.check(hole), Ok(MethodCheck::Right)), "{given}");
+        assert!(matches!(scope.check("domain: x != 1"), Ok(MethodCheck::Wrong { .. })), "{given}");
+        assert!(matches!(scope.check(wrong_hole), Ok(MethodCheck::Wrong { .. })), "{given}");
+        assert!(matches!(scope.check("vertical asymptote: x = 0"), Ok(MethodCheck::Wrong { .. })), "{given}");
+
+        // The typed-box path uses the same scoped checker result.
+        let states = crate::words::checks(&format!("{given}\ndomain: x != 0\n{hole}"));
+        assert_eq!(states[1], Some(crate::check::LineState::Proven), "{given}");
+        assert_eq!(states[2], Some(crate::check::LineState::Proven), "{given}");
+    }
+    // An ordinary polynomial has no written hole.
+    let plain = sign_scope(&["given f(x) = x+1"]);
+    assert!(matches!(plain.check("hole: (0, 1)"), Ok(MethodCheck::Wrong { .. })));
+}
+
+#[test]
 fn sign_chart_malformed_huge_and_deep_stay_grey() {
     // Irrational boundaries cannot be charted exactly here.
     let huge = ["x^2 - 999999999999999999999 > 0", "signs: (-inf, 0) +, (0, inf) -"];

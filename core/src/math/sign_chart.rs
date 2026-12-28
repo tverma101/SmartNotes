@@ -159,18 +159,9 @@ fn function_facts(function: &RationalFunction) -> Option<FunctionFacts> {
         }
         _ => None,
     };
-    if function.denominator.is_zero() {
-        return None;
-    }
-    if function.denominator.degree() == Some(0) {
-        // A nonzero constant denominator: no exclusions can arise.
-        return Some(FunctionFacts {
-            exclusions: Vec::new(),
-            poles: Vec::new(),
-            holes: Vec::new(),
-            horizontal,
-        });
-    }
+    // Even a constant denominator can retain exclusions from the written
+    // expression, e.g. 1/(1/x). The root collection above already rejects
+    // an identically zero denominator.
     Some(FunctionFacts {
         exclusions,
         poles,
