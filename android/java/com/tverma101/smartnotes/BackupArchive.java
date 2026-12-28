@@ -24,7 +24,7 @@ final class BackupArchive {
     // ZipFile may allocate the central directory during open, before size()
     // is available. Our own ZIPs have at most 10k short entry names.
     private static final long MAX_DIRECTORY = 8L * 1024 * 1024;
-    private static final Pattern KEPT = Pattern.compile("library\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
+    private static final Pattern KEPT = Pattern.compile("library\\.json|progress\\.json|note-\\d+\\.bin|asset-\\d+\\.png|clip-\\d+\\.m4a");
 
     static boolean kept(String name) {
         return KEPT.matcher(name).matches();

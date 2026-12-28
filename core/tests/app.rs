@@ -8995,6 +8995,93 @@ fn completion_survives_a_backup_round_trip() {
 }
 
 #[test]
+fn typed_checks_record_progress_once_respect_the_switch_and_clear() {
+    use smartnotes::concepts::Concept;
+    use smartnotes::settings::Set;
+    let dir = folder("history-app");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.tool = Tool::Words;
+    d.tap(300.0, 240.0);
+    d.write("2x+6=14\n2x=8\nx=5");
+    d.app.key('\u{1b}');
+    d.wait(0.3);
+    assert_eq!(d.app.progress.events.len(), 2, "closing the box with Escape still records its checked lines");
+    assert!(d.app.progress.events.iter().all(|e| e.topic == Concept::LinearEquations));
+    assert!(d.app.progress.events.iter().any(|e| e.right));
+    assert!(d.app.progress.events.iter().any(|e| !e.right));
+    // Turning the switch off keeps a new box out of the history.
+    d.app.tap(Hit::Set(Set::Progress));
+    assert!(!d.app.shelf.prefs.progress);
+    d.app.tool = Tool::Words;
+    d.tap(650.0, 450.0);
+    d.write("x+1=5\nx=4");
+    d.app.tap(Hit::Tool(Tool::Pen));
+    d.wait(0.5);
+    assert_eq!(d.app.progress.events.len(), 2, "nothing is counted while the switch is off");
+    d.app.tap(Hit::Set(Set::Progress));
+    assert!(d.app.shelf.prefs.progress);
+    // The Progress screen settles, and clearing it writes at once.
+    d.app.go_home();
+    d.wait(1.0);
+    d.app.tap(Hit::Progress);
+    d.wait(1.0);
+    assert_eq!(d.app.screen, Screen::Progress);
+    assert_eq!(d.app.wake(), None, "an idle Progress screen draws nothing");
+    d.app.tap(Hit::Sure(Sure::ClearProgress));
+    d.app.tap(Hit::ClearProgress);
+    d.wait(0.2);
+    assert!(d.app.progress.events.is_empty());
+    assert_eq!(smartnotes::progress::load(&dir).events.len(), 0, "clearing is saved at once");
+    assert!(d.app.shown_toast().is_some_and(|t| t.contains("cleared")));
+    drop(d);
+    let app = App::load(1200.0, 750.0, 2.0, &dir);
+    assert!(app.progress.events.is_empty(), "cleared history stays cleared after reopening");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restoring_a_backup_moves_progress_to_the_restored_note() {
+    let (from, to) = (folder("history-backup-from"), folder("history-backup-to"));
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    source.app.tool = Tool::Words;
+    source.tap(300.0, 240.0);
+    source.write("x+1=3\nx=2");
+    source.app.tap(Hit::Tool(Tool::Pen));
+    source.wait(0.3);
+    assert_eq!(source.app.progress.events.len(), 1);
+    let i = source.app.notes.len() - 1;
+    let old_note = source.app.notes[i].id;
+    assert_eq!(source.app.progress.events[0].note, smartnotes::progress::note_key(old_note));
+    source.app.save();
+    drop(source);
+
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    // Give the destination a new note so the restored note must get a fresh id.
+    app.new_note();
+    app.save();
+    let before: Vec<u64> = app.notes.iter().map(|n| n.id).collect();
+    stage_lock_backup(&from, &to);
+    app.restored();
+    let restored = app.notes.iter().find(|n| !before.contains(&n.id)).expect("restored note");
+    assert_ne!(restored.id, old_note);
+    let moved = smartnotes::progress::note_key(restored.id);
+    assert_eq!(app.progress.events.len(), 1, "backup event moved, not copied");
+    assert_eq!(app.progress.events[0].note, moved, "progress follows the restored note");
+    // Saving and reopening keeps it; restoring the same backup again adds nothing.
+    app.save();
+    drop(app);
+    let mut app = Desk::of(App::load(1200.0, 750.0, 2.0, &to), |_| {});
+    let count = app.app.progress.events.len();
+    assert_eq!(count, 1);
+    stage_lock_backup(&from, &to);
+    app.app.restored();
+    assert_eq!(app.app.progress.events.len(), count, "restoring again adds nothing");
+    assert_eq!(app.app.progress.events[0].note, moved);
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
+}
+
+#[test]
 fn a_late_reply_cannot_take_back_a_marked_question() {
     let mut d = live_desk();
     draw_line(&mut d, 280.0);

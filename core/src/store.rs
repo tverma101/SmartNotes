@@ -200,7 +200,7 @@ fn recover_new(dir: &Path) {
 /// Moves a file that will not open out of the way. A second file with the
 /// same name must not replace the first, so the names gain `-2`, `-3`, and
 /// so on. The first choice keeps the original file name and bytes.
-fn set_aside(path: &Path) -> io::Result<()> {
+pub(crate) fn set_aside(path: &Path) -> io::Result<()> {
     let mut at = path.with_extension("unreadable");
     let stem = path.file_stem().map_or_else(|| "note".into(), |s| s.to_string_lossy());
     let mut n = 1;
@@ -814,6 +814,8 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
     // picture and recording numbers, so a second restore of the same
     // backup must still see it as the note it already has. Each note here
     // is canonicalised once, not once per backup note.
+    let local_ids: Vec<Id> = have.iter().map(|n| n.id).collect();
+    let mut progress_map: HashMap<u64, u64> = HashMap::new();
     let trash: Vec<bool> = have.iter().map(|n| n.trashed.is_some()).collect();
     let have: Vec<Option<Told>> = have.iter().map(|n| content(dir, n)).collect();
     // A bucket per key, so a backup note is only compared with the notes
@@ -852,6 +854,7 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
         if let Some(i) = known {
             // Trashed in the backup too is where the writer left it.
             made.trashed += (n.trashed.is_none() && trash[i]) as usize;
+            progress_map.insert(crate::progress::note_key(n.id), crate::progress::note_key(local_ids[i]));
             continue;
         }
         if n.locked && shelf.prefs.pin.is_none() {
@@ -934,11 +937,20 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
         // backup does not name leaves the note in All notes rather than
         // guessing a destination folder that shares its number.
         n.folder = n.folder.and_then(|f| bring_folder(&mut shelf, &mut folders, &theirs, f, dir, &mut Vec::new()));
+        let backup_id = n.id;
         n.id = fresh(&mut shelf);
+        progress_map.insert(crate::progress::note_key(backup_id), crate::progress::note_key(n.id));
         n.unsaved = true;
         made.notes.push(n);
     }
     *shelf_out = shelf;
+    // The progress history travels with a backup, merged rather than
+    // copied over: restoring must not lose lines counted since the
+    // backup was made, nor count the same line twice. Events are moved to
+    // the local note number each backup note ended up with.
+    if from.join(crate::progress::FILE).exists() {
+        let _ = crate::progress::merge_remapped(dir, from, &progress_map);
+    }
     Ok(made)
 }
 
