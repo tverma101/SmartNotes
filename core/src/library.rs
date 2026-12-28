@@ -101,7 +101,7 @@ impl App {
         const H: f32 = 52.0;
         let h = self.h;
         self.side_w = w;
-        let low = h - 2.0 * H - 24.0;
+        let low = h - 3.0 * H - 24.0;
         self.hit(rect(0.0, 0.0, w, h), Hit::Chrome);
         self.hit(rect(0.0, 0.0, w, HEAD), Hit::Chrome);
         self.hit(rect(0.0, low, w, h - low), Hit::Chrome);
@@ -170,8 +170,9 @@ impl App {
         l.fill(rect(24.0, low + 4.0, w - 48.0, 1.0), LINE);
         l.fill(rect(w - EDGE, 0.0, EDGE, h), TEXT);
         icon(l, LIST, 36.0, HEAD / 2.0, 1.0, TEXT);
-        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0, w, names, 0.0, (SPARK, TEXT, "SmartNotes AI"), None, false, Hit::Settings(Topic::Ai));
-        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0 + H, w, names, 0.0, (GEAR, TEXT, "Settings"), None, false, Hit::Settings(Topic::Look));
+        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0, w, names, 0.0, (ALL, TEXT, "Progress"), None, false, Hit::Progress);
+        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0 + H, w, names, 0.0, (SPARK, TEXT, "SmartNotes AI"), None, false, Hit::Settings(Topic::Ai));
+        Self::side_row(&mut self.scene, &mut self.hits, low + 12.0 + 2.0 * H, w, names, 0.0, (GEAR, TEXT, "Settings"), None, false, Hit::Settings(Topic::Look));
     }
 
     #[allow(clippy::too_many_arguments)]

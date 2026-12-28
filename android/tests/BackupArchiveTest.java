@@ -88,11 +88,12 @@ public final class BackupArchiveTest {
         try {
             Files.writeString(root.resolve("note-1.bin"), "keeper");
             byte[] normal = zip("library.json", "{}", "note-1.bin", "synthetic ink",
-                    "../note-1.bin", "ignored", "clip-7.m4a", "sound");
+                    "../note-1.bin", "ignored", "clip-7.m4a", "sound", "progress.json", "{\"events\":[]}");
             Path stage = Files.createDirectory(root.resolve("restore"));
             BackupArchive.unpack(new ByteArrayInputStream(normal), stage.toFile(), 4096, 64, 10);
             require(Files.readString(stage.resolve("note-1.bin")).equals("synthetic ink"), "legacy note");
             require(Files.readString(stage.resolve("clip-7.m4a")).equals("sound"), "legacy recording");
+            require(Files.readString(stage.resolve("progress.json")).equals("{\"events\":[]}"), "progress history kept");
             require(!Files.exists(stage.resolve("archive.zip.part")), "no raw archive left");
             require(Files.readString(root.resolve("note-1.bin")).equals("keeper"), "no path traversal");
             remove(stage);
