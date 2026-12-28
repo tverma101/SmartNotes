@@ -215,13 +215,23 @@ fn has_mixed_number(line: &str) -> bool {
     })
 }
 
-/// `x = ±4`, `x = 4, -4` and `x = 4, x = -4` written with `or`.
+/// `x = ±4`, `x = 4, -4`, `x = 4, x = -4` and `x = 4 x = -4` written with `or`.
 fn answers_listed(line: &str) -> Option<String> {
     let (name, answers) = line.split_once('=')?;
     let name = name.trim();
     if name.len() != 1 || !name.starts_with(|c: char| c.is_ascii_alphabetic()) || answers.contains(" or ") {
         return None;
     }
+    // Side by side: a new answer starts where the letter meets another `=`.
+    let mut spaced = String::new();
+    for (at, c) in answers.char_indices() {
+        let before = spaced.trim_end();
+        if name.starts_with(c) && answers[at + 1..].trim_start().starts_with('=') && before.ends_with(|c: char| !c.is_alphabetic() && c != ',') {
+            spaced.push(',');
+        }
+        spaced.push(c);
+    }
+    let answers = spaced;
     let mut depth = 0i32;
     if answers.chars().any(|c| {
         depth += i32::from(matches!(c, '(' | '[' | '{')) - i32::from(matches!(c, ')' | ']' | '}'));
@@ -272,10 +282,14 @@ fn check_step_plain(previous: &str, current: &str) -> Step {
     }
 }
 
-/// Whether `current` follows from `previous` by squaring, clearing a fraction
-/// or joining logarithms, and only adds roots `previous` cannot take. A
-/// written answer is never excused: `x = 1` claims that 1 works.
+/// Whether `current` follows from `previous` by squaring, clearing a fraction,
+/// joining logarithms or opening bars into two cases, and only adds roots
+/// `previous` cannot take. A written answer is never excused: `x = 1` claims
+/// that 1 works.
 fn only_adds(previous: &str, current: &str) -> bool {
+    let letter = sole_letter(&[previous, current]);
+    let plain = |line: &str| letter.map_or(line.to_string(), |letter| chains::substitute_var(line, letter, "x"));
+    let (previous, current) = (&*plain(previous), &*plain(current));
     let answer = |line: &str| {
         line.split(" or ").any(|piece| {
             split_exact_equality(piece).is_none_or(|(l, r)| {
@@ -287,17 +301,28 @@ fn only_adds(previous: &str, current: &str) -> bool {
     };
     let guarded = |line: &str| {
         split_exact_equality(line).is_some_and(|(l, r)| {
-            [l, r].iter().any(|side| parse(side).is_ok_and(|e| e.contains_sqrt() || e.contains_log() || e.has_hidden_domain()))
+            [l, r].iter().any(|side| parse(side).is_ok_and(|e| e.contains_sqrt() || e.contains_log() || e.contains_abs() || e.has_hidden_domain()))
         })
     };
-    let narrows = |line: &str| parse_relation_line(line).is_ok() && split_exact_equality(line).is_some_and(|(l, r)| {
+    let narrows = |line: &str| parse_relation_line(line).is_ok() && line.split(" or ").all(|piece| split_exact_equality(piece).is_some_and(|(l, r)| {
         matches!((parse(l), parse(r)), (Ok(l), Ok(r)) if (l.names_x() || r.names_x()) && l != r)
-    });
+    }));
+    // `|x-1| = 2x` opens into both signs, `(x-1)^2 = (2x)^2`, and into nothing else.
+    if let Some((l, r)) = split_exact_equality(previous).filter(|(l, r)| [l, r].iter().any(|side| side.starts_with('|') && side.ends_with('|'))) {
+        let squared = |side: &str| format!("({})^2", side.trim_matches('|'));
+        let both = format!("{} = {}", squared(l), squared(r));
+        if !matches!(solve_step(&both, current), Step::Right | Step::Unsupported(StepError::IncompleteSolutions)) {
+            return false;
+        }
+    }
     guarded(previous)
-        && !guarded(current)
         && narrows(current)
         && !answer(current)
-        && exp_solve::check(current, previous).unwrap_or_else(|| solve_step(current, previous)) == Step::Unsupported(StepError::IncompleteSolutions)
+        && match exp_solve::check(current, previous).unwrap_or_else(|| solve_step(current, previous)) {
+            Step::Unsupported(StepError::IncompleteSolutions) => !guarded(current) || exp_solve::all_come_in(previous, current),
+            // With no root to keep, only the added ones can say how they came in.
+            _ => solve_step(previous, "x = x + 1") == Step::Right && exp_solve::all_come_in(previous, current),
+        }
 }
 
 fn solve_step(previous: &str, current: &str) -> Step {
@@ -342,6 +367,7 @@ fn solve_step(previous: &str, current: &str) -> Step {
                 None => counterexample,
             },
         },
+        Step::Unsupported(StepError::IncompleteSolutions | StepError::ExtraSolutions) => plain,
         Step::Unsupported(_) => step,
         Step::Right => Step::Right,
     }
@@ -810,8 +836,8 @@ pub(super) fn check_step_as_written(previous: &str, current: &str) -> Step {
 /// two readings are checked separately, so a stored line is never rewritten
 /// and no sign is ever invented. Both readings right is green; neither right
 /// but both proven wrong is red; anything else (one reading alone, or a
-/// reading the checker cannot decide) is grey. When the line names `x`, the
-/// union of the two readings is also judged as one solution set, so
+/// reading the checker cannot decide) is grey. When the line names one letter,
+/// the union of the two readings is also judged as one solution set, so
 /// `x = (5 ± sqrt(1))/2` can prove the complete roots `2` and `3` that a
 /// single reading leaves incomplete.
 fn check_plus_minus(previous: &str, current: &str) -> Step {
@@ -835,7 +861,10 @@ fn check_plus_minus(previous: &str, current: &str) -> Step {
         }
         _ => {}
     }
-    if previous.contains('x') || current.contains('x') {
+    // `x = 7 and x = -5` names both answers of a `±`, though it says that
+    // one `x` is both. It is wrong only when it is with `or` as well.
+    let both = [previous, current].iter().any(|line| line.contains(" and ") && !line.contains(['<', '>', '≤', '≥', '≠']));
+    if both || previous.contains('x') || current.contains('x') || sole_letter(&[previous, current]).is_some() {
         let branches = |line: &str| {
             if line.contains('±') {
                 format!("{} or {}", line.replace('±', "+"), line.replace('±', "-"))
@@ -843,9 +872,12 @@ fn check_plus_minus(previous: &str, current: &str) -> Step {
                 line.to_string()
             }
         };
-        match check_step_plain(&branches(previous), &branches(current)) {
-            Step::Right => return Step::Right,
+        let read = |line: &str| if both { branches(line).replace(" and ", " or ") } else { branches(line) };
+        match check_step_plain(&read(previous), &read(current)) {
             Step::Wrong { counterexample } => return Step::Wrong { counterexample },
+            _ if both => return Step::Unsupported(StepError::MixedBranches),
+            Step::Right => return Step::Right,
+            Step::Unsupported(StepError::ExtraSolutions) => return Step::Unsupported(StepError::ExtraSolutions),
             Step::Unsupported(_) => {}
         }
     }
@@ -873,6 +905,13 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
     if crate::system::shaped(previous) || crate::system::shaped(current) {
         return crate::system::check(previous, current);
     }
+    // Bars around numbers alone, as in `|3-7| = 4`, are a constant claim. The
+    // check below would compare the line's solution set with itself.
+    if current.contains('|') {
+        if let Some(step) = constants::check(previous, current) {
+            return Ok(step);
+        }
+    }
     // Absolute values and rational inequalities are one relation lane. It
     // reconciles its own lines with ordinary solution-set and interval lines
     // through the same exact representations, so no line is judged twice.
@@ -891,10 +930,15 @@ fn check_relations(previous: &str, current: &str) -> Result<Step, StepError> {
         crate::numeric::is_relation(current),
     );
     if left_numeric || right_numeric {
-        if !(left_numeric && right_numeric) {
+        if left_numeric && right_numeric {
+            return crate::numeric::check(previous, current);
+        }
+        // `-5 = 3` is no arithmetic. It says that nothing solves the equation,
+        // as `5 = 3` does.
+        let contradiction = crate::numeric::is_contradiction;
+        if !contradiction(current) || left_numeric && !contradiction(previous) {
             return Err(StepError::NumericForm);
         }
-        return crate::numeric::check(previous, current);
     }
     // A quadratic root or boundary written with a square root is judged on
     // its exact value. A rounded decimal never stands in for an exact root.
