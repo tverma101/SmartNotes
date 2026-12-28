@@ -47,6 +47,7 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     /** Turns the reader worker on or off, releasing its session when off. */
     static native void setReaderEnabled(boolean on);
     static native boolean back();
+    static native boolean escape();
     /** Going out of view. Waits until everything is on disk. */
     static native void save();
     static native void show();
@@ -55,6 +56,8 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void night(boolean on);
     static native void key(int c);
     static native void done(int what, long id, int count);
+    /** Consumes validated restore staging before releasing the file worker. */
+    static native boolean restored();
     /** A worksheet import's rendered pages and its source's total page count. */
     static native void donePages(int what, long id, int count, int total);
     /** A picker was dismissed without a file. */
@@ -72,12 +75,12 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static final int SHARE = 9, PRINT = 10, SHOT = 11, CAMERA = 12, BACKUP = 13, RESTORE = 14;
     static final int OWNER = 15, AWAKE = 16, DARK = 17;
     static final int EXPLAIN = 18, EXPLAIN_SAVE = 19;
-    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23;
+    static final int READER_DOWNLOAD = 20, READER_CANCEL = 21, READER_ENABLED = 22, READER_DELETE = 23, FULL = 24;
 
-    private static final int BACKSPACE = 8, ESCAPE = 27;
+    private static final int BACKSPACE = 8;
 
     private float density;
-    private boolean typing, keyboard, literal;
+    private boolean typing, keyboard, literal, address;
     /** What has been typed since the keyboard opened, so it can guess the next word. */
     private final StringBuilder typed = new StringBuilder();
 
@@ -97,12 +100,13 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
 
     // ---- typing ----
 
-    /** 0 off, 1 words, 2 taken literally (an equation). lib.rs has the same numbers. */
+    /** 0 off, 1 words, 2 taken literally (an equation), 3 an address or a key. lib.rs has the same numbers. */
     void type(int keys) {
         InputMethodManager m = getContext().getSystemService(InputMethodManager.class);
         boolean on = keys != 0;
         typing = on;
         literal = keys == 2;
+        address = keys == 3;
         typed.setLength(0);
         if (on) {
             requestFocus();
@@ -138,12 +142,19 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
             e.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             e.initialCapsMode = 0;
+        } else if (address) {
+            // Not a password variation: keyboards may put their clipboard
+            // away for those, and it is the only way to paste a key here.
+            e.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            e.initialCapsMode = 0;
         } else {
             e.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                     | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
             e.initialCapsMode = TextUtils.CAP_MODE_SENTENCES;
         }
         e.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        if (address) e.imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
         return new BaseInputConnection(this, false) {
             /** The word still being guessed at. */
             private String word = "";
@@ -242,6 +253,10 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public boolean onKeyDown(int code, KeyEvent e) {
+        if (code == KeyEvent.KEYCODE_ESCAPE) {
+            if (e.getRepeatCount() == 0 && escape()) return true;
+            return super.onKeyDown(code, e);
+        }
         if (!typing) return super.onKeyDown(code, e);
         switch (code) {
             case KeyEvent.KEYCODE_DEL:
@@ -250,9 +265,6 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
                 press('\n');
-                return true;
-            case KeyEvent.KEYCODE_ESCAPE:
-                key(ESCAPE);
                 return true;
             default:
                 int c = e.getUnicodeChar();

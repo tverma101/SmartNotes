@@ -25,10 +25,12 @@ SMARTNOTES_BUNDLE=1 ./android/build.sh
 `./scripts/cargo-fast` is the one entry point. It owns these defaults:
 
 - Target directory: `$HOME/.cache/smartnotes/target`. Set `SMARTNOTES_TARGET_DIR` or `CARGO_TARGET_DIR` to change it. Build two worktrees one at a time when they share a target.
-- Cargo jobs: the smaller of 8 and the available cores. Set `CARGO_BUILD_JOBS` to change it.
-- Compiler cache: `sccache`, when it is installed and no wrapper is already set. Set `SMARTNOTES_NO_SCCACHE=1` to turn it off.
+- Target directory under CI: when `CI` is set, the target directory defaults to `<repo>/target` instead of the cache directory, so CI caching sees it.
+- Cargo jobs: the smaller of available cores and `2` on machines with ≤8 GiB RAM, `4` on machines with ≤16 GiB RAM (`8` otherwise). Set `CARGO_BUILD_JOBS` to change it.
+- Compiler cache: leaves explicit Cargo wrapper settings alone (including empty values), checks the global Cargo config and the actual working directory's `.cargo/config` (or `.toml`) and ancestors, and skips auto-injection for `--config` or any wrapper mention in these files. Otherwise uses `sccache` when installed. Set `SMARTNOTES_NO_SCCACHE=1` to skip auto-enabling `sccache`.
+- Incremental builds: when a wrapper is active and `CARGO_INCREMENTAL` is unset, CI and release or `dist` builds export `CARGO_INCREMENTAL=0` so cache hits work, while local dev builds keep their profile default. Set `SMARTNOTES_INCREMENTAL=0` or `1` to override the default regardless of wrapper; an explicit `CARGO_INCREMENTAL` takes priority.
 
-`android/build.sh` asks the wrapper for the target path, so `CARGO_TARGET_DIR` works for Android too.
+`android/build.sh` asks the wrapper for the target path, so `CARGO_TARGET_DIR` works for Android too. It clears `android/build/classes` before `javac` so stale classes are never dexed, verifies the exact native libraries selected for both APK and bundle against 16 KB page alignment (including refusing unreadable or missing LOAD headers), and accepts either `sha256sum` or `shasum` for pinned downloads. A second Android build in the same worktree refuses the output lock; if a terminated build leaves `android/build/.build-lock`, remove that empty directory only after confirming no build is running. Run `./scripts/test-build-tools` for the synthetic helper checks without an Android SDK or signing keys.
 
 The timing table below does not use these normal defaults. Its rows use the isolated command recipe in “Reproduce the cold rows.”
 
@@ -52,7 +54,7 @@ The cold release row uses the 35.53 s run in `release-cold.log` (`real 35.53`). 
 
 No sccache timing is included in the table. The wrapper's optional cache is not used for these rows.
 
-The full test suite passed in the same isolated, no-`sccache` setup (log: `/tmp/sn-build-doc-tests.log`): 957 passed, 0 failed, 3 ignored. This is a test result, not a build timing.
+The timing rows above were measured on an earlier revision. Repeat the commands below to measure the current tree. The full workspace test suite also runs in the same isolated, no-`sccache` setup; use the isolated command at the end of this section to repeat it.
 
 A fresh clone starts cold. After the first build, no-op builds are sub-second and a one-file rebuild is a few seconds. Keep the shared target between clones and worktrees.
 
@@ -136,15 +138,13 @@ env HOME="$COLD_HOME" USERPROFILE="$COLD_HOME" \
   ./scripts/cargo-fast test --workspace --locked
 ```
 
-## Dev and lane APKs
+## Dev APKs
 
-Builds with a non-production `SMARTNOTES_APP_ID` (such as
-`com.tverma101.smartnotes.lane1`) automatically stay visually distinct from the
-real SmartNotes app:
+Builds with a non-production `SMARTNOTES_APP_ID` automatically stay visually
+distinct from the real SmartNotes app:
 
-- The launcher label gets `Dev` in its name (`SmartNotes Dev L1` for `.lane1`,
-  or `SmartNotes Dev` for other non-production ids). Override it with
-  `SMARTNOTES_APP_LABEL`; lane ids reject labels that omit `Dev`.
+- The launcher label gets `Dev` in its name. Override it with
+  `SMARTNOTES_APP_LABEL`; test ids reject labels that omit `Dev`.
 - The launcher icon swaps to the blue `DEV` variant under `android/dev-res/`
   (overlaid onto a build-time copy so `android/res/` and production builds stay
   unchanged). Pass `SMARTNOTES_DEV_ICON=1` to preview it on the ordinary id.

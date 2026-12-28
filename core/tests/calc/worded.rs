@@ -163,6 +163,14 @@ fn tangent_and_linearisation_in_words() {
 }
 
 #[test]
+fn worded_lines_take_the_real_minus_and_other_wide_signs() {
+    let f = "f(x) = x^3-12x";
+    assert!(green(&[f, "critical points at x = 2 and x = −2"]));
+    assert!(wrong(&[f, "critical points at x = 2 and x = −3"]));
+    assert!(!wrong(&[f, "increasing on x ≥ 2"]));
+}
+
+#[test]
 fn worded_integral_chains_are_read() {
     for line in [
         "area = int_0^1 x^2 dx = 1/3",
@@ -237,4 +245,42 @@ fn typed_box_reads_worded_lines_with_their_definition() {
     // Two definitions and no subject: grey in the typed box too.
     let got = checks("f(x) = x^3-3x\ng(x) = x^2\ncritical points at x = 1, -1");
     assert!(matches!(got[2], Some(LineState::Unsupported(_))));
+}
+
+/// Where the derivative's formula has no value the slope itself decides: an
+/// absolute value may or may not leave a corner.
+#[test]
+fn smooth_and_cornered_at_a_point() {
+    for (f, claim) in [
+        ("f(x) = x|x|", "f is differentiable at x = 0"),
+        ("f(x) = |x|^3", "f is differentiable at x = 0"),
+        ("f(x) = |x|", "f is not differentiable at x = 0"),
+        ("f(x) = |sin(x)|", "f is not differentiable at x = 0"),
+        ("f(x) = |x-1| + x^2", "f is not differentiable at x = 1"),
+        ("f(x) = (x-2)^(2/3)", "f is differentiable at x = 0"),
+        ("f(x) = (x-2)^(2/3)", "f is not differentiable at x = 2"),
+        ("f(x) = sqrt(|x|)", "f is continuous at x = 0"),
+        ("f(x) = |x|/x", "f is not continuous at x = 0"),
+    ] {
+        assert!(green(&[f, claim]), "{f} ; {claim}");
+    }
+    for (f, claim) in [
+        ("f(x) = x|x|", "f is not differentiable at x = 0"),
+        ("f(x) = |x|", "f is differentiable at x = 0"),
+        ("f(x) = sqrt(|x|)", "f is not continuous at x = 0"),
+    ] {
+        assert!(wrong(&[f, claim]), "{f} ; {claim}");
+    }
+    // The bend of `e^|x|` is not worked out, so neither answer is marked.
+    assert!(grey(&["f(x) = e^(|x|)", "f is differentiable at x = 0"]));
+    assert!(grey(&["f(x) = e^(|x|)", "f is not differentiable at x = 0"]));
+}
+
+/// A hyperbola that opens up and down has slopes with a root like any other.
+#[test]
+fn asymptotes_with_a_root_are_read_both_ways_round() {
+    for relation in ["y^2/3 - x^2 = 1", "x^2 - y^2/3 = 1"] {
+        assert!(green(&[relation, "asymptotes: y = sqrt(3)x, y = -sqrt(3)x"]), "{relation}");
+        assert!(wrong(&[relation, "asymptotes: y = 3x, y = -3x"]), "{relation}");
+    }
 }

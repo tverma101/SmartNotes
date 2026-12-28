@@ -83,11 +83,22 @@ pub struct Prefs {
     pub sums: bool,
     /// A new worksheet gets its questions boxed.
     pub find: bool,
+    /// Keep a private history of checked lines, on this tablet only.
+    /// On unless turned off; an old shelf without the field means on.
+    #[serde(default = "progress_default")]
+    pub progress: bool,
+    /// A handwritten sum ending in a bare '=' shows its answer.
+    #[serde(default)]
+    pub live_sums: bool,
     /// Each boxed question gets working room under its print.
     pub room: bool,
     pub pens: Vec<Saved>,
     /// Colours mixed lately.
     pub inks: Vec<Rgba>,
+}
+
+fn progress_default() -> bool {
+    true
 }
 
 impl Default for Prefs {
@@ -116,6 +127,8 @@ impl Default for Prefs {
             party: true,
             sums: true,
             find: true,
+            progress: true,
+            live_sums: false,
             room: true,
             pens: Vec::new(),
             inks: Vec::new(),
@@ -147,6 +160,8 @@ pub enum Set {
     Party,
     Sums,
     Find,
+    Progress,
+    LiveSums,
     Room,
     Finger,
     /// Sort the other way round.
@@ -237,6 +252,8 @@ impl App {
             Set::Party => p.party,
             Set::Sums => p.sums,
             Set::Find => p.find,
+            Set::Progress => p.progress,
+            Set::LiveSums => p.live_sums,
             Set::Room => p.room,
             Set::Finger => self.shelf.kit.finger,
             Set::Flipped => self.shelf.flipped,
@@ -269,6 +286,8 @@ impl App {
             Set::Party => p.party ^= true,
             Set::Sums => p.sums ^= true,
             Set::Find => p.find ^= true,
+            Set::Progress => p.progress ^= true,
+            Set::LiveSums => p.live_sums ^= true,
             Set::Room => p.room ^= true,
             Set::Finger => self.shelf.kit.finger ^= true,
             Set::Flipped => self.shelf.flipped ^= true,
@@ -292,8 +311,14 @@ impl App {
             Hit::ChangePin => self.ask_pin(Goal::Set),
             Hit::DropPin => self.ask_pin(Goal::Drop),
             Hit::Backup => {
-                self.save();
-                self.asks.push(Ask::Backup);
+                // The archive includes retained pictures and recordings
+                // even if a damaged note could not be loaded. A configured
+                // PIN must protect the whole backup, not just visible notes.
+                if self.shelf.prefs.pin.is_some() || self.notes.iter().any(|n| n.locked) {
+                    self.ask_pin(Goal::Backup);
+                } else {
+                    self.backup_notes();
+                }
             }
             Hit::Unpack => self.asks.push(Ask::Restore),
             Hit::ResetSettings => {
@@ -304,6 +329,25 @@ impl App {
                 self.say("Settings reset");
             }
             Hit::ExplainerPreset(k) => self.pick_explainer_preset(k),
+            Hit::ExplainerLoadModels => self.request_explainer_models(),
+            Hit::ExplainerPickModel(k) => self.pick_explainer_model(k),
+            Hit::ExplainerModelTab(k) => self.pick_explainer_model_tab(k),
+            Hit::ExplainerModelFilter => {
+                let current = self.explain_models_filter.clone();
+                self.type_into(Field::ExplainerModelFilter, current);
+            }
+            Hit::ExplainerModelClearFilter => self.clear_explainer_model_filter(),
+            Hit::ExplainerModelMore => self.more_explainer_models(),
+            Hit::ExplainerCustom => {
+                // A listed provider's address is no start for a custom one.
+                let current = if self.explainer_preset_shown().is_some() {
+                    String::new()
+                } else {
+                    self.explain_endpoint.clone().unwrap_or_else(|| self.explainer.base_url.clone())
+                };
+                self.explainer_error.clear();
+                self.type_into(Field::ExplainerEndpoint, current);
+            }
             Hit::ExplainerEndpoint => {
                 let current = self
                     .explain_endpoint
@@ -654,7 +698,7 @@ impl App {
         }
         self.group(c, "", lines);
         self.note_under(c, "To lock a note, hold it and choose Lock. Its cover and contents stay hidden until you enter your PIN, and it locks again after a minute away.");
-        self.note_under(c, "A PIN keeps people out of the app's notes. The files aren't scrambled, so a backup can still be read.");
+        self.note_under(c, "The PIN is only a screen lock, not encryption. Someone with the note files or a backup can read them, even if locked.");
     }
 
     fn draw_backup(&mut self, c: &mut Column) {
@@ -663,10 +707,13 @@ impl App {
         let notes = self.notes.len() - binned;
         let mut lines = vec![line("On this tablet", &format!("{notes} {}", if notes == 1 { "note" } else { "notes" }), End::Word(size(self.room)))];
         if self.can.backup {
-            lines.push(line("Back up everything", "Saves all your notes in one file", End::Go(Hit::Backup)));
-            lines.push(line("Bring back a backup", "Adds its notes to these. Nothing here is replaced.", End::Go(Hit::Unpack)));
+            lines.push(line("Back up everything", "Unencrypted ZIP, including locked notes", End::Go(Hit::Backup)));
+            lines.push(line("Bring back a backup", "Adds notes. Keeps your PIN if already set.", End::Go(Hit::Unpack)));
         }
         self.group(c, "Your notes", lines);
+        if self.can.backup {
+            self.note_under(c, "If you've set a PIN, enter it to export. The ZIP itself is readable without a PIN, so keep it private. Restored locked notes use your PIN or, if none, the backup's PIN.");
+        }
         let k = |d: u16, name: &'static str| (name, Hit::Set(Set::Keep(d)), keep == d);
         let mut lines = vec![line("Empty by itself", "", End::Pick(vec![k(7, "After 7 days"), k(30, "After 30 days"), k(0, "Never")]))];
         if binned > 0 {

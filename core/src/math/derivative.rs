@@ -970,10 +970,9 @@ fn trig_deriv_factor(head: TrigHead, arg: &Expr) -> Expr {
             Box::new(trig_expr(TrigHead::Csc, a.clone())),
             Box::new(trig_expr(TrigHead::Cot, a)),
         ))),
-        TrigHead::Cot => Expr::Div(
-            Box::new(Expr::Number(Rational::ONE)),
-            Box::new(Expr::Pow(Box::new(trig_expr(TrigHead::Csc, a)), 2)),
-        ),
+        TrigHead::Cot => {
+            Expr::Neg(Box::new(Expr::Pow(Box::new(trig_expr(TrigHead::Csc, a)), 2)))
+        }
     }
 }
 
@@ -1162,6 +1161,19 @@ fn factor_forms_equal(left: &FactorForm, right: &FactorForm) -> bool {
     left.sin_pow == right.sin_pow
         && left.cos_pow == right.cos_pow
         && ratfunc_eq(&left.rational, &right.rational)
+        && same_trig_argument(left, right)
+}
+
+/// Whether the powers of sine and cosine stand on one argument: `cos(x)` is
+/// not `cos(x^2)`. Powers that cancelled leave nothing to compare.
+fn same_trig_argument(left: &FactorForm, right: &FactorForm) -> bool {
+    if left.sin_pow == 0 && left.cos_pow == 0 {
+        return true;
+    }
+    match (&left.arg, &right.arg) {
+        (Some(a), Some(b)) => a == b || calc_exprs_equal(a, b),
+        _ => false,
+    }
 }
 
 /// Replaces every variable node by `replacement`. The tree is already
@@ -1476,26 +1488,30 @@ fn composite_trig_derivative(
     let rational_prime = body.rational.derivative().ok()?;
     let power_value = Rational::new(body.power as i128, 1)?;
     // Expected derivative, built term by term:
-    // R' * T(g)^k + R * k * T'(g) * g'.
+    // R' * T(g)^k + R * k * T(g)^(k-1) * T'(g) * g'.
     let coeff = body
         .rational
         .mul(&RationalFunction::constant(power_value))
         .ok()?;
     let coeff = coeff.mul(&arg_prime).ok()?;
-    let chain_term = Expr::Mul(
-        Box::new(rf_to_expr(&coeff)),
-        Box::new(trig_deriv_factor(body.head, &body.arg)),
-    );
+    let head_power = |by: i64| {
+        let head = Box::new(trig_expr(body.head, body.arg.clone()));
+        i32::try_from(by).ok().map(|by| Expr::Pow(head, by))
+    };
+    let slope = trig_deriv_factor(body.head, &body.arg);
+    let slope = if body.power == 1 {
+        slope
+    } else {
+        Expr::Mul(Box::new(head_power(body.power.checked_sub(1)?)?), Box::new(slope))
+    };
+    let chain_term = Expr::Mul(Box::new(rf_to_expr(&coeff)), Box::new(slope));
     let expected = if rational_prime.numerator.is_zero() {
         chain_term
     } else {
         let head_part = if body.power == 1 {
             trig_expr(body.head, body.arg.clone())
         } else {
-            Expr::Pow(
-                Box::new(trig_expr(body.head, body.arg.clone())),
-                i32::try_from(body.power).ok()?,
-            )
+            head_power(body.power)?
         };
         Expr::Add(
             Box::new(Expr::Mul(
@@ -1664,7 +1680,11 @@ pub(super) fn entire_everywhere(expr: &Expr) -> bool {
             entire_everywhere(a) && entire_everywhere(b)
         }
         Expr::Div(a, b) => entire_everywhere(a) && entire_everywhere(b) && always_nonzero(b),
-        Expr::Pow(base, by) => *by >= 0 && entire_everywhere(base),
+        Expr::Pow(base, by) => {
+            // Zero powers are entire only if the written base cannot vanish:
+            // 0^0 is undefined even when the simplified value would be 1.
+            *by >= 0 && entire_everywhere(base) && (*by != 0 || always_nonzero(base))
+        }
         Expr::Sin(arg) | Expr::Cos(arg) => entire_everywhere(arg),
         Expr::Exp(base, by) => {
             matches!(base.as_ref(), Expr::E) && entire_everywhere(by)
@@ -1956,6 +1976,42 @@ fn mk_div(a: Expr, b: Expr) -> Expr {
 /// any form outside the exact rules (degree angles, variable bases).
 /// The result holds wherever the original is differentiable.
 pub(super) fn diff_expr(expr: &Expr) -> Option<Expr> {
+    // A flat sum is one Add/Sub spine as deep as it has terms (a page line
+    // may reach the parser's depth cap), and a recursive frame per term
+    // overflows a 1 MiB thread. Walk the spine on a heap stack instead,
+    // differentiate each short term, and rebuild the chain in written order.
+    if !matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        return diff_node(expr);
+    }
+    let mut terms: Vec<(bool, &Expr)> = Vec::new();
+    let mut stack = vec![(false, expr)];
+    while let Some((minus, node)) = stack.pop() {
+        match node {
+            Expr::Add(a, b) => {
+                stack.push((minus, b));
+                stack.push((minus, a));
+            }
+            Expr::Sub(a, b) => {
+                stack.push((!minus, b));
+                stack.push((minus, a));
+            }
+            other => terms.push((minus, other)),
+        }
+    }
+    let mut out: Option<Expr> = None;
+    for (minus, term) in terms {
+        let d = diff_expr(term)?;
+        out = Some(match out {
+            None if minus => mk_neg(d),
+            None => d,
+            Some(acc) if minus => mk_sub(acc, d),
+            Some(acc) => mk_add(acc, d),
+        });
+    }
+    Some(out.unwrap_or_else(calc_zero))
+}
+
+fn diff_node(expr: &Expr) -> Option<Expr> {
     match expr {
         Expr::Number(_) | Expr::E | Expr::Pi => Some(calc_zero()),
         Expr::X => Some(calc_one()),
@@ -2236,7 +2292,9 @@ fn collect_restrictions(expr: &Expr, out: &mut Vec<Restrict>) -> Option<()> {
         }
         Expr::Pow(base, by) => {
             collect_restrictions(base, out)?;
-            if *by < 0 {
+            // A zero power is `0^0` at a zero base, so it needs a nonzero base
+            // too, exactly like a negative power.
+            if *by <= 0 {
                 push_ne(out, base);
             }
             Some(())
@@ -3283,6 +3341,46 @@ pub(super) fn calc_exprs_equal(a: &Expr, b: &Expr) -> bool {
 }
 
 fn calc_canon(expr: &Expr, depth: u32) -> Option<CalcCanon> {
+    // A flat sum is one Add/Sub spine as deep as it has terms. Walking it
+    // recursively costs a frame per term (each frame holds whole canonical
+    // forms), which overflows a 1 MiB thread at the parser's depth cap.
+    // Fold the spine on a heap stack instead; normalization is canonical,
+    // so the left-to-right fold is the written chain's own order.
+    if !matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        return calc_canon_node(expr, depth);
+    }
+    enum Work<'a> {
+        Visit(&'a Expr),
+        Combine(bool),
+    }
+    let mut work = vec![Work::Visit(expr)];
+    let mut values: Vec<CalcCanon> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Visit(node) => match node {
+                Expr::Add(a, b) => {
+                    work.push(Work::Combine(false));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                Expr::Sub(a, b) => {
+                    work.push(Work::Combine(true));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                other => values.push(calc_canon(other, depth)?),
+            },
+            Work::Combine(subtract) => {
+                let b = values.pop()?;
+                let a = values.pop()?;
+                values.push(calc_add(&a, &b, subtract)?);
+            }
+        }
+    }
+    values.pop()
+}
+
+fn calc_canon_node(expr: &Expr, depth: u32) -> Option<CalcCanon> {
     match expr {
         Expr::Number(value) => Some(calc_const_canon(RationalFunction::constant(*value))),
         Expr::X => {
@@ -3815,6 +3913,50 @@ fn calc_function(canon: &CalcCanon) -> Option<RationalFunction> {
 /// An expression as one canon over another, so that a sum underneath
 /// (`1 + cos x`) is no obstacle.
 fn calc_over(expr: &Expr) -> Option<(CalcCanon, CalcCanon)> {
+    // The same deep Add/Sub spine as `calc_canon`: fold it on a heap stack
+    // instead of spending one large frame per term.
+    if !matches!(expr, Expr::Add(..) | Expr::Sub(..)) {
+        return calc_over_node(expr);
+    }
+    enum Work<'a> {
+        Visit(&'a Expr),
+        Combine(bool),
+    }
+    let mut work = vec![Work::Visit(expr)];
+    let mut values: Vec<(CalcCanon, CalcCanon)> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Visit(node) => match node {
+                Expr::Add(a, b) => {
+                    work.push(Work::Combine(false));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                Expr::Sub(a, b) => {
+                    work.push(Work::Combine(true));
+                    work.push(Work::Visit(b));
+                    work.push(Work::Visit(a));
+                }
+                other => values.push(calc_over(other)?),
+            },
+            Work::Combine(subtract) => {
+                let (b, under_b) = values.pop()?;
+                let (a, under_a) = values.pop()?;
+                values.push(if calc_canon_eq(&under_a, &under_b) {
+                    (calc_add(&a, &b, subtract)?, under_a)
+                } else {
+                    (
+                        calc_add(&calc_mul(&a, &under_b)?, &calc_mul(&b, &under_a)?, subtract)?,
+                        calc_mul(&under_a, &under_b)?,
+                    )
+                });
+            }
+        }
+    }
+    values.pop()
+}
+
+fn calc_over_node(expr: &Expr) -> Option<(CalcCanon, CalcCanon)> {
     let one = || calc_const_canon(RationalFunction::constant(Rational::ONE));
     Some(match expr {
         Expr::Neg(inner) => {

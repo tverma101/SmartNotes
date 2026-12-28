@@ -325,7 +325,7 @@ impl SequenceScope {
         point: i32,
         exclude: Option<usize>,
     ) -> Result<Option<(Rational, Vec<usize>)>, StepError> {
-        let lists = self.distinct_lists(exclude);
+        let lists = self.lists_for(name, exclude);
         if lists.len() > 1 {
             return Err(StepError::ConflictingSequence);
         }
@@ -368,7 +368,7 @@ impl SequenceScope {
     /// except any line at `exclude`.
     fn candidates(&self, name: char, exclude: Option<usize>) -> Vec<Candidate> {
         let mut out = Vec::new();
-        for (terms, line) in self.distinct_lists(exclude) {
+        for (terms, line) in self.lists_for(name, exclude) {
             if let Some(term) = list_general(&terms) {
                 out.push(Candidate {
                     term,
@@ -378,7 +378,7 @@ impl SequenceScope {
             }
         }
         for (start, value, line) in self.stated_entries(name, exclude) {
-            if start != 0 && start != 1 {
+            if start != 0 && start != 1 || !self.counts_terms(name) {
                 continue;
             }
             for (difference, d_line) in self.distinct_parameters(false, exclude) {
@@ -448,6 +448,29 @@ impl SequenceScope {
             first: start,
             used,
         }
+    }
+
+    /// The listed starts that give the terms of one name. A list belongs to
+    /// the first name written with a subscript, and never to `S` or `Q`:
+    /// `S_10` adds up ten terms, and `Q_1` is a quartile.
+    fn lists_for(&self, name: char, exclude: Option<usize>) -> Vec<(Vec<Rational>, usize)> {
+        let owner = self.scope_names(None).into_iter().find(|name| !matches!(name, 'S' | 'Q'));
+        if owner == Some(name) { self.distinct_lists(exclude) } else { Vec::new() }
+    }
+
+    /// Whether `d` or `r` steps from one term of this name to the next.
+    /// `m_1`, `m_2` and `r = 3` can as well be two masses and a distance, so
+    /// a name other than the usual `a` or `u` needs a list, a general term or
+    /// a later term beside it.
+    fn counts_terms(&self, name: char) -> bool {
+        matches!(name, 'a' | 'u')
+            || !self.lists_for(name, None).is_empty()
+            || !matches!(name, 'S' | 'Q') && self.defs.iter().any(|def| match def {
+                SeqDef::Claim { name: other, index, .. } => {
+                    *other == name && matches!(index, ClaimIndex::Letter(_) | ClaimIndex::Point(4..))
+                }
+                _ => false,
+            })
     }
 
     /// Distinct listed starts with their first line each, except `exclude`.

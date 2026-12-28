@@ -6,12 +6,12 @@
 # SMARTNOTES_APP_ID=<id> builds under a different application id (for
 # testing beside an installed production app); the ordinary id is unchanged.
 # Non-production app ids automatically use the blue DEV launcher icon from
-# android/dev-res and a label containing "Dev" (e.g. "SmartNotes Dev L1" for
-# *.lane1) so test installs cannot be confused with the main app. Override the
-# name with SMARTNOTES_APP_LABEL=<label> (lane ids must still contain "Dev").
+# android/dev-res and a label containing "Dev" so test installs cannot be
+# confused with the main app. Override the name with SMARTNOTES_APP_LABEL=<label>
+# (test ids must still contain "Dev").
 # SMARTNOTES_DEV_ICON=1 forces the dev icon even on the ordinary app id.
 # SMARTNOTES_READER_FIXTURE=1 builds the test-only deterministic reader
-# fixture (no model, no ONNX runtime) for lane verification of the Android
+# fixture (no model, no ONNX runtime) for test-build verification of the Android
 # transport. It never ships in the ordinary APK.
 # SMARTNOTES_READER_URL=<base> bakes the opt-in reader download address
 # into this build (a generated ReaderUrl class; nothing is committed).
@@ -23,10 +23,10 @@
 # copy on your own tablet only: the weights stay out of the repo, and a
 # release bundle or a build with a download address refuses it.
 # SMARTNOTES_READER_ALLOW_LOOPBACK_HTTP=1 additionally allows a plain
-# http://127.0.0.1 address, for lane builds against a local server only.
+# http://127.0.0.1 address, for test builds against a local server only.
 # A release build must never set it: production downloads are https.
 # SMARTNOTES_NO_INTERNET=1 strips the INTERNET permission from the built
-# manifest copy only (the source manifest is unchanged), so a lane build
+# manifest copy only (the source manifest is unchanged), so a test build
 # cannot use the network at all. Off by default; the ordinary build keeps
 # the permission its explainer needs.
 # SMARTNOTES_BUNDLE=1 builds a Google Play release bundle
@@ -49,6 +49,7 @@ JAR="$(newest "$SDK/platforms")/android.jar"
 BIN="$(newest "$NDK/toolchains/llvm/prebuilt")/bin"
 KEY="${KEYSTORE:-$HOME/.android/debug.keystore}"
 OUT=build
+. ./build-checks.sh
 FEATURES=""
 # Play has required new apps and updates to target Android 16 (API 36)
 # since 31 August 2026. minSdk stays 30 (Android 11): nothing the app
@@ -78,9 +79,16 @@ if [ -n "$HEAD_CODE" ] && [ "$VERSION_CODE" != "$HEAD_CODE" ] && [ "$VERSION_COD
 fi
 
 check_sha() {
-    actual=$(shasum -a 256 "$2" | awk '{print $1}')
-    if [ "$actual" != "$1" ]; then
-        echo "SHA-256 mismatch for $2: got $actual" >&2
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$2" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$2" | awk '{print $1}')
+    else
+        echo "no SHA-256 tool found (need sha256sum or shasum)" >&2
+        exit 1
+    fi
+    if [ -z "$actual" ] || [ "$actual" != "$1" ]; then
+        echo "SHA-256 mismatch for $2: got ${actual:-nothing}" >&2
         exit 1
     fi
 }
@@ -95,13 +103,14 @@ if [ "$APP_ID" != "com.tverma101.smartnotes" ] || [ "${SMARTNOTES_DEV_ICON:-}" =
 fi
 APP_LABEL="${SMARTNOTES_APP_LABEL:-}"
 if [ -z "$APP_LABEL" ] && [ "$IS_DEV" = "1" ]; then
-    case "$APP_ID" in
-        *.lane[0-9]*)
-            LANE_TAG="${APP_ID##*.lane}"
-            APP_LABEL="SmartNotes Dev L$LANE_TAG" ;;
-        *)
-            APP_LABEL="SmartNotes Dev" ;;
-    esac
+    # A test id whose last part ends in a number keeps that number in its label.
+    ID_TAIL="${APP_ID##*.}"
+    ID_NUM="${ID_TAIL##*[!0-9]}"
+    if [ -n "$ID_NUM" ] && [ "$ID_NUM" != "$ID_TAIL" ]; then
+        APP_LABEL="SmartNotes Dev L$ID_NUM"
+    else
+        APP_LABEL="SmartNotes Dev"
+    fi
 fi
 if [ -n "$APP_LABEL" ]; then
     case "$APP_LABEL" in
@@ -110,15 +119,14 @@ if [ -n "$APP_LABEL" ]; then
             exit 1 ;;
     esac
 fi
-case "$APP_ID" in
-    *.lane[0-9]*|*.lane[-_]*|*.lane)
-        case "$APP_LABEL" in
-            *[Dd][Ee][Vv]*) ;;
-            *)
-                echo "refusing lane build without 'Dev' in app label: '$APP_LABEL'" >&2
-                exit 1 ;;
-        esac ;;
-esac
+if [ "$APP_ID" != "com.tverma101.smartnotes" ]; then
+    case "$APP_LABEL" in
+        *[Dd][Ee][Vv]*) ;;
+        *)
+            echo "refusing test build without 'Dev' in app label: '$APP_LABEL'" >&2
+            exit 1 ;;
+    esac
+fi
 
 # The packed reader bundle, checked before the long cargo build. Core
 # verifies every file against its pins again before installing it.
@@ -140,24 +148,6 @@ if [ -n "$READER_BUNDLE" ]; then
     done
     SMARTNOTES_ONNX_READER=1
 fi
-
-# Every LOAD segment of every .so under $1 must be at least 16 KB
-# aligned (segment alignment >= 16384 and p_vaddr == p_offset modulo
-# the alignment): Play requires 16 KB page-size support for apps
-# targeting API 35+, and a bundle carrying an unaligned library is
-# rejected. Fails the build on the first offender.
-check_16kb() {
-    find "$1" -name '*.so' | while read -r so; do
-        "$BIN/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { print $2, $3, $NF }' \
-        | while read -r off vaddr align; do
-            a=$((align))
-            if [ "$a" -lt 16384 ] || [ $((off % a)) -ne $((vaddr % a)) ]; then
-                echo "not 16 KB aligned: $so (LOAD align $align)" >&2
-                exit 1
-            fi
-        done || exit 1
-    done
-}
 
 # Release-bundle signing setup, validated before the long cargo build
 # so a misconfigured or debug-key-signed release fails fast. Passwords
@@ -229,6 +219,10 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     fi
 fi
 
+# Refuse a second build of the same worktree before changing any output.
+acquire_build_lock "$OUT"
+# Never dex stale class files from an earlier source tree.
+rm -rf "$OUT/classes"
 mkdir -p "$OUT/classes" "$OUT/apk/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android30-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
@@ -295,7 +289,7 @@ mkdir -p "$REGEN"
 javac -nowarn --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/tverma101/smartnotes/*.java "$REGEN/ReaderUrl.java"
 "$TOOLS/d8" --release --min-api 30 --lib "$JAR" --output "$OUT/apk" "$OUT"/classes/com/tverma101/smartnotes/*.class
 if [ "$IS_DEV" = "1" ]; then
-    # Dev/lane builds overlay android/dev-res onto a temp copy so the source
+    # Dev/test builds overlay android/dev-res onto a temp copy so the source
     # res/ directory and the production APK icon remain untouched.
     rm -rf "$OUT/res-dev"
     cp -R res "$OUT/res-dev"
@@ -332,7 +326,7 @@ if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
 if [ "${SMARTNOTES_NO_INTERNET:-}" = "1" ]; then
-    # Offline lane builds only: drop the permission from the manifest copy
+    # Offline test builds only: drop the permission from the manifest copy
     # aapt2 links, never from the source manifest. Without the permission
     # Android gives the app no network access at all.
     sed -e "/android.permission.INTERNET/d" \
@@ -340,7 +334,7 @@ if [ "${SMARTNOTES_NO_INTERNET:-}" = "1" ]; then
     mv "$MANIFEST.tmp" "$MANIFEST"
 fi
 if [ "${SMARTNOTES_DEBUGGABLE:-}" = "1" ]; then
-    # Lane/test builds only: android:debuggable so `run-as` can inspect the
+    # Test builds only: android:debuggable so `run-as` can inspect the
     # app-private explainer store on a device. An ordinary build never sets
     # this, so production manifests stay non-debuggable.
     sed -e "s/<application /<application android:debuggable=\"true\" /" \
@@ -352,6 +346,15 @@ fi
 # an ordinary (=0 or unset) build that has no reader to load it.
 ONNX_SO=""
 if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then ONNX_SO="lib/arm64-v8a/libonnxruntime.so"; fi
+
+# Validate exactly the libraries that either package will carry. The ONNX
+# archive may be left on disk by a prior opt-in build, but isn't selected
+# for an ordinary build.
+if [ -n "$ONNX_SO" ]; then
+    check_16kb "$OUT/apk/lib/arm64-v8a/libsmartnotes.so" "$OUT/apk/$ONNX_SO"
+else
+    check_16kb "$OUT/apk/lib/arm64-v8a/libsmartnotes.so"
+fi
 
 if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     # Release bundle: proto-format linking makes a base module zip;
@@ -370,7 +373,6 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     rm -f "$OUT/base.zip"
     (cd "$OUT/module" && zip -q0 ../base.zip -r .)
     (cd "$OUT/apk" && zip -q0 ../base.zip lib/arm64-v8a/libsmartnotes.so $ONNX_SO)
-    check_16kb "$OUT/apk/lib"
     BT_VERSION="1.18.3"
     BT_SHA="a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
     BT_CACHE="${SMARTNOTES_CACHE:-$HOME/Library/Caches/smartnotes-build}"
@@ -383,9 +385,9 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     fi
     check_sha "$BT_SHA" "$BUNDLETOOL"
     java -jar "$BUNDLETOOL" build-bundle --modules="$OUT/base.zip" --output="$OUT/SmartNotes.unsigned.aab"
-    jarsigner -keystore "$RELEASE_KS" -storetype "${SMARTNOTES_RELEASE_KEYSTORE_TYPE:-PKCS12}" \
-        -storepass "$RELEASE_KS_PASS" -keypass "$RELEASE_KEY_PASS" \
-        "$OUT/SmartNotes.unsigned.aab" "$RELEASE_ALIAS"
+    . ./signing.sh
+    sign_bundle "$RELEASE_KS" "${SMARTNOTES_RELEASE_KEYSTORE_TYPE:-PKCS12}" \
+        "$OUT/SmartNotes.unsigned.aab" "$RELEASE_ALIAS" "$RELEASE_KS_PASS" "$RELEASE_KEY_PASS"
     mv "$OUT/SmartNotes.unsigned.aab" "$OUT/SmartNotes.aab"
     jarsigner -verify "$OUT/SmartNotes.aab" >/dev/null
     ls -lh "$OUT/SmartNotes.aab"

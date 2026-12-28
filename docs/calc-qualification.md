@@ -243,7 +243,7 @@ one, so this result alone does not adopt either.
 
 Revisit when a new bundle or ink set, run through this same runner,
 clears all three gates — in particular zero hard-negative
-confident-wrong reads — and when a device lane is authorized for
+confident-wrong reads — and when a device run is authorized for
 tablet latency.
 
 ## Leading-minus guard

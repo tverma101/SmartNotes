@@ -445,6 +445,23 @@ fn newtons_method_page_with_exact_iterates() {
 }
 
 #[test]
+fn numbered_points_and_roots_are_not_iterates() {
+    for page in [
+        &["f(x) = x^2", "x_0 = 0", "x_1 = 1/2", "x_2 = 1", "x_3 = 3/2"][..],
+        &["f(x) = 3x^2-2x-3", "x_0 = 1", "x_1 = 3/2", "x_2 = 2"],
+        &["f(x) = 2x+1", "x_1 = 1", "x_2 = 3", "y_1 = 3", "y_2 = 7"],
+        &["f(x) = x^2-5x+6", "f(x) = 0", "x_1 = 2", "x_2 = 3"],
+    ] {
+        assert_eq!(wrong_count(&states(page)), 0, "{page:?}");
+    }
+    // One number that is the step on shows the method.
+    for page in [&["f(x) = x^2-2", "x_0 = 1", "x_1 = 3/2", "x_2 = 5/4"][..], &["f(x) = x^2-2", "x_0 = 1", "x_1 = 1.5", "x_2 = 1.4167", "x_3 = 1.5"]] {
+        assert_eq!(wrong_count(&states(page)), 1, "{page:?}");
+        assert!(matches!(states(page).last(), Some(LineState::Wrong { .. })), "{page:?}");
+    }
+}
+
+#[test]
 fn riemann_sum_pages_with_exact_values() {
     let page = [
         "f(x) = x^2",
