@@ -6,8 +6,11 @@
 //! carries a coefficient, a power, a product or a division, as in `2i`,
 //! `i^2` and `1/i`. A bare `i`, an index, a function name, a subscript and
 //! an `i` beside another variable stay with their own lanes and stay grey
-//! here. Modulus and argument spellings are claimed only to refuse them by
-//! name. Nothing is ever approximated and no float is evidence.
+//! here. Modulus (`|z|`, `|z|^2`), argument (`arg(z)`) and conjugate
+//! (`conj(z)`) claims are judged exactly when their value is an exact
+//! rational or radical, an exact special angle, or a rational complex
+//! value; anything else is refused by name. Nothing is ever approximated
+//! and no float is evidence.
 
 use super::*;
 
@@ -202,8 +205,9 @@ pub fn is_claim(input: &str) -> bool {
     refused_shape(input)
 }
 
-/// A modulus or argument spelling beside an `i`: claimed here only so the
-/// lane can refuse it by name. No exact modulus or argument is represented.
+/// A modulus, argument or conjugate spelling beside an `i`: claimed here so
+/// the lane can judge it or refuse it by name, never leaving its bars or
+/// name to another lane's reading.
 fn refused_shape(input: &str) -> bool {
     let chars: Vec<char> = input.chars().collect();
     has_standalone_i(&chars) && refused_tail(&chars)
@@ -222,13 +226,7 @@ fn refused_tail(chars: &[char]) -> bool {
             }
             let word: String = chars[start..at].iter().collect();
             if word == "arg" || word == "conj" {
-                let mut open = at;
-                while open < chars.len() && chars[open].is_whitespace() {
-                    open += 1;
-                }
-                if chars.get(open) == Some(&'(') {
-                    return true;
-                }
+                return true;
             }
             continue;
         }
@@ -256,6 +254,16 @@ pub fn claim(line: &str) -> Step {
     let Some((left, right)) = split_exact_equality(line) else {
         return unsupported();
     };
+    let left = left.trim();
+    if left.starts_with('|') {
+        return modulus_claim(left, right.trim());
+    }
+    if starts_with_name(left, "arg") {
+        return arg_claim(left, right.trim());
+    }
+    if starts_with_name(left, "conj") {
+        return conj_claim(left, right.trim());
+    }
     let (Some(left), Some(right)) = (parse_side(left), parse_side(right)) else {
         return unsupported();
     };
@@ -270,6 +278,274 @@ pub fn claim(line: &str) -> Step {
             left: left.value.text(),
             right: right.value.text(),
         }),
+    }
+}
+
+/// Whether `text` starts with `name` as a whole word, so `argument` is not
+/// read as `arg`.
+fn starts_with_name(text: &str, name: &str) -> bool {
+    text.get(..name.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+        && text
+            .as_bytes()
+            .get(name.len())
+            .is_none_or(|b| !b.is_ascii_alphabetic())
+}
+
+/// The parenthesised argument of `name(...)`, or None when the call is
+/// malformed.
+fn call_inner<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    if !starts_with_name(text, name) {
+        return None;
+    }
+    let rest = text[name.len()..].trim_start();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    (!inner.trim().is_empty()).then_some(inner.trim())
+}
+
+fn wrong_constants(left: String, right: String) -> Step {
+    Step::Wrong {
+        counterexample: Counterexample::quadratic(AlgebraicEvidence::ConstantValues {
+            left,
+            right,
+        }),
+    }
+}
+
+/// `|z| = value` or `|z|^2 = value`, for a rational complex `z`. The exact
+/// modulus is a rational or square root of a rational; a value that is not
+/// provably equal or provably different stays grey.
+fn modulus_claim(left: &str, right: &str) -> Step {
+    let unsupported = || Step::Unsupported(StepError::UnsupportedComplex);
+    let Some(rest) = left.strip_prefix('|') else {
+        return unsupported();
+    };
+    let (inner, squared) =
+        if let Some(inner) = rest.strip_suffix("|^2").or_else(|| rest.strip_suffix("|²")) {
+            (inner, true)
+        } else if let Some(inner) = rest.strip_suffix('|') {
+            (inner, false)
+        } else {
+            return unsupported();
+        };
+    if inner.contains('|') {
+        return unsupported();
+    }
+    let Some(val) = parse_side(inner) else {
+        return unsupported();
+    };
+    if !val.uses_i {
+        return unsupported();
+    }
+    let Some(norm) = val
+        .value
+        .re
+        .times(val.value.re)
+        .and_then(|a| val.value.im.times(val.value.im).and_then(|b| a.plus(b)))
+    else {
+        return unsupported();
+    };
+    let Some(actual) = (if squared {
+        Some(ExactConst::rational(norm))
+    } else {
+        super::exact::exact_sqrt_rational(norm)
+    }) else {
+        return unsupported();
+    };
+    let Some(claimed) = parse(right).ok().and_then(|expr| const_value(&expr)) else {
+        return unsupported();
+    };
+    if actual == claimed {
+        Step::Right
+    } else if actual.proved_ne(&claimed) {
+        wrong_constants(actual.text(), claimed.text())
+    } else {
+        unsupported()
+    }
+}
+
+/// The special argument of a nonzero rational complex number, in turns of
+/// pi in `[0, 2)` (`arg(1 + i) = 1/4`). `None` when the angle is not an
+/// exact multiple of pi/4: with rational parts, only an axis or a diagonal
+/// gives a rational multiple of pi.
+fn special_arg_turns(re: Rational, im: Rational) -> Option<Rational> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let re_sign = re.numer().cmp(&0);
+    let im_sign = im.numer().cmp(&0);
+    let diagonal = || -> Option<bool> {
+        if re_sign == Equal || im_sign == Equal {
+            return Some(false);
+        }
+        Some(re.abs_value()? == im.abs_value()?)
+    };
+    let turns = match (re_sign, im_sign) {
+        (Equal, Equal) => return None,
+        (Greater, Equal) => 0,
+        (Equal, Greater) => 2,
+        (Less, Equal) => 4,
+        (Equal, Less) => 6,
+        (Greater, Greater) | (Less, Less) | (Less, Greater) | (Greater, Less) if diagonal()? => {
+            match (re_sign, im_sign) {
+                (Greater, Greater) => 1,
+                (Less, Greater) => 3,
+                (Less, Less) => 5,
+                _ => 7,
+            }
+        }
+        _ => return None,
+    };
+    Rational::new(turns, 4)
+}
+
+/// One written argument angle, exact in radians (as an exact constant) or
+/// in degrees (as a rational number of degrees).
+enum ClaimedAngle {
+    Radians(Box<ExactConst>),
+    Degrees(Rational),
+}
+
+impl ClaimedAngle {
+    fn text(&self) -> String {
+        match self {
+            ClaimedAngle::Radians(value) => value.text(),
+            ClaimedAngle::Degrees(degrees) => format!("{}°", rational_text(*degrees)),
+        }
+    }
+}
+
+fn strip_unit_suffix<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    if text.len() < suffix.len() || !text.is_char_boundary(text.len() - suffix.len()) {
+        return None;
+    }
+    let split = text.len() - suffix.len();
+    if !text[split..].eq_ignore_ascii_case(suffix) {
+        return None;
+    }
+    let prefix = &text[..split];
+    if prefix.is_empty() || prefix.as_bytes()[prefix.len() - 1].is_ascii_alphabetic() {
+        return None;
+    }
+    Some(prefix)
+}
+
+fn parse_claimed_angle(text: &str) -> Option<ClaimedAngle> {
+    let text = text.trim();
+    if let Some(body) = text.strip_suffix('°') {
+        let value = const_value(&parse(body.trim()).ok()?)?.as_rational()?;
+        return Some(ClaimedAngle::Degrees(value));
+    }
+    for suffix in ["degrees", "degree", "deg"] {
+        if let Some(body) = strip_unit_suffix(text, suffix) {
+            let value = const_value(&parse(body.trim()).ok()?)?.as_rational()?;
+            return Some(ClaimedAngle::Degrees(value));
+        }
+    }
+    for suffix in ["radians", "radian", "rad"] {
+        if let Some(body) = strip_unit_suffix(text, suffix) {
+            return Some(ClaimedAngle::Radians(Box::new(const_value(
+                &parse(body.trim()).ok()?,
+            )?)));
+        }
+    }
+    Some(ClaimedAngle::Radians(Box::new(const_value(
+        &parse(text).ok()?,
+    )?)))
+}
+
+/// Whether two reduced fractions differ by an integer multiple of a positive
+/// integer period. Adding an integer leaves their reduced denominators and
+/// fractional remainders unchanged. Comparing the whole parts modulo the
+/// period avoids overflow from cross multiplication or period * denominator.
+fn same_modulo(actual: Rational, claimed: Rational, period: i128) -> bool {
+    let d = actual.denom();
+    d == claimed.denom()
+        && actual.numer().rem_euclid(d) == claimed.numer().rem_euclid(d)
+        && actual.numer().div_euclid(d).rem_euclid(period)
+            == claimed.numer().div_euclid(d).rem_euclid(period)
+}
+
+/// `arg(z) = angle`, exact for a special angle. Any coterminal angle is the
+/// same argument, so a full turn of 2pi may be added or removed.
+fn arg_claim(left: &str, right: &str) -> Step {
+    let unsupported = || Step::Unsupported(StepError::UnsupportedComplex);
+    let Some(inner) = call_inner(left, "arg") else {
+        return unsupported();
+    };
+    let Some(val) = parse_side(inner) else {
+        return unsupported();
+    };
+    if !val.uses_i {
+        return unsupported();
+    }
+    let Some(turns) = special_arg_turns(val.value.re, val.value.im) else {
+        return unsupported();
+    };
+    let Some(claimed) = parse_claimed_angle(right) else {
+        return unsupported();
+    };
+    let actual_text = TrigAngle {
+        turns,
+        unit: AngleUnit::Radians,
+    }
+    .display();
+    let equivalent = match &claimed {
+        ClaimedAngle::Radians(value) => {
+            if value.is_zero() {
+                same_modulo(turns, Rational::ZERO, 2)
+            } else if let Some((super::exact::ExactAtom::Pi(1), coefficient)) =
+                value.as_monomial()
+            {
+                same_modulo(turns, coefficient, 2)
+            } else if value.as_rational().is_some() {
+                // A nonzero rational cannot equal any rational multiple of pi.
+                false
+            } else {
+                // No proof for every possible turn: do not infer inequality
+                // from a finite sample of coterminal angles.
+                return unsupported();
+            }
+        }
+        ClaimedAngle::Degrees(degrees) => {
+            let Some(actual_degrees) = turns.times(Rational::from_int(180)) else {
+                return unsupported();
+            };
+            same_modulo(actual_degrees, *degrees, 360)
+        }
+    };
+    if equivalent {
+        Step::Right
+    } else {
+        wrong_constants(actual_text, claimed.text())
+    }
+}
+
+/// `conj(z) = value`, always exact for a rational complex `z`.
+fn conj_claim(left: &str, right: &str) -> Step {
+    let unsupported = || Step::Unsupported(StepError::UnsupportedComplex);
+    let Some(inner) = call_inner(left, "conj") else {
+        return unsupported();
+    };
+    let Some(val) = parse_side(inner) else {
+        return unsupported();
+    };
+    if !val.uses_i {
+        return unsupported();
+    }
+    let Some(im) = val.value.im.negated() else {
+        return unsupported();
+    };
+    let expected = Complex {
+        re: val.value.re,
+        im,
+    };
+    let Some(written) = parse_side(right) else {
+        return unsupported();
+    };
+    if expected == written.value {
+        Step::Right
+    } else {
+        // A rational value is also a complex value, so any exact side works.
+        wrong_constants(expected.text(), written.value.text())
     }
 }
 

@@ -1910,6 +1910,13 @@ fn definite_value(body: &str, lo_text: &str, hi_text: &str) -> Option<ExactConst
     let lo_const = const_value(&lo_expr)?;
     let hi_const = const_value(&hi_expr)?;
     let integrand = parse(body.trim()).ok()?;
+    // A zero power at a zero base has no value there, even when the hole is
+    // removable: the integral over an interval containing it stays grey.
+    if super::definite::zero_power_at(&integrand, &lo_expr)
+        || super::definite::zero_power_at(&integrand, &hi_expr)
+    {
+        return None;
+    }
     let candidate = antiderivative_candidate(&integrand)?;
     // Continuity across the interval: a rational integrand is cleared by
     // its proved pole set, and an everywhere-defined integrand by its
