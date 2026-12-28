@@ -213,6 +213,23 @@ fn the_chain_rule_inside_a_trig_function_is_judged_whole() {
 }
 
 #[test]
+fn definite_integrals_found_by_the_worked_planner_are_judged() {
+    for line in [
+        "int_0^1 2x * 2^(x^2) dx = 1/ln(2)",
+        "int_0^1 3x^2 * 5^(x^3) dx = 4/ln(5)",
+        "int_0^1 x * 3^(x^2+1) dx = 3/ln(3)",
+    ] {
+        assert!(is_green(line), "true definite integral must be green: {line}");
+    }
+    for line in [
+        "int_0^1 2x * 2^(x^2) dx = 2/ln(2)",
+        "int_0^1 3x^2 * 5^(x^3) dx = 3/ln(5)",
+    ] {
+        assert!(is_wrong(line), "wrong definite integral must be red: {line}");
+    }
+}
+
+#[test]
 fn unproved_lookalikes_stay_grey() {
     for line in [
         // One-sided radicals have no two-sided limit to prove.
