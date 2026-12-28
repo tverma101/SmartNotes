@@ -1004,6 +1004,10 @@ impl Sum {
             if by.denom() != 1 || by.numer().unsigned_abs() > 64 {
                 return None;
             }
+            // The checker gives 0^0 no value, so neither does the answer.
+            if v.is_zero() && by.is_zero() {
+                return None;
+            }
             return v.pow(i32::try_from(by.numer()).ok()?);
         }
         if let Some(c) = self.eat("²³") {
@@ -1032,15 +1036,63 @@ impl Sum {
             }
             self.at += 1;
         }
-        if seen { Rational::new(n, d) } else { None }
+        let v = if seen { Rational::new(n, d)? } else { return None };
+        if !dot {
+            if let Some((n, d, end)) = fraction_after_gap(&self.s, self.at) {
+                self.at = end;
+                return v.plus(Rational::new(i128::from(n), i128::from(d))?);
+            }
+        }
+        Some(v)
     }
+}
+
+/// `text` without its spaces, except one kept between two numbers, which
+/// would otherwise run together (`2 1/2` is not `21/2`). Digits spaced in
+/// threes (`10 000`) are one number, unless a slash follows them or they
+/// come after a power (`cos^2 180x`).
+pub(crate) fn unspaced(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let digits = word.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && out.last().is_some_and(char::is_ascii_digit) {
+            let after = word[digits..].chars().next().or_else(|| words.peek()?.chars().next());
+            let power = out.iter().rev().find(|c| !c.is_ascii_digit()) == Some(&'^');
+            if digits != 3 || after == Some('/') || power {
+                out.push(' ');
+            }
+        }
+        out.extend(word.chars());
+    }
+    out
+}
+
+/// The fraction part of a mixed number, as (over, under, where it ends),
+/// when `s[at]` is the gap after its whole part. Only a clean one counts,
+/// the same as in read handwriting: `1 200/3` may be 1,200 over 3. Nor is
+/// there telling where a power or a denominator ends (`x^2 1/2`, `1/2 1/3`).
+pub(crate) fn fraction_after_gap(s: &[char], at: usize) -> Option<(u32, u32, usize)> {
+    let mut before = s[..at].iter().rev().skip_while(|c| c.is_ascii_digit()).peekable();
+    before.next_if(|c| matches!(c, '-' | '−' | '–'));
+    if matches!(before.next(), Some('^' | '/')) {
+        return None;
+    }
+    let number = |from: usize| {
+        let digits: String = s.get(from..)?.iter().take_while(|c| c.is_ascii_digit()).collect();
+        let v: u32 = digits.parse().ok()?;
+        (!digits.starts_with('0')).then_some((v, from + digits.len()))
+    };
+    let (n, slash) = number(at + 1).filter(|_| s[at] == ' ')?;
+    let (d, end) = number(slash + 1).filter(|_| s[slash] == '/')?;
+    (n < 100 && n < d && s.get(end) != Some(&'.')).then_some((n, d, end))
 }
 
 /// What "12 × 4 =" comes to. None if it isn't all numbers.
 pub fn answer(s: &str) -> Option<String> {
     let s = s.trim_end().strip_suffix('=')?;
     let s = s.rsplit('=').next()?;
-    let s: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let s = unspaced(s);
     if s.iter().all(|c| c.is_ascii_digit() || *c == '.') {
         return None;
     }
@@ -1670,6 +1722,27 @@ mod tests {
         assert_eq!(answer("2^10 =").as_deref(), Some("1024"));
         assert_eq!(answer("2^-3 =").as_deref(), Some("0.125"));
         assert_eq!(answer("1 ÷ 0 ="), None);
+        assert_eq!(answer("0^0 ="), None);
+    }
+
+    #[test]
+    fn a_mixed_number_in_a_sum_keeps_its_whole_part() {
+        for (sum, comes_to) in [
+            ("2 1/2 =", "2.5"),
+            ("2 1/2 + 1 1/2 =", "4"),
+            ("3 − 1 1/4 =", "1.75"),
+            ("6 ÷ 1 1/2 =", "4"),
+            ("-2 1 / 2 =", "−2.5"),
+            // Not mixed: no gap, or a number spaced in threes.
+            ("21/2 =", "10.5"),
+            ("10 000 ÷ 4 =", "2500"),
+            ("1 200 + 5 =", "1205"),
+        ] {
+            assert_eq!(answer(sum).as_deref(), Some(comes_to), "{sum}");
+        }
+        for unsure in ["1 200/3 =", "2 5/2 =", "2 3 + 1 =", "1.5 1/2 =", "2 1/2.5 =", "2^2 1/2 =", "1/2 1/3 =", "2 1/", "2 1/ ="] {
+            assert_eq!(answer(unsure), None, "{unsure}");
+        }
     }
 
     #[test]
