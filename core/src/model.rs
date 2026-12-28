@@ -1584,6 +1584,19 @@ impl Note {
         self.in_question(q).next().is_some()
     }
 
+    /// Where box `q` is, to tell whether its number still means the same
+    /// box. Its height is left out: that grows with the writing.
+    pub(crate) fn box_place(&self, q: usize) -> Option<[f32; 3]> {
+        self.questions.get(q).filter(|q| q.alive).map(|q| [q.frame.x, q.frame.y, q.frame.w])
+    }
+
+    /// The print behind box `q` and the writing in it. Boxes on two pages
+    /// can sit at the same spot, and only these tell them apart.
+    pub(crate) fn box_holds(&self, q: usize) -> Option<(Option<Id>, Vec<Body>)> {
+        let page = page_at(self.questions.get(q)?.frame.y);
+        Some((self.pages.get(page)?.back, self.in_question(q).map(|i| i.body.clone()).collect()))
+    }
+
     /// Whether the writer marked this question done. Never inferred from ink,
     /// a transcript or a checker verdict.
     pub fn completed(&self, q: usize) -> bool {
