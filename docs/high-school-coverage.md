@@ -355,7 +355,9 @@ polar coordinates have their own sections below. **Next step:** none.
 | (x-1)^2 + (y-2)^2 = 9 → x^2 + y^2 - 2x - 4y - 4 = 0 | green |
 | (x-1)^2 + (y-2)^2 = 9 → (x-1)^2 + (y-2)^2 = 16 | red |
 | (x-1)^2 + (y-2)^2 = 9 → (x-2)^2 + (y-2)^2 = 9 | red |
-| distance((1, 2, 3), (4, 6, 3)) = 5 | grey |
+| distance((1, 2, 3), (4, 6, 3)) = 5 | green |
+| distance((1, 2, 3), (4, 6, 3)) = 6 | red |
+| distance((0, 0, 0), (1, 1, 1)) = sqrt(3) | green |
 | (x-1)^2 + (y-2)^2 = 9 → x^2 - y^2 = 1 | grey |
 | r = 2 + sin(theta) | grey |
 
