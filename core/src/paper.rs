@@ -1042,8 +1042,9 @@ impl App {
                                         let pad_x = 4.0;
                                         let pad_y = 3.0;
                                         let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
-                                        self.scene.over.round(hl, 5.0, 0.0, alpha(c, 0.14), alpha(c, 0.0));
-                                        self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(c, 0.85));
+                                        let tint = tone(stand_out(self.mark(line.state), &[paper], READABLE));
+                                        self.scene.over.round(hl, 5.0, 0.0, alpha(tint, 0.18), alpha(tint, 0.0));
+                                        self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(tint, 0.85));
                                     }
                                 }
                             }
@@ -1273,8 +1274,9 @@ impl App {
                             let pad_x = 4.0;
                             let pad_y = 3.0;
                             let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
-                            self.scene.over.round(hl, 5.0, 0.0, alpha(c, 0.14), alpha(c, 0.0));
-                            self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(c, 0.85));
+                            let tint = tone(stand_out(self.mark(line.state), &[paper], READABLE));
+                            self.scene.over.round(hl, 5.0, 0.0, alpha(tint, 0.18), alpha(tint, 0.0));
+                            self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(tint, 0.85));
                         }
                     }
                 }

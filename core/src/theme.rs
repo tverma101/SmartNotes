@@ -97,3 +97,30 @@ pub fn dark(c: Rgba) -> bool {
 pub fn seen(c: Rgba, paper: Rgba) -> Rgba {
     if dark(paper) && dark(c) { rgb(0xf3f6f4) } else { c }
 }
+
+/// Relative luminance contrast ratio between two opaque colours.
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let light = |c: Rgba| {
+        let [r, g, b] = [c[0], c[1], c[2]].map(|v| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The least contrast for a colour that has to be read, not just noticed.
+pub const READABLE: f32 = 4.5;
+
+/// Moves `c` towards black or white, only as far as it takes to contrast
+/// with each colour in `on` by at least `least`. Its hue is kept.
+pub fn stand_out(c: Rgba, on: &[Rgba], least: f32) -> Rgba {
+    let worst = |c: Rgba| on.iter().map(|p| contrast(c, *p)).fold(f32::MAX, f32::min);
+    let ends = [[0, 0, 0, c[3]], [255, 255, 255, c[3]]];
+    (0..=20)
+        .flat_map(|k| ends.map(move |end| mix(c, end, k as f32 / 20.0)))
+        .find(|c| worst(*c) >= least)
+        .unwrap_or(if worst(ends[0]) >= worst(ends[1]) { ends[0] } else { ends[1] })
+}
