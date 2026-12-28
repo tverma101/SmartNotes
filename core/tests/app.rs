@@ -9375,6 +9375,22 @@ fn a_tap_on_a_typeset_line_opens_its_tip_and_writes_nothing() {
 }
 
 #[test]
+fn a_short_stroke_on_a_typeset_line_writes_nothing() {
+    for kind in [Kind::Pen, Kind::Eraser] {
+        let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
+        dismiss_step_tip(&mut d, 2);
+        d.app.tap(Hit::Format(0));
+        d.wait(2.5);
+        let before = d.ink();
+        let line = d.app.note().unwrap().lines(0)[2];
+        let at = screen(&d, line.left - 12.0, line.bottom);
+        d.path(kind, &[at, [at[0] + 10.0, at[1]]]);
+        assert_eq!(d.ink(), before, "a moved {kind:?} press adds no ink on a typeset line");
+        assert!(d.app.shown_live_tip().is_some(), "the moved {kind:?} press still opens the tip");
+    }
+}
+
+#[test]
 fn an_eraser_tap_on_a_checked_line_rubs_it_out() {
     let mut d = checked_step_desk(vec![strong_read("2x+6=14"), strong_read("2x=8"), strong_read("x=5")]);
     dismiss_step_tip(&mut d, 2);

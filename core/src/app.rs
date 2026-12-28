@@ -3012,7 +3012,15 @@ impl App {
 
     /// Whether a press on `h` can still turn into ink or rubbing out.
     fn press_may_write(&self, h: Hit, kind: Kind) -> bool {
-        matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::PrintLine(..)) && self.pointer_writes_ink(kind)
+        if !self.pointer_writes_ink(kind) {
+            return false;
+        }
+        match h {
+            // A typeset line hides its ink, so there is nothing to add to.
+            Hit::LiveStep(q, l) => !self.shows_typeset(q, l),
+            Hit::LiveFix(..) | Hit::PrintLine(..) => true,
+            _ => false,
+        }
     }
 
     /// How far a press on `h` may wander and still be a tap. Where writing
@@ -3020,7 +3028,7 @@ impl App {
     /// few dp long, and the pen draws it like any other stroke.
     fn tap_slop(&self, h: Hit, kind: Kind) -> f32 {
         match kind {
-            _ if matches!(h, Hit::LiveFix(..)) || !self.press_may_write(h, kind) => 18.0,
+            _ if matches!(h, Hit::LiveFix(..) | Hit::PrintLine(..)) || !self.press_may_write(h, kind) => 18.0,
             Kind::Finger => 8.0,
             _ => 4.0,
         }
