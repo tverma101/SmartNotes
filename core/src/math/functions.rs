@@ -5671,6 +5671,10 @@ impl FunctionScope {
                 }
                 if is_number(rhs) && !matches!(lhs.arg, DerivArg::Point(_)) {
                     if let Some((point, point_at)) = self.standing_point(at, lhs.name) {
+                        // `dy/dx = 1000` at `u = 5` is no value of `dy/du`.
+                        if matches!(lhs.arg, DerivArg::Symbolic(by) if self.defs.get(&lhs.name).is_some_and(|def| def.param != by)) {
+                            return Err(StepError::UnsupportedGiven);
+                        }
                         return self.check_standing_value(lhs.name, lhs.order, &point, point_at, rhs);
                     }
                 }
