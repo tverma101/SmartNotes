@@ -628,8 +628,8 @@ fn check_rect_to_polar(s: &str) -> Result<MethodCheck, StepError> {
         Ok(MethodCheck::Right)
     } else {
         Ok(wrong(
-            format!("({}, {})", x_from.display(), y_from.display()),
             format!("({}, {})", x.display(), y.display()),
+            format!("({}, {})", x_from.display(), y_from.display()),
         ))
     }
 }
@@ -2355,13 +2355,16 @@ mod tests {
         ok("rectangular (0, -3) = (3, 3*pi/2)");
         bad("polar (2, pi/3) = (sqrt(3), 1)");
         bad("rectangular (1, 1) = (2, pi/4)");
-        // The red evidence states the computed rectangular point first and
-        // the written point second.
+        // The given point is the expected rectangular point; the incorrect
+        // proposed polar pair back-projects to the claimed point.
         match claim("rectangular (1, 1) = (2, pi/4)") {
-            Ok(MethodCheck::Wrong { evidence }) => {
-                let text = format!("{evidence:?}");
-                assert_eq!(text, "TwoVariable { expected: \"(√2, √2)\", claimed: \"(1, 1)\" }");
-            }
+            Ok(MethodCheck::Wrong { evidence }) => assert_eq!(
+                evidence,
+                IntegralEvidence::TwoVariable {
+                    expected: "(1, 1)".to_string(),
+                    claimed: "(√2, √2)".to_string(),
+                }
+            ),
             _ => panic!("expected wrong evidence"),
         }
     }

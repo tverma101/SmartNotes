@@ -10678,6 +10678,23 @@ fn conic_randomised_cross_check() {
 
 
 #[test]
+fn rectangular_conversion_evidence_checks_back_projected_claim() {
+    let line = "rectangular (1, 1) = (2, pi/4)";
+    match check_step(line, line) {
+        Step::Wrong { counterexample } => assert_eq!(
+            counterexample.integral_evidence(),
+            Some(&IntegralEvidence::TwoVariable {
+                expected: "(1, 1)".to_string(),
+                claimed: "(√2, √2)".to_string(),
+            })
+        ),
+        other => panic!("expected wrong evidence, got {other:?}"),
+    }
+    let right = "rectangular (1, 1) = (sqrt(2), pi/4)";
+    assert_eq!(check_step(right, right), Step::Right);
+}
+
+#[test]
 fn polar_point_conversions_are_exact() {
     let polar = "(r, theta) = (2, pi/3)";
     let rect = "(x, y) = (1, sqrt(3))";
