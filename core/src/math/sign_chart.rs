@@ -159,7 +159,10 @@ fn function_facts(function: &RationalFunction) -> Option<FunctionFacts> {
         }
         _ => None,
     };
-    if function.denominator.degree().is_none() {
+    if function.denominator.is_zero() {
+        return None;
+    }
+    if function.denominator.degree() == Some(0) {
         // A nonzero constant denominator: no exclusions can arise.
         return Some(FunctionFacts {
             exclusions: Vec::new(),
@@ -396,13 +399,21 @@ impl SignChartScope {
             function_lines: Vec::new(),
             has_claim: lines.iter().any(|line| parse_rational_claim(line).is_some()),
         };
+        let mut seen_chart = false;
         for (i, line) in lines.iter().enumerate() {
             if is_chart_line(line) {
                 scope.has_chart = true;
+                seen_chart = true;
                 scope.chart_lines.push(i);
                 continue;
             }
             if let Some(stated) = parse_stated_inequality(line, i) {
+                // An inequality after a chart is its solution line, compared
+                // with the stated inequality's exact solution set, never a
+                // conflicting premise that makes both grey.
+                if seen_chart {
+                    continue;
+                }
                 scope.inequality_lines.push(i);
                 match &scope.inequality {
                     None => scope.inequality = Some(stated),

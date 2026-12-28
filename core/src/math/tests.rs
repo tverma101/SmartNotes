@@ -11250,6 +11250,26 @@ fn sign_charts_are_exact() {
         sign_scope(&with_solution).check("x < -2 or x > 2"),
         Ok(MethodCheck::Wrong { .. })
     ));
+    // A solution line after a chart is compared by its solution set even
+    // when it is scaled differently from the stated inequality.
+    let scaled = [
+        "2x > 4",
+        "signs: (-inf, 2) -, (2, inf) +",
+        "x > 2",
+    ];
+    assert!(matches!(
+        sign_scope(&scaled).check("x > 2"),
+        Ok(MethodCheck::Right)
+    ));
+    let scaled_wrong = [
+        "2x > 4",
+        "signs: (-inf, 2) -, (2, inf) +",
+        "x > 3",
+    ];
+    assert!(matches!(
+        sign_scope(&scaled_wrong).check("x > 3"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
     // Infinity glyphs read the same way.
     let glyph = "signs: (-\u{221e}, -2) +, (-2, 3) -, (3, \u{221e}) +";
     let glyph_lines = ["x^2 - x - 6 > 0", glyph];
