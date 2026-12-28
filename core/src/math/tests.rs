@@ -11277,6 +11277,41 @@ fn sign_charts_are_exact() {
 }
 
 #[test]
+fn sign_charts_with_an_ambiguous_second_premise_stay_grey() {
+    let lines = [
+        "2x > 4",
+        "signs: (-inf,2) -, (2,inf) +",
+        "x > 2",
+        "4-2x > 0",
+        "signs: (-inf,2) +, (2,inf) -",
+        "x < 2",
+    ];
+    // A second chart may be another problem, not a correction of the
+    // first chart. Never judge it against an unrelated first premise.
+    let scope = sign_scope(&lines);
+    for line in [lines[1], lines[2], lines[4], lines[5]] {
+        assert!(scope.check(line).is_err(), "{line}");
+    }
+    let typed = crate::words::checks(&lines.join("\n"));
+    for index in [1, 2, 4, 5] {
+        assert!(matches!(typed[index], Some(crate::check::LineState::Unsupported(_))), "{}", lines[index]);
+    }
+
+    // Multiple chart attempts for a single unambiguous premise retain
+    // their verdicts; so does the existing single-chart scaled solution.
+    let corrected = [
+        "2x > 4",
+        "signs: (-inf,2) +, (2,inf) -",
+        "signs: (-inf,2) -, (2,inf) +",
+        "x > 2",
+    ];
+    let scope = sign_scope(&corrected);
+    assert!(matches!(scope.check(corrected[1]), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(scope.check(corrected[2]), Ok(MethodCheck::Right)));
+    assert!(matches!(scope.check(corrected[3]), Ok(MethodCheck::Right)));
+}
+
+#[test]
 fn rational_function_claims_are_exact() {
     // (x^2 - 1)/(x - 1): hole at (1, 2), no pole, domain excludes 1.
     let hole_box = ["given f(x) = (x^2 - 1)/(x - 1)"];
