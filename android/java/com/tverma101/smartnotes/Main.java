@@ -61,6 +61,9 @@ public final class Main extends Activity {
         // files; sweep those handoff names at startup. On a fresh process
         // start also prune leftover export/ask temps from earlier launches.
         sweepStartupFiles(saved == null && !listening);
+        // A killed restore leaves only a private copy, never the source ZIP.
+        // No file worker can be active before the process starts listening.
+        if (!listening) ReaderDownload.deleteTree(new File(getFilesDir(), "restore"));
         // Only a test build may log what the reader read: one that is
         // debuggable, or that sits beside the app under its own id.
         boolean test = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
@@ -483,17 +486,22 @@ public final class Main extends Activity {
             toast("Set a screen lock on your tablet first");
             return;
         }
-        new BiometricPrompt.Builder(this)
-                .setTitle("Forgot your PIN?")
-                .setSubtitle("Unlock with your tablet's own lock to choose a new one")
-                .setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK | Authenticators.DEVICE_CREDENTIAL)
-                .build()
-                .authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
-                    @Override
-                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
-                        Pad.done(Pad.OWNER, 0, 0);
-                    }
-                });
+        try {
+            new BiometricPrompt.Builder(this)
+                    .setTitle("Forgot your PIN?")
+                    .setSubtitle("Unlock with your tablet's own lock to choose a new one")
+                    .setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK | Authenticators.DEVICE_CREDENTIAL)
+                    .build()
+                    .authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                            Pad.done(Pad.OWNER, 0, 0);
+                        }
+                    });
+        } catch (RuntimeException e) {
+            // Refused by the system. The PIN stays as it was.
+            toast("Couldn't open your tablet's lock");
+        }
     }
 
     private void toast(String s) {
