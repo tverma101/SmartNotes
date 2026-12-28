@@ -78,7 +78,10 @@ pinned **bundletool 1.18.3** (`bundletool-all-1.18.3.jar`, SHA-256
 `a099cfa1…e29`, downloaded from the google/bundletool GitHub release into
 the cache above, verified before use exactly like the ONNX Runtime AAR)
 wraps it with `build-bundle`. `jarsigner` then signs with the upload key
-and the result is verified with `jarsigner -verify`.
+and the result is verified with `jarsigner -verify`. The signing step passes
+passwords through process-local environment variables rather than command-line
+arguments, so routine process listings do not expose them. This is not isolation
+from other processes running as the same user.
 
 Before bundling, the build checks that **every `.so` is 16 KB aligned**
 (every `LOAD` segment: alignment ≥ 16384 and congruent offset/address,
@@ -95,7 +98,8 @@ install):
 java -jar bundletool-all-1.18.3.jar build-apks \
   --bundle=SmartNotes.aab --output=app.apks --mode=universal \
   --ks=/path/upload.keystore --ks-key-alias=upload \
-  --ks-pass="pass:$KEYSTORE_PASSWORD" --key-pass="pass:$KEY_PASSWORD"
+  --ks-pass=file:/path/outside/the/repo/ks-password.txt \
+  --key-pass=file:/path/outside/the/repo/key-password.txt
 unzip -o app.apks universal.apk
 adb install -r universal.apk
 ```
