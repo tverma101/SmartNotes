@@ -159,15 +159,9 @@ fn function_facts(function: &RationalFunction) -> Option<FunctionFacts> {
         }
         _ => None,
     };
-    if function.denominator.degree().is_none() {
-        // A nonzero constant denominator: no exclusions can arise.
-        return Some(FunctionFacts {
-            exclusions: Vec::new(),
-            poles: Vec::new(),
-            holes: Vec::new(),
-            horizontal,
-        });
-    }
+    // Even a constant denominator can retain exclusions from the written
+    // expression, e.g. 1/(1/x). The root collection above already rejects
+    // an identically zero denominator.
     Some(FunctionFacts {
         exclusions,
         poles,
@@ -396,13 +390,34 @@ impl SignChartScope {
             function_lines: Vec::new(),
             has_claim: lines.iter().any(|line| parse_rational_claim(line).is_some()),
         };
+        let mut seen_chart = false;
+        let mut different_after_chart = false;
         for (i, line) in lines.iter().enumerate() {
             if is_chart_line(line) {
+                // An intervening, different inequality may be the premise
+                // of a new problem. We have one scope for the whole box, so
+                // neither chart can safely be assigned that premise.
+                if different_after_chart {
+                    scope.duplicate_inequality = true;
+                }
                 scope.has_chart = true;
+                seen_chart = true;
                 scope.chart_lines.push(i);
                 continue;
             }
             if let Some(stated) = parse_stated_inequality(line, i) {
+                // An inequality after a single chart is its solution line,
+                // compared by exact set rather than as a conflicting premise.
+                // Remember a different expression only in case another chart
+                // follows and makes the ownership of those lines ambiguous.
+                if seen_chart {
+                    different_after_chart |= scope.inequality.as_ref().is_some_and(|prev| {
+                        prev.rel != stated.rel
+                            || !same_function(&prev.delta, &stated.delta)
+                            || prev.delta.exclusions != stated.delta.exclusions
+                    });
+                    continue;
+                }
                 scope.inequality_lines.push(i);
                 match &scope.inequality {
                     None => scope.inequality = Some(stated),
@@ -415,6 +430,20 @@ impl SignChartScope {
                     }
                 }
                 continue;
+            }
+            // A compound inequality/solution (or an unreadable inequality
+            // shape) can also be the start of another problem. These are not
+            // a single stated rational inequality, so remember their presence
+            // without suppressing an otherwise valid last solution line.
+            if seen_chart && !different_after_chart
+                && (relation_ops(line).iter().any(|(_, _, op)| {
+                    matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+                }) || matches!(
+                    parse_relation_line(line.trim()),
+                    Ok(super::relation::LineSet::Inequality(_))
+                ))
+            {
+                different_after_chart = true;
             }
             if let Some(function) = parse_given_function(line) {
                 scope.function_lines.push(i);

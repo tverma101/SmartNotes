@@ -55,8 +55,10 @@ const MINI_LIMIT: CacheLimit = CacheLimit { entries: 4096, bytes: 16 * 1024 * 10
 /// hold. `bytes` is what the value retains; a value larger than the whole
 /// byte budget is not kept.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
     cache: &mut std::collections::HashMap<K, V>,
+    order: &mut crate::lru::Lru<K>,
     held: &mut usize,
     key: K,
     value: V,
@@ -67,16 +69,24 @@ fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
     debug_assert_eq!(bytes, size(&value), "the cache byte count must match the value");
     if let Some(old) = cache.remove(&key) {
         *held -= size(&old);
+        order.remove(&key);
     }
     if bytes > limit.bytes {
         return;
     }
-    while !cache.is_empty() && (cache.len() >= limit.entries || *held + bytes > limit.bytes) {
-        let victim = *cache.keys().next().expect("checked non-empty");
-        *held -= size(&cache.remove(&victim).expect("victim was there"));
+    while cache.len() >= limit.entries || *held + bytes > limit.bytes {
+        let Some(victim) = order.pop_oldest() else {
+            cache.clear();
+            *held = 0;
+            break;
+        };
+        if let Some(old) = cache.remove(&victim) {
+            *held -= size(&old);
+        }
     }
     *held += bytes;
     cache.insert(key, value);
+    order.touch(&key);
 }
 
 /// Adds one capsule of a ribbon, or one grain mark for a pencil.
@@ -668,6 +678,7 @@ impl App {
             }) {
                 cached.note_rev = note_rev;
                 layer.shapes.extend_from_slice(&cached.shapes);
+                self.ink_order.touch(&key);
                 continue;
             }
             let owned = points.to_vec();
@@ -681,6 +692,7 @@ impl App {
                 + std::mem::size_of::<CachedInk>();
             cache_put(
                 &mut self.ink_cache,
+                &mut self.ink_order,
                 &mut self.ink_cache_bytes,
                 key,
                 CachedInk { note_rev, points: owned, nib: *nib, color: c, dy, shapes: fresh.shapes, bytes },
@@ -1731,7 +1743,11 @@ impl App {
         let n = &self.notes[i];
         let key = (n.id, page);
         let stamp = (n.rev(), w as u32, n.tint, n.states_rev());
-        if self.minis.get(&key).is_none_or(|m| (m.rev, m.width, m.tint, m.states) != stamp) {
+        if self.minis.get(&key).is_some_and(|m| (m.rev, m.width, m.tint, m.states) == stamp) {
+            self.mini_order.touch(&key);
+            return std::borrow::Cow::Borrowed(&self.minis[&key].ink);
+        }
+        {
             let k = w / PAGE_W;
             let top = page_rect(page).y;
             let paper = TINTS[n.tint as usize % TINTS.len()];
@@ -1804,12 +1820,26 @@ impl App {
             let mini = crate::app::Mini { rev: stamp.0, width: stamp.1, tint: stamp.2, states: stamp.3, ink: l.shapes };
             let bytes = mini.bytes();
             if bytes <= MINI_LIMIT.bytes {
-                cache_put(&mut self.minis, &mut self.minis_bytes, key, mini, bytes, |m| m.bytes(), MINI_LIMIT);
+                cache_put(
+                    &mut self.minis,
+                    &mut self.mini_order,
+                    &mut self.minis_bytes,
+                    key,
+                    mini,
+                    bytes,
+                    |m| m.bytes(),
+                    MINI_LIMIT,
+                );
                 return std::borrow::Cow::Borrowed(&self.minis[&key].ink);
             }
-            return std::borrow::Cow::Owned(mini.ink);
+            // The fresh copy is over budget: drop any stale copy of the same
+            // page so an old bitmap is never kept past its revision.
+            if let Some(old) = self.minis.remove(&key) {
+                self.minis_bytes -= old.bytes();
+                self.mini_order.remove(&key);
+            }
+            std::borrow::Cow::Owned(mini.ink)
         }
-        std::borrow::Cow::Borrowed(&self.minis[&key].ink)
     }
 
     /// Draws page `page` of note `i` in `r`, which shows its top part.
@@ -2219,8 +2249,8 @@ mod tests {
     fn page_copies_stay_within_their_entry_and_byte_budgets() {
         let mut app = App::new(1200.0, 750.0, 2.0);
         app.notes.clear();
-        // 5000 tiny copies fit the byte budget but not the entry budget.
-        for k in 0..5000u64 {
+        // 5003 tiny copies fit the byte budget but not the entry budget.
+        for k in 0..5003u64 {
             let mut n = Note::blank(20_000 + k, "small copy", INK);
             n.items_mut().push(Item::ink(vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }], Nib::Ball, INK));
             app.notes.push(n);
@@ -2231,6 +2261,16 @@ mod tests {
         assert_eq!(app.minis.len(), MINI_LIMIT.entries, "the entry cap evicts");
         assert!(app.minis_bytes <= MINI_LIMIT.bytes, "cache holds {} bytes", app.minis_bytes);
         assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the byte counter matches the entries");
+        // Eviction is least-recently-used: touching the oldest kept copy
+        // keeps it through the next three insertions.
+        let oldest_kept = 20_000 + (5000 - MINI_LIMIT.entries as u64);
+        assert!(app.minis.contains_key(&(oldest_kept, 0)));
+        app.mini_ink(5000 - MINI_LIMIT.entries, 0, 200.0);
+        for k in 5000..5003 {
+            app.mini_ink(k, 0, 200.0);
+        }
+        assert!(app.minis.contains_key(&(oldest_kept, 0)), "a cache hit refreshes recency");
+        assert!(!app.minis.contains_key(&(oldest_kept + 1, 0)), "the next oldest copy is evicted");
         app.mini_ink(0, 0, 300.0);
         assert_eq!(app.minis.len(), MINI_LIMIT.entries, "a width change replaces one entry");
         assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the replacement keeps the counter exact");
@@ -2269,6 +2309,27 @@ mod tests {
         app.resize(1000.0, 700.0, 2.0);
         assert!(app.minis.is_empty(), "a resize clears the page copies");
         assert_eq!(app.minis_bytes, 0, "and their byte count");
+        assert!(app.mini_order.is_empty(), "and their recency order");
+    }
+
+    #[test]
+    fn an_oversized_page_copy_rebuild_drops_the_stale_copy() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.clear();
+        let mut n = Note::blank(77_777, "growing copy", INK);
+        let small = vec![Point { x: 100.0, y: 100.0, r: 2.0 }, Point { x: 300.0, y: 110.0, r: 2.0 }];
+        n.items_mut().push(Item::ink(small, Nib::Ball, INK));
+        app.notes.push(n);
+        app.mini_ink(0, 0, 200.0);
+        assert!(app.minis.contains_key(&(77_777, 0)), "the small copy is cached");
+        let huge: Vec<Point> = (0..400_000).map(|j| Point { x: 40.0 + j as f32 * 10.0, y: 100.0 + (j % 5) as f32, r: 2.0 }).collect();
+        app.notes[0].items_mut().push(Item::ink(huge, Nib::Ball, INK));
+        app.touch(0);
+        let ink = app.mini_ink(0, 0, 200.0);
+        assert!(!ink.is_empty(), "the oversized copy is still drawn");
+        assert!(!app.minis.contains_key(&(77_777, 0)), "the stale copy is dropped");
+        assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the byte counter stays exact");
+        assert_eq!(app.minis_bytes, 0);
     }
 }
 

@@ -834,6 +834,10 @@ struct SurdReader<'a> {
 }
 
 pub(super) fn parse_surd_text(text: &str) -> Option<Surd> {
+    parse_surd_value(text, false)
+}
+
+fn parse_surd_value(text: &str, factor_only: bool) -> Option<Surd> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 512 {
         return None;
@@ -843,7 +847,11 @@ pub(super) fn parse_surd_text(text: &str) -> Option<Surd> {
         at: 0,
         deep: 0,
     };
-    let value = reader.add()?;
+    let value = if factor_only {
+        reader.unary()?
+    } else {
+        reader.add()?
+    };
     reader.space();
     if reader.at != reader.bytes.len() {
         return None;
@@ -1147,18 +1155,28 @@ fn parse_affine(text: &str, var: char) -> Option<(Surd, Surd)> {
         let (coeff, has_var) = if let Some(pos) = find_var(term, var) {
             let before: String = term[..pos].trim_end().to_string();
             let after: String = term[pos + var.len_utf8()..].trim().to_string();
-            if !after.is_empty() {
-                return None;
-            }
-            let coeff = before.trim_end_matches('*').trim();
-            (
-                if coeff.is_empty() {
-                    Surd::ONE
-                } else {
-                    parse_surd_text(coeff)?
-                },
-                true,
-            )
+            let base = if let Some(coeff) = before.strip_suffix('*') {
+                // An explicit product must have a complete scalar operand.
+                // Stripping every trailing '*' would silently accept *x and
+                // 2**x, which are malformed even before a fraction suffix.
+                parse_surd_text(coeff)?
+            } else {
+                match before.trim() {
+                    "" | "+" => Surd::ONE,
+                    "-" => Surd::ONE.neg()?,
+                    coeff => parse_surd_text(coeff)?,
+                }
+            };
+            let coefficient = if after.is_empty() {
+                base
+            } else {
+                let divisor = after.strip_prefix('/')?;
+                // A slash applies to one factor, not an ungrouped product
+                // or quotient following it. Refuse those chains rather
+                // than changing x/2/3 into x/(2/3).
+                base.div(parse_surd_value(divisor, true)?)?
+            };
+            (coefficient, true)
         } else if term.contains(|c: char| c.is_ascii_alphabetic()) {
             return None;
         } else {
@@ -1235,7 +1253,11 @@ fn split_property(text: &str) -> Option<(&'static str, String)> {
 /// Whether the line is a conic property claim. Every value that can be
 /// judged holds a number, so `focus: finish the essay` is only words.
 pub fn is_property_claim(text: &str) -> bool {
-    split_property(text).is_some_and(|(_, value)| value.contains(|c: char| c.is_ascii_digit()))
+    split_property(text).is_some_and(|(word, value)| {
+        value.contains(|c: char| c.is_ascii_digit())
+            || (matches!(word, "asymptote" | "asymptotes" | "directrix" | "directrices")
+                && value.split(',').any(names_a_curve))
+    })
 }
 
 /// Whether either line belongs to this lane: a non-circle conic

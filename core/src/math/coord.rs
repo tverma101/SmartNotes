@@ -26,8 +26,11 @@
 //! rational functions, circles are compared as polynomials up to a nonzero
 //! rational multiple, and a wrong claim is red only with an exact witness
 //! (a named-coordinate assignment, or a point on exactly one circle). With
-//! no such witness the line stays grey. Three-dimensional points, conics
-//! that are not circles and polar coordinates stay grey by name.
+//! no such witness the line stays grey. A three-dimensional distance claim
+//! with constant rational points is read the same way; three-dimensional
+//! midpoint or slope claims, three-dimensional points with variables or
+//! non-rational coordinates, conics that are not circles and polar
+//! coordinates stay grey by name.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -1157,6 +1160,109 @@ struct SideExpr {
     side: CoordSide,
 }
 
+/// The two written three-dimensional points of one keyword side.
+type SpacePoints = [[CExpr; 3]; 2];
+
+/// Whether a side text is a parenthesised triple `(a, b, c)`.
+fn space_point_parts(text: &str) -> Option<Vec<&str>> {
+    let inner = text
+        .trim()
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))?;
+    let parts = split_top_commas(inner);
+    if parts.len() == 3 && parts.iter().all(|part| !part.is_empty()) {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+/// The two written three-dimensional points of a keyword side, when both
+/// points have exactly three components. `None` leaves the side to the
+/// ordinary pair reader (which refuses or judges it).
+fn keyword_points_3(text: &str) -> Option<Result<(CoordKind, SpacePoints), StepError>> {
+    let trimmed = text.trim();
+    let (kind, prefix_len) = keyword_at_start(trimmed)?;
+    let rest = trimmed[prefix_len..].trim();
+    let (first, second): (&str, &str);
+    if trimmed[..prefix_len].ends_with('(') {
+        let inner = rest.strip_suffix(')')?;
+        let parts = split_top_commas(inner);
+        if parts.len() != 2 {
+            return None;
+        }
+        (first, second) = (parts[0], parts[1]);
+    } else {
+        let bytes = rest.as_bytes();
+        let mut depth = 0i32;
+        let mut split_at = None;
+        let mut at = 0usize;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ if depth == 0 && rest[at..].starts_with(" and ") => {
+                    split_at = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+            at += rest[at..].chars().next().map_or(1, char::len_utf8);
+        }
+        let split_at = split_at?;
+        (first, second) = (rest[..split_at].trim(), rest[split_at + 5..].trim());
+    }
+    let parse = |part: &str| -> Result<[CExpr; 3], StepError> {
+        let parts = space_point_parts(part).ok_or(StepError::UnsupportedCoord)?;
+        Ok([
+            parse_coord_expr(parts[0])?,
+            parse_coord_expr(parts[1])?,
+            parse_coord_expr(parts[2])?,
+        ])
+    };
+    let a = space_point_parts(first);
+    let b = space_point_parts(second);
+    match (a, b) {
+        (Some(_), Some(_)) => Some((|| {
+            Ok((kind, [parse(first)?, parse(second)?]))
+        })()),
+        // One point has three components and the other does not: still a
+        // three-dimensional claim, refused by name.
+        (Some(_), None) | (None, Some(_)) => Some(Err(StepError::UnsupportedCoord)),
+        (None, None) => None,
+    }
+}
+
+/// The exact side a three-dimensional keyword names. Only a distance with
+/// constant rational coordinates is supported; the rest stays grey.
+fn space_distance_side(
+    kind: CoordKind,
+    points: &SpacePoints,
+) -> Result<SideExpr, StepError> {
+    if kind != CoordKind::Distance {
+        return Err(StepError::UnsupportedCoord);
+    }
+    let mut values = [[Rational::ZERO; 3]; 2];
+    for (p, point) in points.iter().enumerate() {
+        for (k, expr) in point.iter().enumerate() {
+            if expr.has_var() {
+                return Err(StepError::UnsupportedCoord);
+            }
+            values[p][k] = rational_of(expr).ok_or(StepError::UnsupportedCoord)?;
+        }
+    }
+    let mut sum = Rational::ZERO;
+    for k in 0..3 {
+        let diff = values[1][k].minus(values[0][k]).ok_or(StepError::Overflow)?;
+        sum = sum
+            .plus(diff.times(diff).ok_or(StepError::Overflow)?)
+            .ok_or(StepError::Overflow)?;
+    }
+    Ok(SideExpr {
+        side: CoordSide::Root(RatFunc::constant(sum)?),
+    })
+}
+
 /// Reads one side of a claim: a point pair, a keyword quantity, or one
 /// expression (a whole square root, a constant surd, or a rational
 /// function). A square root anywhere inside a larger expression is
@@ -1170,6 +1276,10 @@ fn parse_side(text: &str) -> Result<SideExpr, StepError> {
         return Ok(SideExpr { side });
     }
     if keyword_at_start(trimmed).is_some() {
+        if let Some(three) = keyword_points_3(trimmed) {
+            let (kind, points) = three?;
+            return space_distance_side(kind, &points);
+        }
         let (kind, points) = keyword_points(trimmed)?;
         if kind == CoordKind::Midpoint {
             let half = |a: &CExpr, b: &CExpr| {

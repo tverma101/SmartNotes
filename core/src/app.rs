@@ -264,9 +264,9 @@ struct Scan {
     note: Option<Id>,
 }
 
-type WrongSpan = Option<(String, (usize, usize))>;
-type WrongSpanCache = ((Id, u32, u32), HashMap<(usize, usize), WrongSpan>);
+type FeedbackCache = ((Id, u32, u32), HashMap<(usize, usize), LiveFeedback>);
 
+#[derive(Clone)]
 pub(crate) struct LiveFeedback {
     pub(crate) message: String,
     answer: Option<String>,
@@ -710,6 +710,10 @@ pub enum Keys {
     /// Taken exactly as typed, such as an equation: no suggestions,
     /// corrections or capitals.
     Literal,
+    /// A web address, a model name or an API key: exactly as typed, and
+    /// nothing the keyboard may learn. Most are pasted, so its clipboard
+    /// has to stay.
+    Address,
 }
 
 /// Something only the shell can do.
@@ -1195,7 +1199,7 @@ pub struct App {
     /// How tall the library's list and the page panel are.
     pub(crate) tall: f32,
     pub(crate) panel_tall: f32,
-    travel: Option<(Camera, Camera, f64)>,
+    pub(crate) travel: Option<(Camera, Camera, f64)>,
     pub(crate) chrome: Ease,
     pub(crate) chrome_at: Option<f64>,
     pub(crate) dock: Dock,
@@ -1221,9 +1225,9 @@ pub struct App {
     /// How far the open tip is being pulled: up to 1 down (the next level
     /// shows through), down to -1 up (the tip fades toward closing).
     pub(crate) tip_pull: f32,
-    /// Per-verdict cache of `(wrong_text, wrong_span)` for drawing direct
-    /// handwritten character highlights without re-running repairs every frame.
-    wrong_span_cache: WrongSpanCache,
+    /// Feedback per wrong line, for drawing its highlight and the question
+    /// panel without re-running repairs every frame.
+    feedback_cache: FeedbackCache,
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
@@ -1254,10 +1258,14 @@ pub struct App {
     pub(crate) minis: HashMap<(Id, usize), Mini>,
     /// Bytes the page-copy cache retains; bounded in `mini_ink`.
     pub(crate) minis_bytes: usize,
+    /// Page-copy cache keys, least recently used first.
+    pub(crate) mini_order: crate::lru::Lru<(Id, usize)>,
     /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
     pub(crate) ink_cache_bytes: usize,
+    /// Ink cache keys, least recently used first.
+    pub(crate) ink_order: crate::lru::Lru<(Id, usize)>,
     /// Note, grown view rect and pixel scale the scene ink was built for.
     /// Panning inside the overscan rect reuses the built layers without a
     /// rebuild or GPU upload; crossing an edge or changing zoom rebuilds.
@@ -1293,7 +1301,7 @@ pub struct App {
     typeset_cache: TypesetCache,
     /// Cache keys, least recently used first, so eviction drops one old
     /// entry at a time instead of the whole cache.
-    typeset_order: std::collections::VecDeque<(Id, usize, usize)>,
+    typeset_order: crate::lru::Lru<(Id, usize, usize)>,
     /// Clean copies being made off the drawing path, and their results.
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
@@ -1621,7 +1629,7 @@ impl App {
             dismissed_tips: std::collections::HashSet::new(),
             tip_drag: None,
             tip_pull: 0.0,
-            wrong_span_cache: ((0, 0, 0), HashMap::new()),
+            feedback_cache: ((0, 0, 0), HashMap::new()),
             premise_pick: None,
             reader_seen: false,
             reader_note: None,
@@ -1638,8 +1646,10 @@ impl App {
             playing: None,
             minis: HashMap::new(),
             minis_bytes: 0,
+            mini_order: Default::default(),
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
+            ink_order: Default::default(),
             ink_view: None,
             ink_faded: 0.0,
             names: Default::default(),
@@ -1696,11 +1706,16 @@ impl App {
     pub fn load(w: f32, h: f32, density: f32, dir: &Path) -> Self {
         let mut app = App::blank(w, h, density);
         match store::load(dir) {
-            Ok(Some((shelf, notes, complete))) => {
+            Ok(Some((shelf, notes, opened))) => {
                 (app.shelf, app.notes) = (shelf, notes);
+                match opened.shut {
+                    0 => {}
+                    1 => app.say("1 note wouldn't open. Its file is kept."),
+                    n => app.say(&format!("{n} notes wouldn't open. Their files are kept.")),
+                }
                 // Opening is the one safe moment to collect orphaned
                 // picture files: no undo history survives it, so the
-                if complete {
+                if opened.complete {
                     store::collect_orphans(dir, &app.notes);
                 }
             }
@@ -1720,10 +1735,10 @@ impl App {
         for p in &mut app.shelf.prefs.pens {
             p.size = p.size.min(SIZES.len() as u8 - 1);
         }
-        // Locked notes with no PIN (a lost or unreadable library) still open,
-        // since the writing must not be lost, but never silently.
+        // A lost or unreadable library need not lose the writing. Ask the
+        // owner to set a screen PIN rather than silently opening orphan locks.
         if app.shelf.prefs.pin.is_none() && app.notes.iter().any(|n| n.locked) {
-            app.say("Locked notes have no PIN, so they open without asking.");
+            app.say("Locked notes have no PIN. Set one in Lock settings.");
         }
         app.store = Some(dir.into());
         app.scene.assets = Some(dir.into());
@@ -1732,17 +1747,37 @@ impl App {
         app
     }
 
+    /// The window's size. It comes again, often unchanged, each time the app
+    /// returns to view, so the note keeps its place: the same writing stays
+    /// at the top, as large against the window's width as it was. A window
+    /// with no size, as while it is minimised, has no place to keep.
     pub fn resize(&mut self, w: f32, h: f32, density: f32) {
+        if !(w > 0.0 && h > 0.0) {
+            return;
+        }
         if (w >= ROOMY) != (self.w >= ROOMY) {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
+        let same = (w, h) == (self.w, self.h);
+        if !same {
+            self.end_travel();
+        }
+        let (fit, top, c) = (self.fit(), self.head() + MARGIN, self.camera);
+        let [x, y] = c.to_world(self.w / 2.0, top);
         (self.w, self.h, self.scene.density) = (w, h, density);
         self.live_ribbon = None;
-        self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
-        self.camera = self.rest();
+        self.mini_order.clear();
+        if self.note().is_none() {
+            self.camera = self.rest();
+        } else if !same {
+            let zoom = c.zoom * self.fit() / fit;
+            self.camera = Camera { x: w / 2.0 - x * zoom, y: top - y * zoom, zoom };
+            self.settle_view();
+            self.end_travel();
+        }
         self.dirty = true;
         self.ink_stale = true;
     }
@@ -1834,7 +1869,7 @@ impl App {
         self.live_tip = None;
         self.tip_shown = None;
         self.tip_drag = None;
-        self.wrong_span_cache.1.clear();
+        self.feedback_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
@@ -1863,6 +1898,7 @@ impl App {
         self.spent = None;
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
+        self.ink_order.clear();
         self.ink_view = None;
         self.ink_faded = 0.0;
         self.ink_stale = true;
@@ -1907,6 +1943,14 @@ impl App {
         if failed {
             self.say("Couldn't save. Is the tablet full?");
             self.save_at = Some(self.now + 10.0);
+        }
+    }
+
+    /// Saves now what a later frame would have saved. For a shell with
+    /// nothing on screen: no frame will come.
+    pub fn save_pending(&mut self) {
+        if self.save_at.is_some() {
+            self.save();
         }
     }
 
@@ -2236,6 +2280,7 @@ impl App {
             n.forget_verdicts();
         }
         self.read_cache = crate::reader::Cache::new();
+        self.live_answers.clear();
         self.invalidate_reader(false);
         // Clear any stuck in-flight batch on disable/delete so re-enabling
         // or re-downloading the reader starts cleanly without waiting on a
@@ -2759,8 +2804,16 @@ impl App {
     /// Gives the page the whole window, or brings the header and the
     /// system's bars back.
     pub(crate) fn set_full(&mut self, on: bool) {
+        let head = self.head();
         (self.full, self.panel, self.menu) = (on, false, None);
         self.chrome.go(1.0, self.now, 0.2);
+        // What was just under the header stays at the top, not behind it. A
+        // stroke being drawn keeps the page still under the pen.
+        if self.note().is_some() && self.live.as_ref().is_none_or(|l| l.0 < 0) {
+            self.end_travel();
+            self.camera.y += self.head() - head;
+            self.settle_view();
+        }
         self.ink_stale = true;
         self.dirty = true;
     }
@@ -3267,6 +3320,13 @@ impl App {
 
     pub fn tap(&mut self, h: Hit) {
         self.dirty = true;
+        // A palm lifting off a line or its tip while the pen is on the page
+        // asks for nothing, and never cuts the pen short.
+        let line = matches!(h, Hit::LiveStep(..) | Hit::LiveFix(..) | Hit::LiveTipGhost(..) | Hit::LiveTipCard(..) | Hit::PrintLine(..) | Hit::Line(..) | Hit::Word(..));
+        if line && self.live.as_ref().is_some_and(|l| l.0 >= 0) {
+            return;
+        }
+        self.settle();
         if self.pad.is_some() {
             return self.tap_pad(h);
         }
@@ -3408,6 +3468,7 @@ impl App {
                 let id = self.new_id();
                 let mut n = self.notes[i].tidy();
                 (n.id, n.edited, n.made, n.name) = (id, store::now(), store::now(), format!("{} copy", n.name));
+                n.demo = false;
                 n.items_mut().iter_mut().for_each(|i| i.heard = None);
                 // Recordings stay with the original.
                 n.clips.clear();
@@ -3532,6 +3593,7 @@ impl App {
                 if !ids.is_empty() {
                     n.record(Undo::Flip(ids));
                 }
+                self.selection = None;
                 self.ink_changed();
             }
             Hit::Undo => self.undo(),
@@ -3560,6 +3622,7 @@ impl App {
             }
             Hit::Question(q) if self.tool == Tool::Eraser && self.focus.is_none() => {
                 self.notes[i].unframe(q);
+                self.check_unread();
                 self.ink_changed();
             }
             Hit::Question(q) => self.look_at(if self.focus == Some(q) { None } else { Some(q) }),
@@ -3568,12 +3631,7 @@ impl App {
             }
             Hit::QuestionPanel(q) => self.open_question_panel(q),
             Hit::QuestionPanelClose => self.close_question_panel(),
-            Hit::QuestionPanelShow => {
-                if let Some(p) = &mut self.qpanel {
-                    p.shown = true;
-                    self.dirty = true;
-                }
-            }
+            Hit::QuestionPanelShow => self.show_corrected_step(),
             Hit::QuestionDone(q) => {
                 let done = !self.notes[i].completed(q);
                 if self.notes[i].set_completed(q, done) {
@@ -3678,6 +3736,9 @@ impl App {
             Hit::Panel => {
                 self.panel ^= true;
                 self.panel_y = 0.0;
+                if self.panel {
+                    self.close_question_panel();
+                }
             }
             Hit::GoPage(p) => self.go_page(p),
             Hit::AddPage => {
@@ -3763,12 +3824,14 @@ impl App {
                 self.delete_selected();
             }
             Hit::Copy => {
-                self.copy_selected();
-                self.say("Copied");
+                if self.copy_selected() {
+                    self.say("Copied");
+                }
             }
             Hit::Twin => {
-                self.copy_selected();
-                self.paste([28.0, 28.0], true);
+                if self.copy_selected() {
+                    self.paste([28.0, 28.0], true);
+                }
             }
             Hit::Tidy => {
                 if !self.tidy_selection() {
@@ -3802,17 +3865,22 @@ impl App {
         self.w < ROOMY
     }
 
-    pub fn new_note(&mut self) {
-        let id = self.new_id();
-        let prefs = &self.shelf.prefs;
-        let (template, tint) = (prefs.template, prefs.tint);
-        let start = if prefs.dated { store::date(store::now()) } else { "Untitled".into() };
+    /// `start`, with a number after it if another note has that name.
+    pub(crate) fn free_name(&self, start: &str) -> String {
         let mut n = 1;
-        let mut name = start.clone();
+        let mut name = start.to_string();
         while self.notes.iter().any(|o| o.name == name && o.trashed.is_none()) {
             n += 1;
             name = format!("{start} {n}");
         }
+        name
+    }
+
+    pub fn new_note(&mut self) {
+        let id = self.new_id();
+        let prefs = &self.shelf.prefs;
+        let (template, tint) = (prefs.template, prefs.tint);
+        let name = self.free_name(&if prefs.dated { store::date(store::now()) } else { "Untitled".into() });
         let mut note = Note::blank(id, &name, BLOCKS[id as usize % BLOCKS.len()]);
         if let Section::Folder(f) = self.section {
             note.folder = Some(f);
@@ -3859,7 +3927,41 @@ impl App {
         }
         self.names.borrow_mut().remove(&n.id);
         self.read.forget_note(n.id);
+        self.prune_note_caches(n.id);
         self.picked = Picked::default();
+    }
+
+    /// Drops every per-note cached value for `id` after the note is deleted.
+    fn prune_note_caches(&mut self, id: Id) {
+        self.read_cache.forget_note(id);
+        self.live_answers.retain(|(note, _), _| *note != id);
+        self.dismissed_tips.retain(|(note, _, _, _)| *note != id);
+        self.typeset_cache.retain(|(note, _, _), _| *note != id);
+        self.typeset_order.retain(|(note, _, _)| *note != id);
+        let mini_keys: Vec<(Id, usize)> = self
+            .minis
+            .keys()
+            .filter(|(note, _)| *note == id)
+            .copied()
+            .collect();
+        for key in mini_keys {
+            if let Some(old) = self.minis.remove(&key) {
+                self.minis_bytes = self.minis_bytes.saturating_sub(old.bytes());
+            }
+        }
+        self.mini_order.retain(|(note, _)| *note != id);
+        let ink_keys: Vec<(Id, usize)> = self
+            .ink_cache
+            .keys()
+            .filter(|(note, _)| *note == id)
+            .copied()
+            .collect();
+        for key in ink_keys {
+            if let Some(old) = self.ink_cache.remove(&key) {
+                self.ink_cache_bytes = self.ink_cache_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.ink_order.retain(|(note, _)| *note != id);
     }
 
     /// Destroys a batch of notes in one pass so shared assets and clips are
@@ -3908,6 +4010,7 @@ impl App {
                 }
                 self.names.borrow_mut().remove(&n.id);
                 self.read.forget_note(n.id);
+                self.prune_note_caches(n.id);
             } else {
                 failed = true;
                 survivors.push((idx, n));
@@ -4207,8 +4310,14 @@ impl App {
     pub(crate) fn type_into_at(&mut self, field: Field, text: String, caret: usize) {
         self.stop_typing(true);
         let caret = caret.min(text.chars().count());
+        let keys = match field {
+            Field::ExplainerEndpoint | Field::ExplainerModel | Field::ExplainerModelFilter | Field::ExplainerKey => Keys::Address,
+            // One line of the working: `x=2`, never `X=2`.
+            Field::ReadingCorrection => Keys::Literal,
+            _ => Keys::Text,
+        };
         self.typing = Some(Typing { field, text, caret });
-        self.asks.push(Ask::Keyboard(Keys::Text));
+        self.asks.push(Ask::Keyboard(keys));
         self.dirty = true;
     }
 
@@ -4362,6 +4471,7 @@ impl App {
         // Every page move renumbers the questions it touched. Close the
         // panels and hints pinned to a question number rather than leave
         // one showing the question that now holds that number.
+        self.close_question_panel();
         self.focus = None;
         self.faded = None;
         self.focus_fade = Ease::at(0.0);
@@ -4370,9 +4480,10 @@ impl App {
         self.live_tip = None;
         self.tip_shown = None;
         self.tip_drag = None;
-        self.wrong_span_cache.1.clear();
+        self.feedback_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
+        self.check_unread();
         self.ink_changed();
         // Pages that went away take their room with them.
         self.clamp();
@@ -4568,6 +4679,7 @@ impl App {
             self.selection = None;
             self.hint = None;
             self.word_hint = None;
+            self.close_question_panel();
             self.focus = None;
             self.hint_open = Ease::at(0.0);
             self.premise_pick = None;
@@ -4608,6 +4720,11 @@ impl App {
                 1 => self.say("Boxed 1 question"),
                 k => self.say(&format!("Boxed {k} questions")),
             }
+        }
+        // Out of view no frame comes to save these pages, and the next start
+        // deletes pictures no saved note names.
+        if self.left.is_some() {
+            self.save();
         }
         true
     }
@@ -4683,6 +4800,7 @@ impl App {
             self.read.remap(note, &before);
             retarget_jobs(&mut self.reader_queue, &mut self.reader_flight, note);
             if self.screen == Screen::Note(i) {
+                self.close_question_panel();
                 self.focus = None;
             }
         }
@@ -4696,22 +4814,46 @@ impl App {
         self.import_pdf();
     }
 
+    /// The ZIP is readable outside the app. This is an extra screen-lock
+    /// check, not encryption; never export stale files after a failed save.
+    pub(crate) fn backup_notes(&mut self) {
+        self.save();
+        if self.shelf_unsaved || self.notes.iter().any(|n| n.unsaved) {
+            self.say("Couldn't save the notes for backup. Try again.");
+            return;
+        }
+        self.asks.push(Ask::Backup);
+    }
+
     /// A backup is now unpacked.
     pub fn restored(&mut self) {
         let Some(dir) = self.store.clone() else { return };
         let from = dir.join("restore");
+        let had_pin = self.shelf.prefs.pin.is_some();
         match store::restore(&dir, &from, &mut self.shelf, &self.notes) {
-            Ok(v) => {
+            Ok(store::Restored { notes: v, shut, trashed }) => {
                 let n = v.len();
                 self.notes.extend(v);
                 self.shelf_changed();
                 self.save();
-                self.say(&match n {
-                    0 => "You already have everything in that backup".into(),
-                    1 => "Brought back 1 note".into(),
-                    n => format!("Brought back {n} notes"),
-                });
+                let count = |n: usize| if n == 1 { "1 note".into() } else { format!("{n} notes") };
+                let pin_note = !had_pin && self.shelf.prefs.pin.is_some();
+                let msg = match (n, shut, trashed) {
+                    (0, 0, 0) => "You already have everything in that backup".into(),
+                    (0, 0, 1) => "1 note in that backup is in Trash".into(),
+                    (0, 0, t) => format!("{t} notes in that backup are in Trash"),
+                    (0, s, _) => format!("{} in that backup won't open", count(s)),
+                    (n, 0, 0) => format!("Brought back {}", count(n)),
+                    (n, 0, t) => format!("Brought back {}. {t} more in Trash.", count(n)),
+                    (n, s, _) => format!("Brought back {}. {s} more won't open.", count(n)),
+                };
+                if pin_note && n > 0 {
+                    self.say(&format!("Brought back {n} notes. Use the backup's PIN."));
+                } else {
+                    self.say(&msg);
+                }
             }
+            Err(store::RestoreError::MissingPin) => self.say("Backup has locked notes but no PIN. Set a PIN and retry."),
             Err(store::RestoreError::NotBackup) => self.say("That isn't a SmartNotes backup"),
             Err(store::RestoreError::Copy(_)) => self.say("Couldn't bring back the backup. Is the tablet full?"),
         }
@@ -4754,11 +4896,14 @@ impl App {
 
     /// The shell stopped an active recording itself (for example when the
     /// Android activity went into `onStop`), finalizing the clip on disk.
+    /// Saved at once: out of view no frame comes, and the next start deletes
+    /// the sound of a clip no saved note names.
     pub fn recording_stopped(&mut self) {
         let Some((id, since)) = self.recording.take() else { return };
         if let (Screen::Note(i), Some(since)) = (self.screen, since) {
             self.notes[i].clips.push(Clip { id, seconds: (self.now - since).round() as u32 });
             self.touch(i);
+            self.save();
         }
         self.dirty = true;
     }
@@ -4818,10 +4963,11 @@ impl App {
         // is the same kind of mark, and needs the ink redrawn either way.
         // Undoing or redoing a reading correction changes what the checker
         // was told, so old verdicts must be dropped and read again.
-        let (mark, frame, corrections, touches_typing) = {
+        let (mark, frame, whole, corrections, touches_typing) = {
             let undo = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() });
             let mark = matches!(undo, Some(Undo::Completed(_) | Undo::Formatted(_)));
             let frame = match undo { Some(Undo::Frame(q)) => Some(*q), _ => None };
+            let whole = matches!(undo, Some(Undo::All(_)));
             let corrections = matches!(undo, Some(Undo::Corrections(_)));
             let touches_typing = match (&self.typing, undo) {
                 (Some(Typing { field: Field::Words(k, _), .. }), Some(u)) => match u {
@@ -4832,11 +4978,31 @@ impl App {
                 },
                 _ => false,
             };
-            (mark, frame, corrections, touches_typing)
+            (mark, frame, whole, corrections, touches_typing)
         };
+        let pages = self.note().and_then(|n| if forward { n.undone.last() } else { n.done.last() }).is_some_and(|u| matches!(u, Undo::All(_)));
+        let places = |app: &App| {
+            [app.shown_question_panel(), app.focus].map(|q| {
+                let (n, q) = (app.note()?, q?);
+                // Only a step that may move pages compares what a box holds:
+                // any other can change the writing of the same box.
+                Some((n.box_place(q)?, if pages { n.box_holds(q) } else { None }))
+            })
+        };
+        let before = places(self);
         let moved = self.note_mut().is_some_and(|n| if forward { n.redo() } else { n.undo() });
         if !moved {
             return;
+        }
+        // Undoing a page move or found questions renumbers the boxes. Let go
+        // of a number that now stands for another one.
+        let after = places(self);
+        if after[0] != before[0] {
+            self.close_question_panel();
+        }
+        if after[1] != before[1] && after[1].is_some() {
+            self.focus = None;
+            self.focus_fade.go(0.0, self.now, 0.2);
         }
         // An undo can take away or alter the item a text box is editing, so
         // the box is closed rather than left holding stale `was`/text state.
@@ -4868,9 +5034,29 @@ impl App {
             self.invalidate_reader(false);
             self.ink_changed();
         } else if let Some(q) = frame {
+            self.check_unread();
             self.question_ink_changed(q);
         } else {
+            if whole {
+                self.check_unread();
+            }
             self.ink_changed();
+        }
+    }
+
+    /// After boxes went, came back or changed their numbers: blank pages
+    /// without a box check their ink on their own again, and a question that
+    /// has no marks is read. The scheduler may have seen the same ink under
+    /// that number before, and would take it for old news.
+    fn check_unread(&mut self) {
+        let reader = self.reader_active();
+        let Screen::Note(i) = self.screen else { return };
+        let n = &mut self.notes[i];
+        if reader {
+            n.adopt_blank_pages();
+        }
+        for q in n.alive().filter(|q| !n.line_sigs.contains_key(q)) {
+            self.read.invalidate_question(n.id, q);
         }
     }
 
@@ -4892,6 +5078,8 @@ impl App {
         } else if self.typing.is_some() {
             self.stop_typing(false);
         } else if self.menu.take().is_some() || self.selection.take().is_some() || std::mem::take(&mut self.picked).active {
+        } else if self.qpanel.is_some() {
+            self.close_question_panel();
         } else if self.reading || self.panel {
             (self.reading, self.panel) = (false, false);
         } else if self.focus.is_some() {
@@ -6104,23 +6292,25 @@ impl App {
         (fb.message, fb.answer)
     }
 
-    /// Returns the cached `(wrong_text, wrong_span)` for one wrong live line,
-    /// computing it once per `(note_id, rev, states_rev)` so painting at 120 FPS
-    /// does not re-run symbolic repairs or answer solvers on every frame.
-    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
-        let n = self.notes.get(i)?;
+    /// Feedback for one checked line, computed once per `(note_id, rev,
+    /// states_rev)` so painting at 120 FPS does not re-run symbolic repairs
+    /// or answer solvers on every frame.
+    pub(crate) fn cached_feedback(&mut self, i: usize, q: usize, l: usize) -> &LiveFeedback {
+        let n = &self.notes[i];
         let stamp = (n.id, n.rev(), n.states_rev());
-        if self.wrong_span_cache.0 != stamp {
-            self.wrong_span_cache.0 = stamp;
-            self.wrong_span_cache.1.clear();
+        if self.feedback_cache.0 != stamp {
+            self.feedback_cache.0 = stamp;
+            self.feedback_cache.1.clear();
         }
-        if let Some(hit) = self.wrong_span_cache.1.get(&(q, l)) {
-            return hit.clone();
-        }
-        let fb = self.live_feedback(i, q, l);
-        let val = fb.wrong_text.zip(fb.wrong_span);
-        self.wrong_span_cache.1.insert((q, l), val.clone());
-        val
+        let fb = self.feedback_cache.1.remove(&(q, l));
+        let fb = fb.unwrap_or_else(|| self.live_feedback(i, q, l));
+        self.feedback_cache.1.entry((q, l)).or_insert(fb)
+    }
+
+    /// The `(wrong_text, wrong_span)` to highlight on one wrong live line.
+    pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
+        let fb = self.cached_feedback(i, q, l);
+        fb.wrong_text.clone().zip(fb.wrong_span)
     }
 
     /// Feedback for one live handwritten line, including source/ghost glyph
@@ -6676,6 +6866,11 @@ impl App {
                         crate::math::MatrixEvidence::Shape { actual, claimed } => {
                             format!("the result is {actual}, not {claimed}")
                         }
+                        crate::math::MatrixEvidence::Value { actual, claimed } => format!(
+                            "the value is {}, not {}",
+                            number(*actual),
+                            number(*claimed)
+                        ),
                     },
                     crate::math::IntegralEvidence::TwoVariableDifference {
                         at_x,
@@ -7075,7 +7270,8 @@ impl App {
                     crate::math::AlgebraicEvidence::Point { at, missing: false } => {
                         format!("{name} = {} does not solve the line above", at.written())
                     }
-                    crate::math::AlgebraicEvidence::Root { at } => format!("{} = {at} does not solve the line above", c.letter()),
+                    crate::math::AlgebraicEvidence::Root { at, missing: true } => format!("{} = {at} also solves the line above", c.letter()),
+                    crate::math::AlgebraicEvidence::Root { at, missing: false } => format!("{} = {at} does not solve the line above", c.letter()),
                 };
             }
             if c.is_identity() {
@@ -7329,7 +7525,7 @@ impl App {
                 let trig_claim = counterexample.trig_evidence().is_some();
                 let unit_claim = counterexample.unit_evidence().is_some();
                 let application_claim = counterexample.application_evidence().is_some();
-                let integral_claim = counterexample.integral_evidence().is_some();
+                let integral_claim = counterexample.integral_evidence().is_some() && counterexample.precalc_evidence().is_none();
                 let division_claim = counterexample.division_evidence().is_some();
                 let long_division_claim = counterexample.long_division_evidence().is_some();
                 let series_claim = counterexample.series_evidence().is_some();
@@ -7378,6 +7574,8 @@ impl App {
                             | crate::math::IntegralEvidence::TwoVariableDifference { .. }
                             | crate::math::IntegralEvidence::TwoVariableDomain { .. },
                         ) => "Not this two-variable claim",
+                        Some(crate::math::IntegralEvidence::Matrix(_)) => "Not this matrix claim",
+                        Some(crate::math::IntegralEvidence::Implicit(_)) => "Not right",
                         _ => "Not the integral",
                     };
                     format!("{prefix}: {}.", witness(counterexample))
@@ -7466,7 +7664,11 @@ impl App {
                     // One point where exactly one of the two lines holds.
                     format!("{} fits one line but not the other.", witness(counterexample))
                 } else {
-                    format!("Doesn't match for {}.", witness(counterexample))
+                    let prefix = match counterexample.algebraic() {
+                        Some(crate::math::AlgebraicEvidence::Point { .. } | crate::math::AlgebraicEvidence::Root { .. }) => "Different solutions",
+                        _ => "Not equal",
+                    };
+                    format!("{prefix}: {}.", witness(counterexample))
                 };
                 let identity = counterexample.is_identity() || trig_claim || unit_claim;
                 // A claim is judged on its own, so the checker's exact answer
@@ -7782,21 +7984,18 @@ impl App {
             _ => None,
         };
         if let Some(cached) = hit {
-            self.touch_typeset(key);
+            self.typeset_order.touch(&key);
             return cached;
         }
         let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
-        if self.typeset_cache.insert(key, (text, lay.clone())).is_some() {
-            self.touch_typeset(key);
-        } else {
-            self.typeset_order.push_back(key);
-            while self.typeset_cache.len() > MAX_TYPESET {
-                match self.typeset_order.pop_front() {
-                    Some(old) => {
-                        self.typeset_cache.remove(&old);
-                    }
-                    None => break,
+        self.typeset_cache.insert(key, (text, lay.clone()));
+        self.typeset_order.touch(&key);
+        while self.typeset_cache.len() > MAX_TYPESET {
+            match self.typeset_order.pop_oldest() {
+                Some(old) => {
+                    self.typeset_cache.remove(&old);
                 }
+                None => break,
             }
         }
         lay
@@ -7809,17 +8008,6 @@ impl App {
             && self.line_transcript(i, q, l).is_some_and(|text| {
                 self.typeset_cache.get(&(self.notes[i].id, q, l)).is_some_and(|(held, lay)| *held == text && lay.is_some())
             })
-    }
-
-    /// Mark one cache entry most recently used.
-    fn touch_typeset(&mut self, key: (Id, usize, usize)) {
-        if let Some(at) = self.typeset_order.iter().position(|k| *k == key) {
-            if let Some(k) = self.typeset_order.remove(at) {
-                self.typeset_order.push_back(k);
-            }
-        } else {
-            self.typeset_order.push_back(key);
-        }
     }
 
     /// Whether any line of a question can be shown typeset.
@@ -8665,6 +8853,22 @@ impl App {
         self.camera.y = self.clamped_y(self.camera.y, z);
     }
 
+    /// Fits the view to the room there is now, framing a question zoomed to
+    /// again.
+    fn settle_view(&mut self) {
+        match self.focus {
+            Some(q) => self.look_at(Some(q)),
+            None => self.clamp(),
+        }
+    }
+
+    /// A view on its way somewhere is there at once.
+    fn end_travel(&mut self) {
+        if let Some((_, to, _)) = self.travel.take() {
+            self.camera = to;
+        }
+    }
+
     pub(crate) fn go_page(&mut self, p: usize) {
         self.live_ribbon = None;
         let still = self.shelf.prefs.still;
@@ -8742,6 +8946,7 @@ impl App {
 
     pub fn replay(&mut self) {
         let Screen::Note(i) = self.screen else { return };
+        let i = if demo::untouched(&self.notes[i]) { i } else { self.sample() };
         demo::reset(&mut self.notes[i]);
         self.touch(i);
         self.open(i);
