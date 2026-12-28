@@ -11312,6 +11312,29 @@ fn sign_charts_with_an_ambiguous_second_premise_stay_grey() {
 }
 
 #[test]
+fn sign_charts_refuse_intervening_compound_or_unsupported_relations() {
+    let premise = "x^2 - 1 > 0";
+    let first = "signs: (-inf,-1) +, (-1,1) -, (1,inf) +";
+    let second = "signs: (-inf,-1) -, (-1,1) +, (1,inf) -";
+    // A chain or disjunction is an exact solution-line shape but not a
+    // single stated rational inequality. If another chart follows it,
+    // the second chart may belong to a different problem.
+    for intervening in ["-1 < x < 1", "x < -1 or x > 1", "sin(x) > 0"] {
+        let lines = [premise, first, intervening, second];
+        let scope = sign_scope(&lines);
+        assert!(scope.check(second).is_err(), "{intervening}");
+        let typed = crate::words::checks(&lines.join("\n"));
+        assert!(matches!(typed[3], Some(crate::check::LineState::Unsupported(_))), "{intervening}");
+    }
+
+    // A compound solution after the only chart is still judged exactly.
+    let chain = ["x^2 - 1 < 0", first, "-1 < x < 1"];
+    assert!(matches!(sign_scope(&chain).check(chain[2]), Ok(MethodCheck::Right)));
+    let union = [premise, first, "x < -1 or x > 1"];
+    assert!(matches!(sign_scope(&union).check(union[2]), Ok(MethodCheck::Right)));
+}
+
+#[test]
 fn rational_function_claims_are_exact() {
     // (x^2 - 1)/(x - 1): hole at (1, 2), no pole, domain excludes 1.
     let hole_box = ["given f(x) = (x^2 - 1)/(x - 1)"];

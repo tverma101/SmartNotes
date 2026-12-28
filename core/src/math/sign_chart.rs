@@ -431,6 +431,20 @@ impl SignChartScope {
                 }
                 continue;
             }
+            // A compound inequality/solution (or an unreadable inequality
+            // shape) can also be the start of another problem. These are not
+            // a single stated rational inequality, so remember their presence
+            // without suppressing an otherwise valid last solution line.
+            if seen_chart && !different_after_chart
+                && (relation_ops(line).iter().any(|(_, _, op)| {
+                    matches!(op, Op::Lt | Op::Le | Op::Gt | Op::Ge)
+                }) || matches!(
+                    parse_relation_line(line.trim()),
+                    Ok(super::relation::LineSet::Inequality(_))
+                ))
+            {
+                different_after_chart = true;
+            }
             if let Some(function) = parse_given_function(line) {
                 scope.function_lines.push(i);
                 match &scope.function {
