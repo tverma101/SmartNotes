@@ -252,7 +252,7 @@ fn seed_progress(a: &mut App) {
     let mut events = Vec::new();
     let mut add = |topic: Concept, days_ago: u64, right: bool, first: bool, help: bool| {
         key += 1;
-        events.push(Event { time: now - days_ago * 86400, topic, right, first_try: first, help, key, step: key });
+        events.push(Event { time: now - days_ago * 86400, topic, right, first_try: first, help, key, step: key, note: 0, question: 0, place: 0, finger: 0 });
     };
     for _ in 0..4 {
         add(Concept::Derivatives, 2, false, false, false);

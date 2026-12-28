@@ -7,7 +7,10 @@
 //! relative to the line's own corner, so moving the ink, making room,
 //! copying a page or editing the lines around it keeps the correction
 //! on its line, while adding, erasing or splitting one of its strokes
-//! leaves the key behind and the reader reads the line afresh. A
+//! leaves the key behind and the reader reads the line afresh. Moving
+//! ink rounds its points, which can change the hash, so the open note
+//! also keeps the ink behind each key and knows a line by comparing the
+//! two; a saved record carries the hash of the ink saved with it. A
 //! position is kept beside the key only to tell apart two lines written
 //! stroke for stroke alike: it never decides on its own.
 //!
@@ -19,7 +22,7 @@
 use crate::draw::Rect;
 use crate::model::{Body, Item, Note, Point};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -41,7 +44,8 @@ fn quant(v: f32) -> u64 {
 /// What the writer says one line of ink says.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Correction {
-    /// The strokes themselves, relative to the line's corner.
+    /// The strokes themselves, relative to the line's corner, as they
+    /// were when the note was opened or the line first typed.
     pub key: u64,
     /// Where the line stood when the statement was made. Only tells
     /// apart lines whose strokes match exactly.
@@ -59,19 +63,18 @@ impl Correction {
     }
 }
 
+/// The top-left corner of these strokes.
+fn corner(strokes: &[&[Point]]) -> (f32, f32) {
+    strokes.iter().copied().flatten().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)))
+}
+
 /// The key of one line of ink: every stroke's points and widths,
-/// relative to the line's top-left corner and in stroke order. The
-/// same ink anywhere on the page has the same key; one point moved by
-/// more than a sixteenth of a point, a stroke added or gone, or the
-/// strokes split into two lines, has another.
+/// relative to the line's top-left corner and in stroke order. One point
+/// moved by more than a sixteenth of a point, a stroke added or gone, or
+/// the strokes split into two lines, has another. The same ink moved has
+/// the same key unless a point rounded the other way (see [`same_ink`]).
 pub fn line_key(strokes: &[&[Point]]) -> u64 {
-    let (mut ox, mut oy) = (f32::MAX, f32::MAX);
-    for stroke in strokes {
-        for p in *stroke {
-            ox = ox.min(p.x);
-            oy = oy.min(p.y);
-        }
-    }
+    let (ox, oy) = corner(strokes);
     if !ox.is_finite() {
         return 0;
     }
@@ -88,6 +91,19 @@ pub fn line_key(strokes: &[&[Point]]) -> u64 {
     h
 }
 
+/// Whether two lines are the same strokes in two places: no point or
+/// width differs by more than the sixteenth of a point a key counts in.
+fn same_ink(a: &[&[Point]], b: &[&[Point]]) -> bool {
+    let ((ax, ay), (bx, by)) = (corner(a), corner(b));
+    let near = |p: &Point, q: &Point| {
+        [(p.x - ax) - (q.x - bx), (p.y - ay) - (q.y - by), p.r - q.r].iter().all(|d| d.abs() <= 1.0 / 16.0)
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(s, t)| s.len() == t.len() && s.iter().zip(*t).all(|(p, q)| near(p, q)))
+}
+
+/// The ink behind each correction's key, kept while the note is open.
+pub type KnownInk = HashMap<u64, Vec<Vec<Point>>>;
+
 fn ink_points(item: &Item) -> &[Point] {
     match &item.body {
         Body::Ink { points, .. } => points,
@@ -95,10 +111,43 @@ fn ink_points(item: &Item) -> &[Point] {
     }
 }
 
-/// The key of the line made of these items, in the order given.
+fn strokes_of<'a>(note: &'a Note, ids: &[usize]) -> Vec<&'a [Point]> {
+    ids.iter().filter_map(|&k| note.items().get(k)).map(ink_points).filter(|p| !p.is_empty()).collect()
+}
+
+/// The key of the line made of these items, in the order given: the key a
+/// correction already knows this ink by, else the ink's own.
 pub fn key_of_items(note: &Note, ids: &[usize]) -> u64 {
-    let strokes: Vec<&[Point]> = ids.iter().filter_map(|&k| note.items().get(k)).map(ink_points).filter(|p| !p.is_empty()).collect();
-    line_key(&strokes)
+    let strokes = strokes_of(note, ids);
+    let key = line_key(&strokes);
+    if note.known_ink.contains_key(&key) {
+        return key;
+    }
+    let known = |ink: &Vec<Vec<Point>>| same_ink(&ink.iter().map(Vec::as_slice).collect::<Vec<_>>(), &strokes);
+    let keys: Vec<u64> = note.known_ink.iter().filter(|(_, ink)| known(ink)).map(|(&k, _)| k).collect();
+    match keys.iter().copied().min() {
+        // Known by several, it is any of them only if they all say the same.
+        Some(first) if keys.iter().all(|&k| says_the_same(note, first, k)) => first,
+        _ => key,
+    }
+}
+
+/// Whether going by one key would mix up nothing said under these two.
+fn says_the_same(note: &Note, a: u64, b: u64) -> bool {
+    let said = |key: u64| note.corrections.iter().filter(move |c| c.key == key).map(|c| &c.text);
+    a == b || said(a).all(|x| said(b).all(|y| x == y))
+}
+
+/// The items of each handwritten line of question `q`, top to bottom.
+fn line_items(note: &Note, q: usize) -> Vec<Vec<usize>> {
+    let rows = note.rows(q);
+    rows.groups.iter().map(|g| g.strokes.iter().map(|&k| rows.ids[k]).collect()).collect()
+}
+
+/// Every handwritten line of question `q`, as (key, anchor).
+fn keyed_lines(note: &Note, q: usize) -> Vec<(u64, [f32; 2])> {
+    let keys = line_items(note, q).into_iter().map(|ids| key_of_items(note, &ids));
+    keys.zip(&note.rows(q).groups).map(|(key, g)| (key, [g.left, g.top])).collect()
 }
 
 impl Note {
@@ -139,6 +188,14 @@ impl Note {
             .into_iter()
             .map(|index| index.map(|i| self.corrections[i].text.clone()))
             .collect()
+    }
+
+    /// What the writer says each line of question `q` says, in order.
+    pub fn stated(&self, q: usize) -> Vec<Option<String>> {
+        if self.corrections.is_empty() {
+            return vec![None; self.rows(q).groups.len()];
+        }
+        self.resolve_corrections(&keyed_lines(self, q))
     }
 
     fn resolve_correction_indices(&self, lines: &[(u64, [f32; 2])]) -> Vec<Option<usize>> {
@@ -220,18 +277,71 @@ impl Note {
 /// The keys of every line of writing in this note's questions, freeform
 /// pages included.
 pub fn live_keys(note: &Note) -> HashSet<u64> {
-    let mut keys = HashSet::new();
-    for q in note.alive() {
-        let rows = note.rows(q);
-        for g in &rows.groups {
-            let ids: Vec<usize> = g.strokes.iter().map(|&k| rows.ids[k]).collect();
-            let key = key_of_items(note, &ids);
-            if key != 0 {
-                keys.insert(key);
+    note.alive().flat_map(|q| keyed_lines(note, q)).map(|(key, _)| key).filter(|&key| key != 0).collect()
+}
+
+/// Remembers the ink behind every correction, so its lines are known
+/// wherever they move. Called when a note is opened from its file and
+/// when a line is typed over. Copies of one line may have been saved
+/// under two keys; here they go by one again, unless each says its own.
+pub(crate) fn know_ink(note: &mut Note) {
+    if note.corrections.is_empty() {
+        return;
+    }
+    for q in note.alive().collect::<Vec<_>>() {
+        for ids in line_items(note, q) {
+            let strokes = strokes_of(note, &ids);
+            let (own, known) = (line_key(&strokes), key_of_items(note, &ids));
+            let key = if says_the_same(note, own, known) { known } else { own };
+            let ink = strokes.iter().map(|s| s.to_vec()).collect();
+            note.corrections.iter_mut().filter(|c| c.key == own).for_each(|c| c.key = key);
+            if note.corrections.iter().any(|c| c.key == key) {
+                note.known_ink.entry(key).or_insert(ink);
             }
         }
     }
-    keys
+    let mut kept: Vec<Correction> = Vec::new();
+    for c in std::mem::take(&mut note.corrections) {
+        if !kept.contains(&c) {
+            kept.push(c);
+        }
+    }
+    note.corrections = kept;
+}
+
+/// The statements to save: those whose ink is still on this note, each
+/// under the key its line has where it stands now, since that is the ink
+/// the file holds. The live note keeps the rest for undo.
+pub(crate) fn to_save(note: &Note) -> Vec<Correction> {
+    if note.corrections.is_empty() {
+        return Vec::new();
+    }
+    // Every line as (the correction it shows, its key here, its own key, anchor).
+    let mut lines: Vec<(Option<usize>, u64, u64, [f32; 2])> = Vec::new();
+    for q in note.alive() {
+        let keyed = keyed_lines(note, q);
+        let shows = note.resolve_correction_indices(&keyed);
+        for ((ids, (key, anchor)), index) in line_items(note, q).iter().zip(keyed).zip(shows) {
+            lines.push((index, key, line_key(&strokes_of(note, ids)), anchor));
+        }
+    }
+    let mut out: Vec<Correction> = Vec::new();
+    for (i, c) in note.corrections.iter().enumerate() {
+        let mut own: Vec<u64> = lines.iter().filter(|l| l.0 == Some(i)).map(|l| l.2).collect();
+        if own.is_empty() {
+            // No line shows it, but its ink is here: a tie between two
+            // lines written alike, or a line another statement took.
+            let far = |a: [f32; 2]| (c.anchor[0] - a[0]).hypot(c.anchor[1] - a[1]);
+            own.extend(lines.iter().filter(|l| l.1 == c.key).min_by(|a, b| far(a.3).total_cmp(&far(b.3))).map(|l| l.2));
+        }
+        for key in own {
+            let saved = Correction { key, ..c.clone() };
+            if !out.contains(&saved) {
+                out.push(saved);
+            }
+        }
+    }
+    out
 }
 
 /// Drops statements whose ink is no longer on the note. Kept on the
@@ -287,6 +397,11 @@ use crate::app::{App, Field, Screen};
 use crate::model::Undo;
 use crate::reader::{Outcome, Read, TextFormat};
 
+/// A line as the writer typed it: nothing about it is in doubt.
+pub(crate) fn typed(text: &str) -> Read {
+    Read::sure(text).with_min_prob(1.0)
+}
+
 /// The line being corrected, as it stands now. The key says which ink;
 /// the rest only say where to check it.
 #[derive(Clone, Debug, PartialEq)]
@@ -315,14 +430,8 @@ impl App {
     /// Every line of question `q`, as (key, anchor, bounds).
     fn question_keys(&self, i: usize, q: usize) -> Vec<(u64, [f32; 2], Rect)> {
         let note = &self.notes[i];
-        let rows = note.rows(q);
-        rows.groups
-            .iter()
-            .map(|g| {
-                let ids: Vec<usize> = g.strokes.iter().map(|&k| rows.ids[k]).collect();
-                (key_of_items(note, &ids), [g.left, g.top], Rect { x: g.left, y: g.top, w: g.right - g.left, h: g.bottom - g.top })
-            })
-            .collect()
+        let bounds = |g: &crate::lines::Group| Rect { x: g.left, y: g.top, w: g.right - g.left, h: g.bottom - g.top };
+        keyed_lines(note, q).into_iter().zip(&note.rows(q).groups).map(|((key, anchor), g)| (key, anchor, bounds(g))).collect()
     }
 
     /// The line a live card is about, ready to be corrected.
@@ -365,8 +474,7 @@ impl App {
     /// is one, else the reader's confident reading.
     fn line_said(&self, i: usize, target: &ReadingTarget) -> (String, Option<usize>) {
         let note = &self.notes[i];
-        let keys: Vec<(u64, [f32; 2])> = self.question_keys(i, target.q).into_iter().map(|(k, a, _)| (k, a)).collect();
-        if let Some(&Some(index)) = note.resolve_correction_indices(&keys).get(target.line) {
+        if let Some(&Some(index)) = note.resolve_correction_indices(&keyed_lines(note, target.q)).get(target.line) {
             return (note.corrections[index].text.clone(), Some(index));
         }
         let text = note.line_texts.get(&target.q).and_then(|t| t.get(target.line)).cloned().unwrap_or_default();
@@ -399,52 +507,40 @@ impl App {
         if said.is_empty() && assigned.is_none() || !said.is_empty() && said == now.trim() {
             return;
         }
-        let old_texts = self.notes[i].line_texts.get(&target.q).cloned().unwrap_or_default();
         let before = self.notes[i].corrections.clone();
         self.notes[i].set_correction(assigned, target.key, target.anchor, said);
         if self.notes[i].corrections == before {
             return;
         }
         self.notes[i].record(Undo::Corrections(before));
+        know_ink(&mut self.notes[i]);
         self.touch(i);
-        // The statement is judged on the spot, and the question is read
-        // again too, so a reply still on its way cannot take it back.
-        self.recheck(i, target.q, &old_texts, if assigned.is_some() && said.is_empty() { Some(target.line) } else { None });
+        // The statement is judged on the spot.
+        self.recheck(i, target.q, if said.is_empty() { Some(target.line) } else { None });
         self.dirty = true;
     }
 
     /// Checks question `q` again on this thread, from the statements and
-    /// the readings already trusted. `skip` is a line whose statement was
-    /// just taken back: it waits for the reader again.
-    fn recheck(&mut self, i: usize, q: usize, old_texts: &[String], skip: Option<usize>) {
+    /// what the reader last said, as sure of each line as it was then.
+    /// `skip` is a line whose statement was just taken back. That line, and
+    /// any other with nothing said about it, waits for the reader again.
+    fn recheck(&mut self, i: usize, q: usize, skip: Option<usize>) {
         if !self.correctable(i, q) {
             return;
         }
         let note = &self.notes[i];
-        let keys: Vec<(u64, [f32; 2])> = self.question_keys(i, q).into_iter().map(|(k, a, _)| (k, a)).collect();
-        let resolved = note.resolve_corrections(&keys);
-        let reads: Vec<Read> = resolved
+        let stamp = crate::read::stamp(note, q);
+        let heard = self.heard.get(&(note.id, q)).filter(|h| h.stamp == stamp && note.line_texts.get(&q) == Some(&h.texts));
+        let reads: Vec<Read> = note
+            .stated(q)
             .iter()
             .enumerate()
             .map(|(l, said)| match said {
-                Some(t) => Read::sure(t.clone()).with_min_prob(1.0),
-                None => match old_texts.get(l).filter(|t| !t.trim().is_empty() && skip != Some(l)) {
-                    Some(t) => Read::sure(t.clone()).with_min_prob(1.0),
-                    None => Read::unsure(),
-                },
+                Some(text) => typed(text),
+                None => heard.filter(|_| skip != Some(l)).and_then(|h| h.reads.get(l)).cloned().unwrap_or_else(Read::unsure),
             })
             .collect();
-        let Outcome { states, texts, mut answers } = self.outcome_from(i, q, &reads);
-        // Only typed statements carry fresh certainty. For other lines,
-        // keep the answer that was checked with the reader's alternatives.
-        let prior = self.live_answers.get(&(note.id, q)).filter(|(texts, _)| texts == old_texts);
-        for (l, answer) in answers.iter_mut().enumerate() {
-            if resolved[l].is_none() {
-                *answer = prior
-                    .filter(|_| skip != Some(l) && texts[l] == old_texts.get(l).map_or("", String::as_str))
-                    .and_then(|(_, answers)| answers.get(l).cloned().flatten());
-            }
-        }
+        let Outcome { states, texts, answers, reads } = self.outcome_from(i, q, &reads);
         if self.notes[i].lines(q).len() != states.len() {
             return;
         }
@@ -452,60 +548,27 @@ impl App {
         let note = &mut self.notes[i];
         note.line_sigs.insert(q, sig);
         note.set_line_states(q, states);
-        self.live_answers.insert((note.id, q), (texts.clone(), answers));
-        note.line_texts.insert(q, texts);
-        self.live_tip = None;
-        self.ink_stale = true;
+        if reads.iter().any(|read| read.text.is_none()) {
+            self.read.invalidate_question(note.id, q);
+            self.read.ink_changed(Some(note), self.now);
+        }
+        self.hear(i, q, texts, answers, reads);
+        self.verdicts_changed(i, q);
     }
 
     fn outcome_from(&self, i: usize, q: usize, reads: &[Read]) -> Outcome {
         let note = &self.notes[i];
         let freeform = note.questions.get(q).is_some_and(|x| x.auto);
         let premise = if freeform { None } else { note.premise_text(q).map(str::to_owned) };
-        let blocks = freeform.then(|| crate::lines::freeform_blocks(&note.rows(q).groups));
+        let blocks = freeform.then(|| crate::reader::layout(note, q));
         crate::reader::outcome_with_options_and_blocks_cached(
             reads,
             TextFormat::Exact,
             &mut crate::check::CheckCache::new(),
             premise.as_deref(),
             freeform,
-            blocks.as_deref(),
+            blocks.as_ref(),
         )
-    }
-
-    /// A reply made from reads taken before a statement was given says the
-    /// old reading again. When it disagrees with a statement on its lines,
-    /// check it again here from the texts it did trust, with the statement
-    /// at full certainty.
-    pub(crate) fn corrected_outcome(&self, note_id: crate::model::Id, q: usize, outcome: Outcome) -> Outcome {
-        let Some(i) = self.open_note() else { return outcome };
-        if self.notes[i].id != note_id || self.notes[i].corrections.is_empty() || !self.correctable(i, q) {
-            return outcome;
-        }
-        let keys: Vec<(u64, [f32; 2])> = self.question_keys(i, q).into_iter().map(|(k, a, _)| (k, a)).collect();
-        let said: Vec<(usize, String)> =
-            self.notes[i].resolve_corrections(&keys).into_iter().enumerate().filter_map(|(l, t)| t.map(|t| (l, t))).collect();
-        if said.is_empty() || said.iter().all(|(l, text)| outcome.texts.get(*l).is_some_and(|t| t.trim() == text.trim())) {
-            return outcome;
-        }
-        let reads: Vec<Read> = (0..keys.len())
-            .map(|l| match said.iter().find(|(x, _)| *x == l) {
-                Some((_, text)) => Read::sure(text.clone()).with_min_prob(1.0),
-                None => match outcome.texts.get(l).filter(|t| !t.trim().is_empty()) {
-                    Some(text) => Read::sure(text.clone()).with_min_prob(1.0),
-                    None => Read::unsure(),
-                },
-            })
-            .collect();
-        let mut corrected = self.outcome_from(i, q, &reads);
-        for (l, answer) in corrected.answers.iter_mut().enumerate() {
-            if !said.iter().any(|(line, _)| *line == l) {
-                *answer = outcome.texts.get(l)
-                    .filter(|text| *text == &corrected.texts[l])
-                    .and_then(|_| outcome.answers.get(l).cloned().flatten());
-            }
-        }
-        corrected
     }
 }
 
@@ -545,6 +608,72 @@ mod tests {
         swapped.swap(0, 1);
         let srefs: Vec<&[Point]> = swapped.iter().map(Vec::as_slice).collect();
         assert_ne!(line_key(&srefs), key, "stroke order is part of the ink");
+    }
+
+    #[test]
+    fn rounding_a_move_leaves_the_same_ink_and_a_nudge_does_not() {
+        let line = [vec![pt(10.1, 20.3), pt(30.7, 24.9)], vec![pt(60.2, 21.6)]];
+        let refs = |l: &[Vec<Point>]| -> bool {
+            let (a, b): (Vec<&[Point]>, Vec<&[Point]>) = (line.iter().map(Vec::as_slice).collect(), l.iter().map(Vec::as_slice).collect());
+            same_ink(&a, &b)
+        };
+        let moved = |dy: f32| line.clone().map(|s| s.iter().map(|p| pt(p.x, p.y + dy)).collect());
+        assert!(refs(&moved(15_280.0)), "ten pages down");
+        let mut nudged = moved(0.0);
+        nudged[1][0].y += 0.1;
+        assert!(!refs(&nudged), "a moved point is new ink");
+        assert!(!refs(&line[..1]), "a missing stroke is new ink");
+        let joined = vec![line.concat()];
+        assert!(!refs(&joined), "joined strokes are new ink");
+    }
+
+    #[test]
+    fn two_copies_said_differently_keep_what_each_says() {
+        use crate::model::{Item, Question, STRIDE};
+        // A line and its copy a page down, whose points rounded otherwise.
+        // Both were typed over, then a page was put in front: the place the
+        // first remembers is gone and the place the second remembers is
+        // where the first now stands.
+        let mut split = 0;
+        for seed in 0..12u32 {
+            let mut note = Note::blank(1, "copies", crate::theme::INK);
+            for page in [1.0, 2.0] {
+                let top = 100.0 + page * STRIDE;
+                note.questions.push(Question { frame: Rect { x: 20.0, y: top - 80.0, w: 700.0, h: 500.0 }, alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
+                for (_, strokes) in crate::hand::write("x=4", 40.37, 120.0 + seed as f32 * 7.123, 48.0, seed) {
+                    for mut points in strokes.into_iter().filter(|p| !p.is_empty()) {
+                        points.iter_mut().for_each(|p| p.y += page * STRIDE);
+                        let mut item = Item::ink(points, crate::model::Nib::Ball, crate::theme::INK);
+                        item.question = Some(page as usize - 1);
+                        note.items_mut().push(item);
+                    }
+                }
+            }
+            let lines: Vec<_> = (0..2).map(|q| keyed_lines(&note, q)[0]).collect();
+            if lines[0].0 == lines[1].0 {
+                continue;
+            }
+            split += 1;
+            for (text, (key, [x, y])) in ["x=4", "x=9"].into_iter().zip(lines) {
+                note.corrections.push(Correction { key, anchor: [x, y - STRIDE], text: text.into() });
+            }
+            know_ink(&mut note);
+            assert_eq!([note.stated(0), note.stated(1)], [[Some("x=4".into())], [Some("x=9".into())]], "seed {seed}");
+            // Said the same, they open under one key.
+            note.corrections[1].text = "x=4".into();
+            note.known_ink.clear();
+            know_ink(&mut note);
+            assert_eq!(note.corrections[0].key, note.corrections[1].key, "seed {seed}");
+        }
+        assert!(split > 0, "some copy rounds the other way");
+    }
+
+    #[test]
+    fn a_saved_key_still_finds_its_ink() {
+        // Files already hold these hashes: another way of counting would
+        // orphan every correction in them.
+        let key = line_key(&[&[pt(10.0, 20.0), pt(30.0, 24.0), pt(52.0, 20.0)], &[pt(60.0, 21.0), pt(80.0, 25.0)]]);
+        assert_eq!(key, 3_884_800_225_318_362_286);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::math::{
 };
 use crate::model::Body;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::{fs, io};
 
@@ -44,6 +44,35 @@ pub struct Event {
     /// Note (hashed), question and line place: attempts at one step share
     /// this even when the line was rewritten between them.
     pub step: u64,
+    /// The parts `key` and `step` were built from, kept so a restored note
+    /// can move the event to its new note number. Zero in old files.
+    #[serde(default)]
+    pub note: u64,
+    #[serde(default)]
+    pub question: u64,
+    #[serde(default)]
+    pub place: u64,
+    #[serde(default)]
+    pub finger: u64,
+}
+
+impl Event {
+    #[allow(clippy::too_many_arguments)]
+    fn new(time: u64, topic: Concept, right: bool, first_try: bool, help: bool, note: u64, question: u64, place: u64, finger: u64) -> Self {
+        Event {
+            time,
+            topic,
+            right,
+            first_try,
+            help,
+            key: event_key(note, question, finger, right),
+            step: step_key(note, question, place),
+            note,
+            question,
+            place,
+            finger,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,10 +97,19 @@ pub struct TopicSummary {
 
 impl History {
     /// Adds the events of `other` not already here, and says how many.
+    /// One event per step and verdict is kept, as when recording.
     pub fn absorb(&mut self, other: History) -> usize {
-        let known: HashSet<u64> = self.events.iter().map(|e| e.key).collect();
+        let mut keys: HashSet<u64> = self.events.iter().map(|e| e.key).collect();
+        let mut steps: HashSet<(u64, bool)> = self.events.iter().map(|e| (e.step, e.right)).collect();
         let before = self.events.len();
-        self.events.extend(other.events.into_iter().filter(|e| !known.contains(&e.key)));
+        for e in other.events {
+            if keys.contains(&e.key) || steps.contains(&(e.step, e.right)) {
+                continue;
+            }
+            keys.insert(e.key);
+            steps.insert((e.step, e.right));
+            self.events.push(e);
+        }
         let added = self.events.len() - before;
         if added > 0 {
             self.events.sort_by_key(|e| (e.time, e.key));
@@ -255,11 +293,25 @@ pub fn save(dir: &Path, history: &mut History) -> io::Result<()> {
 /// Merges the history in `from` into the one in `dir`, without duplicates,
 /// and writes the result to `dir`. Returns how many events were new.
 pub fn merge(dir: &Path, from: &Path) -> io::Result<usize> {
+    merge_remapped(dir, from, &HashMap::new())
+}
+
+/// Like [`merge`], but moves events from a backup note's hashed number to
+/// the local note number it was restored as.
+pub fn merge_remapped(dir: &Path, from: &Path, remap: &HashMap<u64, u64>) -> io::Result<usize> {
     let mut here = load_from(dir);
     if here.held {
         return Err(io::Error::other("progress history not readable; not overwritten"));
     }
-    let added = here.absorb(load_from(from));
+    let mut incoming = load_from(from);
+    for e in &mut incoming.events {
+        if let Some(&note) = remap.get(&e.note) {
+            e.note = note;
+            e.key = event_key(note, e.question, e.finger, e.right);
+            e.step = step_key(note, e.question, e.place);
+        }
+    }
+    let added = here.absorb(incoming);
     save_to(dir, &here)?;
     Ok(added)
 }
@@ -651,15 +703,7 @@ impl App {
         }
         let help = self.progress_help.remove(&step);
         let first_try = right && !seen_before;
-        self.progress.events.push(Event {
-            time: crate::store::now(),
-            topic,
-            right,
-            first_try,
-            help,
-            key,
-            step,
-        });
+        self.progress.events.push(Event::new(crate::store::now(), topic, right, first_try, help, note, question, place, finger));
         bound(&mut self.progress.events);
         self.progress_dirty = true;
         self.save_at = Some(self.now + 0.8);
@@ -749,7 +793,16 @@ impl App {
         self.progress_attempts.clear();
         self.progress_help.clear();
         self.progress_dirty = true;
-        self.save_at = Some(self.now + 0.8);
+        if let Some(dir) = self.store.clone() {
+            if self.progress.held || crate::progress::save(&dir, &mut self.progress).is_err() {
+                self.save_at = Some(self.now + 10.0);
+                self.say("Couldn't clear the progress history");
+                return;
+            }
+            self.progress_dirty = false;
+            crate::store::sync_dir(&dir);
+        }
+        self.save_at = None;
         self.say("Progress history cleared");
     }
 }
@@ -769,7 +822,7 @@ mod tests {
     use crate::math::Counterexample;
 
     fn ev(topic: Concept, time: u64, right: bool, first_try: bool, help: bool, key: u64) -> Event {
-        Event { time, topic, right, first_try, help, key, step: key }
+        Event { time, topic, right, first_try, help, key, step: key, note: 0, question: 0, place: 0, finger: 0 }
     }
 
     #[test]
@@ -909,6 +962,69 @@ mod tests {
         assert_eq!(fs::read(dir.join("progress.unreadable")).unwrap(), b"not json");
         assert_eq!(fs::read(dir.join("progress-2.unreadable")).unwrap(), b"also not json");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absorb_keeps_one_event_per_step_and_verdict() {
+        let mut here = History { events: vec![ev(Concept::Limits, 10, true, true, false, 1)], ..History::default() };
+        let mut again = ev(Concept::Limits, 20, true, true, false, 2);
+        again.step = 1;
+        let other = History { events: vec![again.clone()], ..History::default() };
+        assert_eq!(here.absorb(other), 0, "same step and verdict under another fingerprint");
+        again.right = false;
+        assert_eq!(here.absorb(History { events: vec![again], ..History::default() }), 1, "a changed verdict is a new event");
+    }
+
+    #[test]
+    fn merge_remapped_moves_events_to_the_restored_note() {
+        let dir = std::env::temp_dir().join(format!("smartnotes-progress-remap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let from = dir.join("backup");
+        fs::create_dir_all(&from).unwrap();
+        let old_note = note_key(41);
+        let new_note = note_key(93);
+        let (question, place, finger) = (2u64, 1u64, hash_text("x=2"));
+        let mut backup = History {
+            events: vec![Event::new(10, Concept::LinearEquations, true, true, false, old_note, question, place, finger)],
+            ..History::default()
+        };
+        save(&from, &mut backup).unwrap();
+        let mut remap = HashMap::new();
+        remap.insert(old_note, new_note);
+        assert_eq!(merge_remapped(&dir, &from, &remap).unwrap(), 1);
+        let want = Event::new(10, Concept::LinearEquations, true, true, false, new_note, question, place, finger);
+        assert_eq!(load(&dir).events, vec![want.clone()]);
+        assert_eq!(merge_remapped(&dir, &from, &remap).unwrap(), 0, "restoring again adds nothing");
+        let recheck = Event::new(20, Concept::LinearEquations, true, true, false, new_note, question, place, finger);
+        let mut after = load(&dir);
+        assert_eq!(after.absorb(History { events: vec![recheck], ..History::default() }), 0, "a later check of the restored note is not counted twice");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handwritten_checks_count_once_and_keep_help_and_first_try() {
+        let mut app = App::new(800.0, 600.0, 1.0);
+        app.new_note();
+        let i = app.notes.len() - 1;
+        let wrong = LineState::Wrong { counterexample: Counterexample::x(crate::math::Rational::ZERO) };
+        app.record_lines(i, 0, &[wrong], &["x=5".to_string()]);
+        assert_eq!(app.progress.events.len(), 1);
+        assert!(!app.progress.events[0].right);
+        app.note_help_handwritten(i, 0, 0);
+        app.record_lines(i, 0, &[LineState::Proven], &["x=2".to_string()]);
+        assert_eq!(app.progress.events.len(), 2);
+        assert!(app.progress.events[1].right && !app.progress.events[1].first_try && app.progress.events[1].help);
+        app.record_lines(i, 0, &[LineState::Proven], &["x=2".to_string()]);
+        assert_eq!(app.progress.events.len(), 2, "a recheck of the same line counts once");
+        // With the switch off, attempts and help flags leave no trace.
+        app.shelf.prefs.progress = false;
+        app.note_help_handwritten(i, 0, 1);
+        app.record_lines(i, 0, &[LineState::Premise, LineState::Proven], &["x=2".to_string(), "x=4".to_string()]);
+        assert_eq!(app.progress.events.len(), 2);
+        app.shelf.prefs.progress = true;
+        app.record_lines(i, 0, &[LineState::Premise, LineState::Proven], &["x=2".to_string(), "x=4".to_string()]);
+        assert_eq!(app.progress.events.len(), 3);
+        assert!(app.progress.events[2].first_try && !app.progress.events[2].help, "off-mode flags do not carry over");
     }
 
     #[test]

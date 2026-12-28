@@ -778,6 +778,13 @@ fn check_curve_pair(
         // only the same angle is decided.
         return if t1 == t2 { Ok(MethodCheck::Right) } else { Err(StepError::UnsupportedPolar) };
     }
+    // `theta = 60°` after `r = 6` is the other half of a point or a sector,
+    // and `r = 2` after `r = 4cos(theta)` the value at an angle.
+    let number = |curve: &PolarCurve| matches!(curve, PolarCurve::OriginCircle { .. } | PolarCurve::ThroughOrigin { .. });
+    let radii = matches!((previous, current), (PolarCurve::OriginCircle { .. }, PolarCurve::OriginCircle { .. }));
+    if !radii && (number(previous) || number(current)) {
+        return Err(StepError::UnsupportedPolar);
+    }
     let mut candidates = curve_points(previous);
     candidates.extend(curve_points(current));
     for xi in -6i128..=6 {

@@ -444,6 +444,21 @@ pub fn discrete_claim(input: &str) -> Result<DiscreteCheck, StepError> {
     Err(StepError::UnsupportedDiscrete)
 }
 
+/// Judges a typed line of numbers such as `4!=24`, where `!=` is either not
+/// equal or a factorial with no space after it. One that is right as a
+/// factorial is right. Which one any other means isn't written down.
+pub fn glued_factorial_claim(input: &str) -> Option<Result<DiscreteCheck, StepError>> {
+    let text = input.trim();
+    let glued = text.match_indices("!=").any(|(at, _)| text[..at].ends_with(|c: char| c.is_ascii_digit() || c == ')'));
+    if !glued || text.contains(|c: char| !(c.is_ascii_digit() || c == ' ' || "+-−*/^().!=".contains(c))) {
+        return None;
+    }
+    Some(match check_counting(&text.replace("!=", "! =")) {
+        Ok(DiscreteCheck::Right) => Ok(DiscreteCheck::Right),
+        _ => Err(StepError::DiscreteForm),
+    })
+}
+
 /// A counting call spelling, even a malformed one-argument `C(5)`. Lane
 /// detection stays stricter (two arguments) so one-argument given calls
 /// like `P(2)` are never stolen; direct checks still answer in-lane.

@@ -23,6 +23,7 @@ pub mod line_input;
 pub mod lines;
 pub mod live;
 mod lock;
+mod lru;
 pub mod math;
 mod mathtext;
 mod menus;
