@@ -10479,6 +10479,18 @@ fn conic_property_claims_are_exact() {
         check_step(ellipse, "asymptote: y = x"),
         Step::Wrong { .. }
     ));
+    // Lines with unit or fractional slopes and a leading minus are read
+    // exactly, including ones with no digit at all.
+    let unit = "x^2 - y^2 = 1";
+    assert_eq!(check_step(unit, "asymptote: y = x"), Step::Right);
+    assert_eq!(check_step(unit, "asymptote: y = -x"), Step::Right);
+    let half = "x^2/4 - y^2 = 1";
+    assert_eq!(check_step(half, "asymptote: y = x/2"), Step::Right);
+    assert_eq!(check_step(half, "asymptote: y = -x/2"), Step::Right);
+    assert!(matches!(
+        check_step(half, "asymptote: y = 2x"),
+        Step::Wrong { .. }
+    ));
     // Parabola vertex, focus, directrix and eccentricity.
     let parabola = "y = x^2 - 4x + 7";
     assert_eq!(check_step(parabola, "vertex: (2, 3)"), Step::Right);

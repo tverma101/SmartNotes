@@ -1147,18 +1147,19 @@ fn parse_affine(text: &str, var: char) -> Option<(Surd, Surd)> {
         let (coeff, has_var) = if let Some(pos) = find_var(term, var) {
             let before: String = term[..pos].trim_end().to_string();
             let after: String = term[pos + var.len_utf8()..].trim().to_string();
-            if !after.is_empty() {
-                return None;
-            }
             let coeff = before.trim_end_matches('*').trim();
-            (
-                if coeff.is_empty() {
-                    Surd::ONE
-                } else {
-                    parse_surd_text(coeff)?
-                },
-                true,
-            )
+            let base = match coeff {
+                "" | "+" => Surd::ONE,
+                "-" => Surd::ONE.neg()?,
+                _ => parse_surd_text(coeff)?,
+            };
+            let coefficient = if after.is_empty() {
+                base
+            } else {
+                let divisor = after.strip_prefix('/')?;
+                base.div(parse_surd_text(divisor)?)?
+            };
+            (coefficient, true)
         } else if term.contains(|c: char| c.is_ascii_alphabetic()) {
             return None;
         } else {
@@ -1235,7 +1236,11 @@ fn split_property(text: &str) -> Option<(&'static str, String)> {
 /// Whether the line is a conic property claim. Every value that can be
 /// judged holds a number, so `focus: finish the essay` is only words.
 pub fn is_property_claim(text: &str) -> bool {
-    split_property(text).is_some_and(|(_, value)| value.contains(|c: char| c.is_ascii_digit()))
+    split_property(text).is_some_and(|(word, value)| {
+        value.contains(|c: char| c.is_ascii_digit())
+            || (matches!(word, "asymptote" | "asymptotes" | "directrix" | "directrices")
+                && value.split(',').any(names_a_curve))
+    })
 }
 
 /// Whether either line belongs to this lane: a non-circle conic
