@@ -212,6 +212,7 @@ fn pass_on(asks: Vec<Ask>) {
                     Keys::Off => 0,
                     Keys::Text => 1,
                     Keys::Literal => 2,
+                    Keys::Address => 3,
                 },
             ),
             Ask::Picture(id) => (PICTURE, id),
