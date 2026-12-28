@@ -245,15 +245,11 @@ fn cached_flags(cache: &mut Option<&mut CheckCache>, line: &str) -> u32 {
         return flags;
     }
     let flags = line_flags(line);
-    if cache.flags.contains_key(line) {
-        touch_cache_order(&mut cache.flag_order, line.to_string());
-    } else {
-        while cache.flags.len() >= MAX_CACHED_FLAGS {
-            let Some(old) = cache.flag_order.pop_front() else { break };
-            cache.flags.remove(&old);
-        }
-        cache.flag_order.push_back(line.to_string());
+    while cache.flags.len() >= MAX_CACHED_FLAGS {
+        let Some(old) = cache.flag_order.pop_front() else { break };
+        cache.flags.remove(&old);
     }
+    cache.flag_order.push_back(line.to_string());
     cache.flags.insert(line.to_string(), flags);
     flags
 }
