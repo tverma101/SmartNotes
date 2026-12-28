@@ -1196,10 +1196,12 @@ read as a rational or radical, so `|3+4i| = 5`, `|3+4i|^2 = 25` and
 `|1+i| = 2` is red with both exact values. An `arg(z) = angle` claim is
 judged only when the rational point lies on an axis or a diagonal, so the
 argument is an exact multiple of `pi/4`: `arg(1+i) = pi/4`,
-`arg(1+i) = 45 deg` and `arg(1-i) = -pi/4` are green, any coterminal angle
-is accepted, and a different angle such as `arg(1+i) = pi/3` is red with
-both angles. Any other argument stays grey, since a rational point off
-those lines has no exact multiple-of-`pi` argument. A `conj(z) = value`
+`arg(1+i) = 45 deg` and `arg(1-i) = -pi/4` are green. Coterminal angles
+written as rational degrees or exact rational multiples of `pi` are
+accepted without a turn limit; a different angle such as
+`arg(1+i) = pi/3` is red with both angles. Other angle forms stay grey
+unless proved unequal (such as nonzero rational radians). A rational
+point off the axes and diagonals stays grey. A `conj(z) = value`
 claim is always exact, so `conj(3+4i) = 3-4i` is green and
 `conj(3+4i) = 3+4i` is red with both exact values. A decimal inside a
 modulus claim is an ordinary rational, so `|1+i| = 1.414` is red, never an

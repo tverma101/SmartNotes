@@ -284,8 +284,8 @@ pub fn claim(line: &str) -> Step {
 /// Whether `text` starts with `name` as a whole word, so `argument` is not
 /// read as `arg`.
 fn starts_with_name(text: &str, name: &str) -> bool {
-    text.len() >= name.len()
-        && text[..name.len()].eq_ignore_ascii_case(name)
+    text.get(..name.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
         && text
             .as_bytes()
             .get(name.len())
@@ -398,7 +398,7 @@ fn special_arg_turns(re: Rational, im: Rational) -> Option<Rational> {
 }
 
 /// One written argument angle, exact in radians (as an exact constant) or
-/// in degrees (as turns of pi).
+/// in degrees (as a rational number of degrees).
 enum ClaimedAngle {
     Radians(Box<ExactConst>),
     Degrees(Rational),
@@ -408,11 +408,7 @@ impl ClaimedAngle {
     fn text(&self) -> String {
         match self {
             ClaimedAngle::Radians(value) => value.text(),
-            ClaimedAngle::Degrees(turns) => TrigAngle {
-                turns: *turns,
-                unit: AngleUnit::Degrees,
-            }
-            .display(),
+            ClaimedAngle::Degrees(degrees) => format!("{}°", rational_text(*degrees)),
         }
     }
 }
@@ -436,12 +432,12 @@ fn parse_claimed_angle(text: &str) -> Option<ClaimedAngle> {
     let text = text.trim();
     if let Some(body) = text.strip_suffix('°') {
         let value = const_value(&parse(body.trim()).ok()?)?.as_rational()?;
-        return Some(ClaimedAngle::Degrees(value.over(Rational::from_int(180))?));
+        return Some(ClaimedAngle::Degrees(value));
     }
     for suffix in ["degrees", "degree", "deg"] {
         if let Some(body) = strip_unit_suffix(text, suffix) {
             let value = const_value(&parse(body.trim()).ok()?)?.as_rational()?;
-            return Some(ClaimedAngle::Degrees(value.over(Rational::from_int(180))?));
+            return Some(ClaimedAngle::Degrees(value));
         }
     }
     for suffix in ["radians", "radian", "rad"] {
@@ -454,6 +450,18 @@ fn parse_claimed_angle(text: &str) -> Option<ClaimedAngle> {
     Some(ClaimedAngle::Radians(Box::new(const_value(
         &parse(text).ok()?,
     )?)))
+}
+
+/// Whether two reduced fractions differ by an integer multiple of a positive
+/// integer period. Adding an integer leaves their reduced denominators and
+/// fractional remainders unchanged. Comparing the whole parts modulo the
+/// period avoids overflow from cross multiplication or period * denominator.
+fn same_modulo(actual: Rational, claimed: Rational, period: i128) -> bool {
+    let d = actual.denom();
+    d == claimed.denom()
+        && actual.numer().rem_euclid(d) == claimed.numer().rem_euclid(d)
+        && actual.numer().div_euclid(d).rem_euclid(period)
+            == claimed.numer().div_euclid(d).rem_euclid(period)
 }
 
 /// `arg(z) = angle`, exact for a special angle. Any coterminal angle is the
@@ -480,48 +488,34 @@ fn arg_claim(left: &str, right: &str) -> Step {
         unit: AngleUnit::Radians,
     }
     .display();
-    match claimed {
-        ClaimedAngle::Radians(ref value) => {
-            let mut proved_wrong = true;
-            for k in -4i128..=4 {
-                let Some(candidate) = turns.plus(Rational::from_int(2 * k)) else {
-                    proved_wrong = false;
-                    continue;
-                };
-                let Some(expected) = ExactConst::pi().scale(candidate) else {
-                    proved_wrong = false;
-                    continue;
-                };
-                if value.as_ref() == &expected {
-                    return Step::Right;
-                }
-                if !value.proved_ne(&expected) {
-                    proved_wrong = false;
-                }
-            }
-            if proved_wrong {
-                wrong_constants(actual_text, claimed.text())
+    let equivalent = match &claimed {
+        ClaimedAngle::Radians(value) => {
+            if value.is_zero() {
+                same_modulo(turns, Rational::ZERO, 2)
+            } else if let Some((super::exact::ExactAtom::Pi(1), coefficient)) =
+                value.as_monomial()
+            {
+                same_modulo(turns, coefficient, 2)
+            } else if value.as_rational().is_some() {
+                // A nonzero rational cannot equal any rational multiple of pi.
+                false
             } else {
-                unsupported()
+                // No proof for every possible turn: do not infer inequality
+                // from a finite sample of coterminal angles.
+                return unsupported();
             }
         }
-        ClaimedAngle::Degrees(claimed_turns) => {
-            if (-4i128..=4).any(|k| {
-                turns
-                    .plus(Rational::from_int(2 * k))
-                    .is_some_and(|t| t == claimed_turns)
-            }) {
-                return Step::Right;
-            }
-            wrong_constants(
-                actual_text,
-                TrigAngle {
-                    turns: claimed_turns,
-                    unit: AngleUnit::Degrees,
-                }
-                .display(),
-            )
+        ClaimedAngle::Degrees(degrees) => {
+            let Some(actual_degrees) = turns.times(Rational::from_int(180)) else {
+                return unsupported();
+            };
+            same_modulo(actual_degrees, *degrees, 360)
         }
+    };
+    if equivalent {
+        Step::Right
+    } else {
+        wrong_constants(actual_text, claimed.text())
     }
 }
 

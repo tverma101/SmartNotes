@@ -992,6 +992,62 @@ fn i_keeps_every_other_meaning() {
 }
 
 #[test]
+fn complex_argument_uses_exact_coterminal_angles() {
+    for line in [
+        "arg(1+i) = 1845°",
+        "arg(1+i) = -1755 degrees",
+        "arg(1+i) = 41*pi/4",
+        "arg(1+i) = -39*pi/4",
+        "arg(1+i) = 36000000000045 deg",
+        "arg(1-i) = -36000000000045°",
+        "arg(1+0i) = 0",
+        "arg(1+0i) = 40*pi",
+    ] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in [
+        "arg(1+i) = 1846°",
+        "arg(1+i) = -1756 degrees",
+        "arg(1+i) = 42*pi/4",
+        "arg(1+i) = 36000000000046 deg",
+        "arg(1+i) = 18451/10 deg",
+        "arg(1+i) = 45",
+    ] {
+        assert!(matches!(check_step(line, line), Step::Wrong { .. }), "{line}");
+    }
+    // An exact constant that is not a rational or pure pi multiple is not
+    // compared against a bounded sample of possible turns.
+    for line in [
+        "arg(1+i) = 41*pi/4 + sqrt(2)",
+        "arg(1+i) = 41*pi/4 + 1",
+    ] {
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn complex_malformed_unicode_prefix_stays_grey() {
+    let valid = "−−2i = 2i";
+    assert!(is_complex_claim(valid));
+    assert_eq!(check_step(valid, valid), Step::Right);
+    // The left side has no valid complex call, but the right-side arg or
+    // conjugate name dispatches this line to the complex lane.
+    for line in ["π²i = arg(1+i)", "2π²i = conj(1+i)"] {
+        assert!(is_complex_claim(line), "{line}");
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::UnsupportedComplex),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn complex_claims_are_self_contained_in_a_derivation() {
     // Judged on its own line, green even first, and it neither supplies
     // nor breaks the algebra context around it.
