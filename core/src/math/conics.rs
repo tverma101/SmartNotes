@@ -1155,11 +1155,17 @@ fn parse_affine(text: &str, var: char) -> Option<(Surd, Surd)> {
         let (coeff, has_var) = if let Some(pos) = find_var(term, var) {
             let before: String = term[..pos].trim_end().to_string();
             let after: String = term[pos + var.len_utf8()..].trim().to_string();
-            let coeff = before.trim_end_matches('*').trim();
-            let base = match coeff {
-                "" | "+" => Surd::ONE,
-                "-" => Surd::ONE.neg()?,
-                _ => parse_surd_text(coeff)?,
+            let base = if let Some(coeff) = before.strip_suffix('*') {
+                // An explicit product must have a complete scalar operand.
+                // Stripping every trailing '*' would silently accept *x and
+                // 2**x, which are malformed even before a fraction suffix.
+                parse_surd_text(coeff)?
+            } else {
+                match before.trim() {
+                    "" | "+" => Surd::ONE,
+                    "-" => Surd::ONE.neg()?,
+                    coeff => parse_surd_text(coeff)?,
+                }
             };
             let coefficient = if after.is_empty() {
                 base

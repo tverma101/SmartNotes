@@ -10554,6 +10554,24 @@ fn conic_fractional_slope_refuses_ungrouped_divisor_products() {
 }
 
 #[test]
+fn conic_explicit_slope_multiplication_requires_a_factor() {
+    let half = "x^2/4 - y^2 = 1";
+    for claim in [
+        "asymptote: y = *x/2",
+        "asymptote: y = 2**x/4",
+        "asymptote: y = +*x/2",
+        "asymptote: y = -*x/2",
+    ] {
+        assert!(matches!(check_step(half, claim), Step::Unsupported(_)), "{claim}");
+    }
+    assert_eq!(check_step(half, "asymptote: y = 2*x/4"), Step::Right);
+    assert_eq!(check_step(half, "asymptote: y = -2*x/4"), Step::Right);
+    assert_eq!(check_step(half, "asymptote: y = x/2"), Step::Right);
+    let typed = crate::words::checks("x^2/4 - y^2 = 1\nasymptote: y = *x/2");
+    assert!(matches!(typed[1], Some(crate::check::LineState::Unsupported(_))));
+}
+
+#[test]
 fn conic_malformed_huge_and_deep_inputs_stay_grey() {
     let ellipse = "x^2/9 + y^2/4 = 1";
     for bad in [
