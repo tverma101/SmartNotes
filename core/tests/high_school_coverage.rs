@@ -883,7 +883,8 @@ fn cases() -> Vec<Case> {
         one("Customary units and temperature", "1 kg = 1 L", Grey),
         // Complex numbers: exact rational arithmetic in Q(i), with the
         // imaginary unit only in a coefficient, power, product or division
-        // position. Modulus, argument and a bare variable `i` stay grey.
+        // position. Modulus, argument and conjugate are exact for rational
+        // parts; a bare variable `i` stays grey.
         twice("Complex numbers", "(1+2i) + (3+4i) = 4+6i", Green),
         two(
             "Complex numbers",
@@ -910,8 +911,14 @@ fn cases() -> Vec<Case> {
             "(1+i)/(1-i) = -i",
             Red,
         ),
-        one("Complex numbers", "|1+i| = 2", Grey),
-        one("Complex numbers", "arg(1+i) = pi/4", Grey),
+        one("Complex numbers", "|1+i| = sqrt(2)", Green),
+        one("Complex numbers", "|1+i| = 2", Red),
+        one("Complex numbers", "|3+4i| = 5", Green),
+        one("Complex numbers", "|3+4i| = 6", Red),
+        one("Complex numbers", "arg(1+i) = pi/4", Green),
+        one("Complex numbers", "arg(1+i) = pi/3", Red),
+        one("Complex numbers", "conj(3+4i) = 3-4i", Green),
+        one("Complex numbers", "conj(3+4i) = 3+4i", Red),
         twice("Complex numbers", "i + 1 = 3", Grey),
         // Vectors and matrices: bracket vectors and nested-bracket
         // matrices (add, subtract, scalar multiple, product) are covered.
