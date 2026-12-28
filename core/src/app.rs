@@ -6412,7 +6412,7 @@ impl App {
             .and_then(|k| texts.and_then(|t| t.get(k)))
             .map(String::as_str);
         let current = texts.and_then(|t| t.get(l)).map(String::as_str);
-        let (mut message, answer, repair) = self.state_message_with_repair(&state, previous, current);
+        let (mut message, answer, repair, unique_repair) = self.state_message_with_repair(&state, previous, current);
         // Name what was read on red lines and grey lines so a misread,
         // starting equation, or unparsed line is clear on tap.
         if matches!(state, LineState::Wrong { .. } | LineState::Carried { .. } | LineState::Premise | LineState::Unsupported(_)) {
@@ -6426,7 +6426,8 @@ impl App {
                     let g_end = rep.start + rep.to.chars().count();
                     (
                         Some(cur.to_string()),
-                        Some((rep.start, rep.end)),
+                        // Only a unique repair can say which term is the slip.
+                        unique_repair.then_some((rep.start, rep.end)),
                         Some(ans.to_string()),
                         (rep.start < g_end).then_some((rep.start, g_end)),
                     )
@@ -6503,7 +6504,7 @@ impl App {
         previous: Option<&str>,
         current_text: Option<&str>,
     ) -> (String, Option<String>) {
-        let (message, answer, _) = self.state_message_with_repair(state, previous, current_text);
+        let (message, answer, _, _) = self.state_message_with_repair(state, previous, current_text);
         (message, answer)
     }
 
@@ -6512,7 +6513,7 @@ impl App {
         state: &LineState,
         previous: Option<&str>,
         current_text: Option<&str>,
-    ) -> (String, Option<String>, Option<crate::hint::Repair>) {
+    ) -> (String, Option<String>, Option<crate::hint::Repair>, bool) {
         let number = |c: crate::math::Rational| {
             if c.denom() == 1 {
                 c.numer().to_string()
@@ -7381,6 +7382,7 @@ impl App {
                 .join(", ")
         };
         let mut repair_out = None;
+        let mut unique_repair = false;
         let (message, answer) = match state {
             LineState::Premise => ("Starting line.".into(), None),
             LineState::Proven => ("Follows from the previous step.".into(), None),
@@ -7519,7 +7521,7 @@ impl App {
             LineState::Stats => ("The descriptive statistic is exact.".into(), None),
             LineState::Unsupported(e) => {
                 let text = match e {
-                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None, None),
+                    crate::math::StepError::LeavesOut { at } => return (format!("Grey: true as far as it goes, but it leaves out x = {}.", number(*at)), None, None, false),
                     crate::math::StepError::Rounded => "Grey: right to the places written, but not equal. Write ≈ for a rounded value.",
                     crate::math::StepError::Unreadable => "Grey: the ink could not be read.",
                     crate::math::StepError::AmbiguousReading => "Grey: the ink could be read two ways, and they do not agree.",
@@ -7763,7 +7765,15 @@ impl App {
                 // A claim is judged on its own, so the checker's exact answer
                 // can be written back even when no single-edit repair exists.
                 let corrected = current_text.and_then(|c| self.correction(c, counterexample));
-                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim || precalc_claim { None } else { previous.zip(current_text).and_then(|(p, c)| crate::hint::hint(p, c)) };
+                let found = if numeric || identity || limit_claim || derivative_claim || unit_claim || application_claim || integral_claim || division_claim || long_division_claim || series_claim || discrete_claim || probability_claim || stats_claim || precalc_claim {
+                    None
+                } else {
+                    previous.zip(current_text).and_then(|(p, c)| {
+                        let repairs = crate::hint::repairs(p, c)?;
+                        unique_repair = repairs.unique;
+                        Some(repairs.best.map_or(crate::hint::Hint::Generic, crate::hint::Hint::Repair))
+                    })
+                };
                 match found {
                     Some(crate::hint::Hint::Repair(repair)) => {
                         let answer = current_text.and_then(|c| repair.apply(c));
@@ -7779,7 +7789,7 @@ impl App {
                 (format!("From the mistake on step {} ({}).", root + 1, witness(counterexample)), None)
             }
         };
-        (message, answer, repair_out)
+        (message, answer, repair_out, unique_repair)
     }
 
     /// The proved correction for a wrong claim: the checker's own evidence
@@ -9371,6 +9381,34 @@ mod tests {
         let at = cur[..c.wrong.start].chars().count();
         assert_eq!(fb.wrong_text.as_deref(), Some(cur));
         assert_eq!(fb.wrong_span, Some((at, at)), "a missing term leaves an empty span for the caret");
+    }
+
+    #[test]
+    fn a_tie_gives_no_wrong_span() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(20.0, 20.0, 600.0, 400.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        let q = app.notes[i].questions.len() - 1;
+        let (prev, cur) = ("2x=3+4", "2x=5+4");
+        let states = crate::check::check(&[prev, cur]).lines;
+        assert!(matches!(states.get(1), Some(LineState::Wrong { .. })));
+        let repairs = crate::hint::repairs(prev, cur).expect("repairs for the tie");
+        assert!(!repairs.unique, "the tie has two equally good repairs");
+        app.notes[i].line_texts.insert(q, vec![prev.to_string(), cur.to_string()]);
+        assert!(app.notes[i].set_line_states(q, states));
+        let fb = app.live_feedback(i, q, 1);
+        assert!(fb.answer.is_some(), "a best repair is still offered");
+        assert!(fb.wrong_span.is_none(), "a tie never marks one term as the slip");
     }
 
     #[test]

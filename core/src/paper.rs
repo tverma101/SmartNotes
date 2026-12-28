@@ -868,6 +868,19 @@ impl App {
         }
     }
 
+    /// Draw the wash and underline that tint one wrong term against `paper`.
+    /// The wash is a soft background; the underline carries readability.
+    fn draw_wrong_tint(&mut self, wr: Rect, mark: Rgba, paper: Rgba, fade: f32) {
+        let tone = |c: Rgba| mix(c, paper, fade);
+        let pad_x = 4.0;
+        let pad_y = 3.0;
+        let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
+        let tint = tone(stand_out(mark, &[paper], READABLE));
+        let wash = if dark(paper) { 0.25 } else { 0.18 };
+        self.scene.over.round(hl, 5.0, 0.0, alpha(tint, wash), alpha(tint, 0.0));
+        self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(tint, 0.85));
+    }
+
     fn draw_question(&mut self, id: usize, q: usize, gap: &Gap, chrome: f32, paper: Rgba, number: usize) {
         // Typeset lines may run wider than their ink; their marks sit past
         // the typeset edge instead. The rows are grouped once and reused.
@@ -1039,12 +1052,7 @@ impl App {
                                 if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
                                     if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
                                         wr.y += dy;
-                                        let pad_x = 4.0;
-                                        let pad_y = 3.0;
-                                        let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
-                                        let tint = tone(stand_out(self.mark(line.state), &[paper], READABLE));
-                                        self.scene.over.round(hl, 5.0, 0.0, alpha(tint, 0.18), alpha(tint, 0.0));
-                                        self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(tint, 0.85));
+                                        self.draw_wrong_tint(wr, self.mark(line.state), paper, fade);
                                     }
                                 }
                             }
@@ -1271,12 +1279,7 @@ impl App {
                     if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
                         if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
                             wr.y += dy;
-                            let pad_x = 4.0;
-                            let pad_y = 3.0;
-                            let hl = rect(wr.x - pad_x, wr.y - pad_y, wr.w + pad_x * 2.0, wr.h + pad_y * 2.0);
-                            let tint = tone(stand_out(self.mark(line.state), &[paper], READABLE));
-                            self.scene.over.round(hl, 5.0, 0.0, alpha(tint, 0.18), alpha(tint, 0.0));
-                            self.scene.over.fill(rect(wr.x - 2.0, wr.bottom() + 2.5, wr.w + 4.0, 2.2), alpha(tint, 0.85));
+                            self.draw_wrong_tint(wr, self.mark(line.state), paper, fade);
                         }
                     }
                 }
