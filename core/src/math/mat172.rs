@@ -628,8 +628,8 @@ fn check_rect_to_polar(s: &str) -> Result<MethodCheck, StepError> {
         Ok(MethodCheck::Right)
     } else {
         Ok(wrong(
-            format!("({}, {})", x.display(), y.display()),
             format!("({}, {})", x_from.display(), y_from.display()),
+            format!("({}, {})", x.display(), y.display()),
         ))
     }
 }
@@ -859,10 +859,13 @@ fn check_polar_form(s: &str) -> Result<MethodCheck, StepError> {
     let (re, im) = parse_complex_alg(z_str)?;
     let (r, turns) = parse_cis(rhs)?;
     let nonneg = alg_nonneg(r).ok_or(StepError::UnsupportedTrig)?;
+    if !nonneg {
+        return Err(StepError::UnsupportedTrig);
+    }
     let (sin_t, cos_t) = special_sin_cos(turns).ok_or(StepError::UnsupportedTrig)?;
     let re_from = r.mul(cos_t).ok_or(StepError::Overflow)?;
     let im_from = r.mul(sin_t).ok_or(StepError::Overflow)?;
-    if nonneg && re_from == re && im_from == im {
+    if re_from == re && im_from == im {
         Ok(MethodCheck::Right)
     } else {
         Ok(wrong(
@@ -882,7 +885,7 @@ fn check_demoivre(s: &str) -> Result<MethodCheck, StepError> {
     let base_inner = strip_outer_delim(base_part.trim(), '(', ')').ok_or(StepError::TrigForm)?;
     let n_str = strip_outer_delim(exp_part.trim(), '(', ')').unwrap_or(exp_part.trim());
     let n: i32 = n_str.parse().map_err(|_| StepError::TrigForm)?;
-    if n.abs() > MAX_DEMOIVRE_EXP {
+    if !(-MAX_DEMOIVRE_EXP..=MAX_DEMOIVRE_EXP).contains(&n) {
         return Err(StepError::Overflow);
     }
     let (r, turns) = parse_cis(base_inner)?;
@@ -2352,6 +2355,15 @@ mod tests {
         ok("rectangular (0, -3) = (3, 3*pi/2)");
         bad("polar (2, pi/3) = (sqrt(3), 1)");
         bad("rectangular (1, 1) = (2, pi/4)");
+        // The red evidence states the computed rectangular point first and
+        // the written point second.
+        match claim("rectangular (1, 1) = (2, pi/4)") {
+            Ok(MethodCheck::Wrong { evidence }) => {
+                let text = format!("{evidence:?}");
+                assert_eq!(text, "TwoVariable { expected: \"(√2, √2)\", claimed: \"(1, 1)\" }");
+            }
+            _ => panic!("expected wrong evidence"),
+        }
     }
 
     #[test]
@@ -2360,6 +2372,23 @@ mod tests {
         ok("polar form of 1 + i = sqrt(2)(cos(pi/4) + i*sin(pi/4))");
         ok("polar form of -2i = 2 cis(3*pi/2)");
         bad("polar form of 1 + i = 2 cis(pi/4)");
+        // A negative modulus is not polar form: grey, never red, even when
+        // both sides name the same complex number.
+        for line in [
+            "polar form of -1 = -1 cis(0)",
+            "polar form of 1 + i = -sqrt(2) cis(5*pi/4)",
+        ] {
+            assert!(is_claim(line), "{line}");
+            assert!(
+                matches!(claim(line), Err(StepError::UnsupportedTrig)),
+                "{line} must stay grey"
+            );
+        }
+        // The largest negative exponent is refused as overflow, never a panic.
+        assert!(matches!(
+            claim("demoivre (2*cis(pi/6))^-2147483648 = 0"),
+            Err(StepError::Overflow)
+        ));
         ok("demoivre (2*cis(pi/6))^3 = 8*cis(pi/2)");
         ok("demoivre (2*(cos(pi/6) + i*sin(pi/6)))^3 = 8i");
         ok("demoivre (sqrt(2)*cis(pi/4))^4 = -4");
