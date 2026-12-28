@@ -11445,10 +11445,88 @@ fn sign_charts_are_exact() {
         sign_scope(&with_solution).check("x < -2 or x > 2"),
         Ok(MethodCheck::Wrong { .. })
     ));
+    // A solution line after a chart is compared by its solution set even
+    // when it is scaled differently from the stated inequality.
+    let scaled = [
+        "2x > 4",
+        "signs: (-inf, 2) -, (2, inf) +",
+        "x > 2",
+    ];
+    assert!(matches!(
+        sign_scope(&scaled).check("x > 2"),
+        Ok(MethodCheck::Right)
+    ));
+    let scaled_wrong = [
+        "2x > 4",
+        "signs: (-inf, 2) -, (2, inf) +",
+        "x > 3",
+    ];
+    assert!(matches!(
+        sign_scope(&scaled_wrong).check("x > 3"),
+        Ok(MethodCheck::Wrong { .. })
+    ));
     // Infinity glyphs read the same way.
     let glyph = "signs: (-\u{221e}, -2) +, (-2, 3) -, (3, \u{221e}) +";
     let glyph_lines = ["x^2 - x - 6 > 0", glyph];
     assert!(matches!(sign_scope(&glyph_lines).check(glyph), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn sign_charts_with_an_ambiguous_second_premise_stay_grey() {
+    let lines = [
+        "2x > 4",
+        "signs: (-inf,2) -, (2,inf) +",
+        "x > 2",
+        "4-2x > 0",
+        "signs: (-inf,2) +, (2,inf) -",
+        "x < 2",
+    ];
+    // A second chart may be another problem, not a correction of the
+    // first chart. Never judge it against an unrelated first premise.
+    let scope = sign_scope(&lines);
+    for line in [lines[1], lines[2], lines[4], lines[5]] {
+        assert!(scope.check(line).is_err(), "{line}");
+    }
+    let typed = crate::words::checks(&lines.join("\n"));
+    for index in [1, 2, 4, 5] {
+        assert!(matches!(typed[index], Some(crate::check::LineState::Unsupported(_))), "{}", lines[index]);
+    }
+
+    // Multiple chart attempts for a single unambiguous premise retain
+    // their verdicts; so does the existing single-chart scaled solution.
+    let corrected = [
+        "2x > 4",
+        "signs: (-inf,2) +, (2,inf) -",
+        "signs: (-inf,2) -, (2,inf) +",
+        "x > 2",
+    ];
+    let scope = sign_scope(&corrected);
+    assert!(matches!(scope.check(corrected[1]), Ok(MethodCheck::Wrong { .. })));
+    assert!(matches!(scope.check(corrected[2]), Ok(MethodCheck::Right)));
+    assert!(matches!(scope.check(corrected[3]), Ok(MethodCheck::Right)));
+}
+
+#[test]
+fn sign_charts_refuse_intervening_compound_or_unsupported_relations() {
+    let premise = "x^2 - 1 > 0";
+    let first = "signs: (-inf,-1) +, (-1,1) -, (1,inf) +";
+    let second = "signs: (-inf,-1) -, (-1,1) +, (1,inf) -";
+    // A chain or disjunction is an exact solution-line shape but not a
+    // single stated rational inequality. If another chart follows it,
+    // the second chart may belong to a different problem.
+    for intervening in ["-1 < x < 1", "x < -1 or x > 1", "sin(x) > 0"] {
+        let lines = [premise, first, intervening, second];
+        let scope = sign_scope(&lines);
+        assert!(scope.check(second).is_err(), "{intervening}");
+        let typed = crate::words::checks(&lines.join("\n"));
+        assert!(matches!(typed[3], Some(crate::check::LineState::Unsupported(_))), "{intervening}");
+    }
+
+    // A compound solution after the only chart is still judged exactly.
+    let chain = ["x^2 - 1 < 0", first, "-1 < x < 1"];
+    assert!(matches!(sign_scope(&chain).check(chain[2]), Ok(MethodCheck::Right)));
+    let union = [premise, first, "x < -1 or x > 1"];
+    assert!(matches!(sign_scope(&union).check(union[2]), Ok(MethodCheck::Right)));
 }
 
 #[test]
@@ -11502,6 +11580,31 @@ fn rational_function_claims_are_exact() {
     // Two distinct given functions make claims grey.
     let two = ["given f(x) = 1/(x - 2)", "given g(x) = 1/(x - 3)"];
     assert!(sign_scope(&two).check("domain: x != 2").is_err());
+}
+
+#[test]
+fn rational_function_constant_denominator_preserves_written_holes() {
+    // Both written expressions reduce to a polynomial with denominator 1,
+    // but their original domains still exclude x = 0.
+    for (given, hole, wrong_hole) in [
+        ("given f(x) = 1/(1/x)", "hole: (0, 0)", "hole: (0, 1)"),
+        ("given f(x) = x^0", "hole: (0, 1)", "hole: (0, 0)"),
+    ] {
+        let scope = sign_scope(&[given]);
+        assert!(matches!(scope.check("domain: x != 0"), Ok(MethodCheck::Right)), "{given}");
+        assert!(matches!(scope.check(hole), Ok(MethodCheck::Right)), "{given}");
+        assert!(matches!(scope.check("domain: x != 1"), Ok(MethodCheck::Wrong { .. })), "{given}");
+        assert!(matches!(scope.check(wrong_hole), Ok(MethodCheck::Wrong { .. })), "{given}");
+        assert!(matches!(scope.check("vertical asymptote: x = 0"), Ok(MethodCheck::Wrong { .. })), "{given}");
+
+        // The typed-box path uses the same scoped checker result.
+        let states = crate::words::checks(&format!("{given}\ndomain: x != 0\n{hole}"));
+        assert_eq!(states[1], Some(crate::check::LineState::Proven), "{given}");
+        assert_eq!(states[2], Some(crate::check::LineState::Proven), "{given}");
+    }
+    // An ordinary polynomial has no written hole.
+    let plain = sign_scope(&["given f(x) = x+1"]);
+    assert!(matches!(plain.check("hole: (0, 1)"), Ok(MethodCheck::Wrong { .. })));
 }
 
 #[test]
