@@ -746,7 +746,17 @@ fn cases() -> Vec<Case> {
         one(
             "Coordinate geometry",
             "distance((1, 2, 3), (4, 6, 3)) = 5",
-            Grey,
+            Green,
+        ),
+        one(
+            "Coordinate geometry",
+            "distance((1, 2, 3), (4, 6, 3)) = 6",
+            Red,
+        ),
+        one(
+            "Coordinate geometry",
+            "distance((0, 0, 0), (1, 1, 1)) = sqrt(3)",
+            Green,
         ),
         two(
             "Coordinate geometry",

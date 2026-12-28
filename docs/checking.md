@@ -1361,8 +1361,12 @@ step such as `(x-1)^2 + (y-2)^2 = 9` followed by `x^2 + y^2 - 2x - 4y - 4 =
 0` is judged as the same conic: both sides become polynomials in `x` and
 `y`, and the steps match exactly when one is a nonzero rational multiple
 of the other. A wrong centre or radius is red at one exact point on
-exactly one of the two circles. Three-dimensional points, a conic that is
-not a circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
+exactly one of the two circles. A three-dimensional distance claim such
+as `distance((1, 2, 3), (4, 6, 3)) = 5` is read the same way when both
+points have constant rational coordinates, matched exactly as a surd when
+irrational. Three-dimensional midpoint or slope claims, three-dimensional
+points with variables or non-rational coordinates, a conic that is not a
+circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
 written with named centre coordinates, a circle with no real points, and
 a square root nested inside a larger expression all stay grey by name.
 

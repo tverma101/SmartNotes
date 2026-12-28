@@ -1824,6 +1824,12 @@ fn coordinate_distance_claims_are_proved_exactly() {
         "distance between (1, 2) and (4, 6) = 5",
         "distance((0, 0), (2, 2)) = 2sqrt(2)",
         "distance((x1, y1), (x2, y2)) = sqrt((x2-x1)^2 + (y2-y1)^2)",
+        "distance((1, 2, 3), (4, 6, 3)) = 5",
+        "dist((1, 2, 3), (4, 6, 3)) = 5",
+        "distance between (1, 2, 3) and (4, 6, 3) = 5",
+        "distance((0, 0, 0), (1, 2, 2)) = 3",
+        "distance((0, 0, 0), (1, 1, 1)) = sqrt(3)",
+        "distance((0, 0, 0), (2, 2, 2)) = 2sqrt(3)",
     ] {
         assert_eq!(check_step(line, line), Step::Right, "{line}");
     }
@@ -1842,6 +1848,19 @@ fn a_wrong_coordinate_distance_is_red_with_exact_evidence() {
         check_step("distance((1, 2), (4, 6))", "distance((1, 2), (4, 6)) = 6")
     else {
         panic!("a wrong distance must be red");
+    };
+    assert_eq!(
+        counterexample.integral_evidence(),
+        Some(&IntegralEvidence::Coord(CoordEvidence::Value {
+            actual: "5".to_string(),
+            claimed: "6".to_string(),
+        }))
+    );
+    // A wrong three-dimensional distance is red with the exact value.
+    let Step::Wrong { counterexample } =
+        check_step("distance((1, 2, 3), (4, 6, 3))", "distance((1, 2, 3), (4, 6, 3)) = 6")
+    else {
+        panic!("a wrong three-dimensional distance must be red");
     };
     assert_eq!(
         counterexample.integral_evidence(),
@@ -1987,8 +2006,13 @@ fn circle_equations_are_compared_as_conics_exactly() {
 #[test]
 fn unsupported_coordinate_forms_stay_grey() {
     for line in [
-        // Three-dimensional points are outside the pair slice.
-        "distance((1, 2, 3), (4, 6, 3)) = 5",
+        // Three-dimensional points with variables, an irrational
+        // coordinate, a mixed pair or another quantity stay grey.
+        "distance((x, 0, 0), (1, 0, 0)) = 1",
+        "distance((sqrt(2), 0, 0), (0, 0, 0)) = sqrt(2)",
+        "distance((1, 2, 3), (4, 6)) = 5",
+        "midpoint((1, 2, 3), (5, 6, 7)) = (3, 4, 5)",
+        "slope((1, 2, 3), (4, 6, 3)) = 4/3",
         // A polar point names pi, which this lane never reads as a coord.
         "distance((0, 0), (5, pi/6)) = 5",
     ] {
