@@ -20,6 +20,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -243,6 +245,9 @@ final class Files {
             try (OutputStream out = c.getContentResolver().openOutputStream(to, "wt");
                     ZipOutputStream z = new ZipOutputStream(out)) {
                 if (all == null) throw new IOException("no notes folder");
+                // Save library and notes first: a backup cut off on its way
+                // elsewhere then loses pictures or sound before those.
+                Arrays.sort(all, Comparator.comparingInt((File f) -> f.getName().endsWith(".json") ? 0 : f.getName().endsWith(".bin") ? 1 : 2));
                 for (File f : all) {
                     z.putNextEntry(new ZipEntry(f.getName()));
                     java.nio.file.Files.copy(f.toPath(), z);
