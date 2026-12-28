@@ -277,6 +277,8 @@ final class Files {
                 // This waits on the worker, not the UI thread. No second restore
                 // or backup may touch the files while core is consuming them.
                 if (!Pad.restored()) throw new IOException("notes unavailable");
+            } catch (BackupArchive.NoRoom e) {
+                c.getMainExecutor().execute(() -> toast(c, "There isn't enough room to unpack that backup"));
             } catch (IOException | RuntimeException e) {
                 c.getMainExecutor().execute(() -> toast(c, "Couldn't read that backup"));
             } finally {
