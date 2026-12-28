@@ -5351,9 +5351,9 @@ fn a_backup_brings_back_only_what_is_missing() {
 }
 
 #[test]
-fn a_failed_backup_copy_keeps_the_unpacked_backup_for_retry() {
+fn a_failed_backup_copy_clears_the_unpacked_backup() {
     use smartnotes::model::{Item, Note};
-    let to = folder("restore-keep-to");
+    let to = folder("restore-clear-to");
     let restore = to.join("restore");
     std::fs::create_dir_all(&restore).unwrap();
     let mut n = Note::blank(1, "bad pic", smartnotes::theme::INK);
@@ -5366,7 +5366,7 @@ fn a_failed_backup_copy_keeps_the_unpacked_backup_for_retry() {
     let before = app.notes.len();
     app.restored();
     assert_eq!(app.notes.len(), before, "no note comes back");
-    assert!(restore.join("note-1.bin").exists(), "the unpacked backup stays for a retry");
+    assert!(!restore.exists(), "the unpacked backup is cleared after the failed copy");
     std::fs::remove_dir_all(to).unwrap();
 }
 
