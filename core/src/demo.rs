@@ -111,6 +111,9 @@ pub fn equations() -> Note {
 /// Whether all there is on the demo is what came with it or what a replay
 /// wrote, so that putting it back loses nothing.
 pub fn untouched(n: &Note) -> bool {
+    if !n.demo {
+        return false;
+    }
     let fresh = equations();
     let played: Vec<Item> = replay().into_iter().filter_map(|s| if let Step::Write(i) = s { Some(i) } else { None }).collect();
     let own = |i: &Item| fresh.items().iter().chain(&played).any(|o| o.body == i.body);
