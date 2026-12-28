@@ -229,7 +229,7 @@ impl Span {
             Expr::Neg(v) | Expr::Sin(v) | Expr::Cos(v) | Expr::Atan(v) | Expr::Abs(v) => ok(v),
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => ok(a) && ok(b),
             Expr::Div(a, b) => ok(a) && ok(b) && self.clear(b, 0),
-            Expr::Pow(base, by) => ok(base) && (*by >= 0 || self.clear(base, 0)),
+            Expr::Pow(base, by) => ok(base) && (*by > 0 || self.clear(base, 0)),
             Expr::Exp(base, by) => {
                 let root = by.constant().is_some_and(|k| k.numer() > 0);
                 ok(base) && ok(by) && (self.above(base, 0) || root && self.least(base, 0))
@@ -281,6 +281,7 @@ mod tests {
             ("1/(e^x - 1)", "-1", "1"),
             ("1/(1-sqrt(x))", "0", "2"),
             ("(x^2-1)/(x-1)", "0", "2"),
+            ("x^0", "0", "1"),
         ] {
             assert!(!whole_between(&[f], lo, hi), "{f} from {lo} to {hi}");
         }
@@ -307,6 +308,7 @@ mod tests {
             ("1/cos(x)", "0", "1"),
             ("e^(2x)/(1+e^(2x))", "0", "1"),
             ("2^x", "0", "3"),
+            ("x^0", "1", "2"),
         ] {
             assert!(whole_between(&[f], lo, hi), "{f} from {lo} to {hi}");
         }

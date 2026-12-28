@@ -1122,6 +1122,22 @@ fn continuous(f: &Expr, lo: &Expr, hi: &Expr) -> bool {
     })
 }
 
+/// Whether `expr` writes a zero power whose base is zero at `at`, as in
+/// `x^0` at `x = 0`. That hole has no value, so an interval including `at`
+/// cannot use the fundamental theorem.
+pub(super) fn zero_power_at(expr: &Expr, at: &Expr) -> bool {
+    let mut parts = vec![expr];
+    while let Some(part) = parts.pop() {
+        if let Expr::Pow(base, 0) = part {
+            if subst_x(base, at).constant() == Some(Rational::ZERO) {
+                return true;
+            }
+        }
+        parts.extend(super::limit::expr_children(part));
+    }
+    false
+}
+
 /// The exact value of `int_lo^hi f dx`, as an expression.
 pub(crate) fn definite_expr(f: &Expr, lo: &Expr, hi: &Expr) -> Option<Expr> {
     if lo.names_x() || hi.names_x() || !continuous(f, lo, hi) {
