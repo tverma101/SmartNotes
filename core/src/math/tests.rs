@@ -6709,6 +6709,27 @@ fn mixed_antiderivatives_are_checked_by_exact_differentiation() {
 }
 
 #[test]
+fn fundamental_theorem_does_not_cross_zero_power_holes() {
+    // A zero-power body is not entire when the written base may be zero.
+    // A fixed endpoint at that zero has no integrand value.
+    for line in [
+        "d/dx (int_0^x t^0 dt) = x^0",
+        "d/dx (int_x^0 t^0 dt) = -x^0",
+        "d/dx (int_1^x (t-1)^0 dt) = (x-1)^0",
+    ] {
+        assert!(matches!(check_step(line, line), Step::Unsupported(_)), "{line}");
+    }
+    // The whole-line route remains valid when the zero-power base is
+    // proved nonzero everywhere, and ordinary positive powers are intact.
+    for line in [
+        "d/dx (int_0^x (t^2+1)^0 dt) = 1",
+        "d/dx (int_0^x t^2 dt) = x^2",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
 fn definite_integrals_use_an_exact_primitive_and_endpoints() {
     for line in [
         "int_0^1 x^2 dx = 1/3",

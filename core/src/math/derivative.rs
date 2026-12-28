@@ -1680,7 +1680,11 @@ pub(super) fn entire_everywhere(expr: &Expr) -> bool {
             entire_everywhere(a) && entire_everywhere(b)
         }
         Expr::Div(a, b) => entire_everywhere(a) && entire_everywhere(b) && always_nonzero(b),
-        Expr::Pow(base, by) => *by >= 0 && entire_everywhere(base),
+        Expr::Pow(base, by) => {
+            // Zero powers are entire only if the written base cannot vanish:
+            // 0^0 is undefined even when the simplified value would be 1.
+            *by >= 0 && entire_everywhere(base) && (*by != 0 || always_nonzero(base))
+        }
         Expr::Sin(arg) | Expr::Cos(arg) => entire_everywhere(arg),
         Expr::Exp(base, by) => {
             matches!(base.as_ref(), Expr::E) && entire_everywhere(by)
