@@ -210,6 +210,15 @@ impl Matrix {
 
 /// One exact rational entry or scalar factor, named for this lane.
 fn entry(text: &str) -> Result<Rational, StepError> {
+    // The reader can write a mathematical minus sign as well as a hyphen.
+    // Fold the leading sign here without broadening the rational grammar.
+    let normalized;
+    let text = if let Some(rest) = text.trim_start().strip_prefix('−') {
+        normalized = format!("-{rest}");
+        normalized.as_str()
+    } else {
+        text
+    };
     component(text).map_err(|error| match error {
         StepError::Overflow => StepError::Overflow,
         _ => StepError::UnsupportedMatrix,
@@ -507,10 +516,10 @@ pub fn is_claim(input: &str) -> bool {
 
 /// The trimmed inside of `name(...)` when `text` is that call.
 fn call_argument<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    if text.len() < name.len() + 2 || !text[..name.len()].eq_ignore_ascii_case(name) {
+    if !text.get(..name.len())?.eq_ignore_ascii_case(name) {
         return None;
     }
-    let rest = text[name.len()..].trim_start();
+    let rest = text.get(name.len()..)?.trim_start();
     Some(rest.strip_prefix('(')?.strip_suffix(')')?.trim())
 }
 

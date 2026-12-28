@@ -1707,6 +1707,26 @@ fn matrix_claims_are_proven_exactly() {
 }
 
 #[test]
+fn unicode_matrix_claims_are_safe() {
+    for line in [
+        "12×[[1]] = [[12]]",
+        "[[−1]]^T = [[−1]]",
+        "[[−1]] = [[−1]]",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+    for line in [
+        "[[−x]]^T = [[1]]",
+        "[[−]] = [[1]]",
+    ] {
+        assert!(
+            matches!(check_step(line, line), Step::Unsupported(_)),
+            "{line} must stay grey"
+        );
+    }
+}
+
+#[test]
 fn a_wrong_matrix_claim_is_red_with_exact_evidence() {
     let wrong = |line: &str| match check_step(line, line) {
         Step::Wrong { counterexample } => counterexample.integral_evidence().cloned(),
