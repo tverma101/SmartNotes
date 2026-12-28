@@ -1258,10 +1258,14 @@ pub struct App {
     pub(crate) minis: HashMap<(Id, usize), Mini>,
     /// Bytes the page-copy cache retains; bounded in `mini_ink`.
     pub(crate) minis_bytes: usize,
+    /// Page-copy cache keys, least recently used first.
+    pub(crate) mini_order: crate::lru::Lru<(Id, usize)>,
     /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
     pub(crate) ink_cache_bytes: usize,
+    /// Ink cache keys, least recently used first.
+    pub(crate) ink_order: crate::lru::Lru<(Id, usize)>,
     /// Note, grown view rect and pixel scale the scene ink was built for.
     /// Panning inside the overscan rect reuses the built layers without a
     /// rebuild or GPU upload; crossing an edge or changing zoom rebuilds.
@@ -1295,7 +1299,7 @@ pub struct App {
     typeset_cache: TypesetCache,
     /// Cache keys, least recently used first, so eviction drops one old
     /// entry at a time instead of the whole cache.
-    typeset_order: std::collections::VecDeque<(Id, usize, usize)>,
+    typeset_order: crate::lru::Lru<(Id, usize, usize)>,
     /// Clean copies being made off the drawing path, and their results.
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
@@ -1639,8 +1643,10 @@ impl App {
             playing: None,
             minis: HashMap::new(),
             minis_bytes: 0,
+            mini_order: Default::default(),
             ink_cache: HashMap::new(),
             ink_cache_bytes: 0,
+            ink_order: Default::default(),
             ink_view: None,
             ink_faded: 0.0,
             names: Default::default(),
@@ -1743,6 +1749,7 @@ impl App {
         self.travel = None;
         self.minis.clear();
         self.minis_bytes = 0;
+        self.mini_order.clear();
         self.camera = self.rest();
         self.dirty = true;
         self.ink_stale = true;
@@ -1864,6 +1871,7 @@ impl App {
         self.spent = None;
         self.ink_cache.clear();
         self.ink_cache_bytes = 0;
+        self.ink_order.clear();
         self.ink_view = None;
         self.ink_faded = 0.0;
         self.ink_stale = true;
@@ -2237,6 +2245,7 @@ impl App {
             n.forget_verdicts();
         }
         self.read_cache = crate::reader::Cache::new();
+        self.live_answers.clear();
         self.invalidate_reader(false);
         // Clear any stuck in-flight batch on disable/delete so re-enabling
         // or re-downloading the reader starts cleanly without waiting on a
@@ -3756,7 +3765,41 @@ impl App {
         }
         self.names.borrow_mut().remove(&n.id);
         self.read.forget_note(n.id);
+        self.prune_note_caches(n.id);
         self.picked = Picked::default();
+    }
+
+    /// Drops every per-note cached value for `id` after the note is deleted.
+    fn prune_note_caches(&mut self, id: Id) {
+        self.read_cache.forget_note(id);
+        self.live_answers.retain(|(note, _), _| *note != id);
+        self.dismissed_tips.retain(|(note, _, _, _)| *note != id);
+        self.typeset_cache.retain(|(note, _, _), _| *note != id);
+        self.typeset_order.retain(|(note, _, _)| *note != id);
+        let mini_keys: Vec<(Id, usize)> = self
+            .minis
+            .keys()
+            .filter(|(note, _)| *note == id)
+            .copied()
+            .collect();
+        for key in mini_keys {
+            if let Some(old) = self.minis.remove(&key) {
+                self.minis_bytes = self.minis_bytes.saturating_sub(old.bytes());
+            }
+        }
+        self.mini_order.retain(|(note, _)| *note != id);
+        let ink_keys: Vec<(Id, usize)> = self
+            .ink_cache
+            .keys()
+            .filter(|(note, _)| *note == id)
+            .copied()
+            .collect();
+        for key in ink_keys {
+            if let Some(old) = self.ink_cache.remove(&key) {
+                self.ink_cache_bytes = self.ink_cache_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.ink_order.retain(|(note, _)| *note != id);
     }
 
     /// Destroys a batch of notes in one pass so shared assets and clips are
@@ -3805,6 +3848,7 @@ impl App {
                 }
                 self.names.borrow_mut().remove(&n.id);
                 self.read.forget_note(n.id);
+                self.prune_note_caches(n.id);
             } else {
                 failed = true;
                 survivors.push((idx, n));
@@ -7691,35 +7735,21 @@ impl App {
             _ => None,
         };
         if let Some(cached) = hit {
-            self.touch_typeset(key);
+            self.typeset_order.touch(&key);
             return cached;
         }
         let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
-        if self.typeset_cache.insert(key, (text, lay.clone())).is_some() {
-            self.touch_typeset(key);
-        } else {
-            self.typeset_order.push_back(key);
-            while self.typeset_cache.len() > MAX_TYPESET {
-                match self.typeset_order.pop_front() {
-                    Some(old) => {
-                        self.typeset_cache.remove(&old);
-                    }
-                    None => break,
+        self.typeset_cache.insert(key, (text, lay.clone()));
+        self.typeset_order.touch(&key);
+        while self.typeset_cache.len() > MAX_TYPESET {
+            match self.typeset_order.pop_oldest() {
+                Some(old) => {
+                    self.typeset_cache.remove(&old);
                 }
+                None => break,
             }
         }
         lay
-    }
-
-    /// Mark one cache entry most recently used.
-    fn touch_typeset(&mut self, key: (Id, usize, usize)) {
-        if let Some(at) = self.typeset_order.iter().position(|k| *k == key) {
-            if let Some(k) = self.typeset_order.remove(at) {
-                self.typeset_order.push_back(k);
-            }
-        } else {
-            self.typeset_order.push_back(key);
-        }
     }
 
     /// Whether any line of a question can be shown typeset.

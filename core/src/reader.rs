@@ -394,7 +394,7 @@ impl LineReadCache {
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {
     entries: HashMap<(Id, usize), Entry>,
-    order: VecDeque<(Id, usize)>,
+    order: crate::lru::Lru<(Id, usize)>,
     capacity: usize,
     stats: Stats,
 }
@@ -434,9 +434,9 @@ struct Entry {
     reader: u32,
     format: TextFormat,
     reads: HashMap<u64, Read>,
-    read_order: VecDeque<u64>,
+    read_order: crate::lru::Lru<u64>,
     proofs: HashMap<ProofKey, Vec<LineState>>,
-    proof_order: VecDeque<ProofKey>,
+    proof_order: crate::lru::Lru<ProofKey>,
     steps: CheckCache,
 }
 
@@ -446,9 +446,9 @@ impl Default for Entry {
             reader: 1,
             format: TextFormat::Exact,
             reads: HashMap::new(),
-            read_order: VecDeque::new(),
+            read_order: crate::lru::Lru::new(),
             proofs: HashMap::new(),
-            proof_order: VecDeque::new(),
+            proof_order: crate::lru::Lru::new(),
             steps: CheckCache::new(),
         }
     }
@@ -456,13 +456,13 @@ impl Default for Entry {
 
 impl Cache {
     pub fn new() -> Self {
-        Cache { entries: HashMap::new(), order: VecDeque::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
+        Cache { entries: HashMap::new(), order: crate::lru::Lru::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
     }
 
     pub fn set_capacity(&mut self, questions: usize) {
         self.capacity = questions.max(1);
         while self.entries.len() > self.capacity {
-            if let Some(old) = self.order.pop_front() {
+            if let Some(old) = self.order.pop_oldest() {
                 self.entries.remove(&old);
             }
         }
@@ -610,8 +610,9 @@ impl Cache {
                 freeform,
                 blocks.clone(),
             );
-            let states = if let Some(states) = entry.proofs.get(&key) {
-                states.clone()
+            let states = if entry.proofs.contains_key(&key) {
+                entry.proof_order.touch(&key);
+                entry.proofs[&key].clone()
             } else {
                 proofs += 1;
                 let states = if freeform {
@@ -652,14 +653,23 @@ impl Cache {
         Outcome { states, texts, answers }
     }
 
+    /// Drops every cached question for one note, called when the note is
+    /// deleted so its readings and proofs do not stay resident.
+    pub fn forget_note(&mut self, note: Id) {
+        self.entries.retain(|(id, _), _| *id != note);
+        self.order.retain(|(id, _)| *id != note);
+    }
+
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
-        if !self.entries.contains_key(&key) {
+        if self.entries.contains_key(&key) {
+            self.order.touch(&key);
+        } else {
             while self.entries.len() >= self.capacity {
-                let Some(old) = self.order.pop_front() else { break };
+                let Some(old) = self.order.pop_oldest() else { break };
                 self.entries.remove(&old);
             }
             self.entries.insert(key, Entry::default());
-            self.order.push_back(key);
+            self.order.touch(&key);
         }
         self.entries.get_mut(&key).expect("entry")
     }
@@ -684,31 +694,35 @@ impl Entry {
     }
 
     fn read(&mut self, input: &Input, reader: &mut dyn LineReader, misses: &mut usize) -> Read {
-        if let Some(read) = self.reads.get(&input.fingerprint) {
-            return read.clone();
+        if self.reads.contains_key(&input.fingerprint) {
+            self.read_order.touch(&input.fingerprint);
+            return self.reads[&input.fingerprint].clone();
         }
         *misses += 1;
         // The reader's one declaration governs every line; a read carries
         // text and confidence only.
         let read = reader.read(input);
-        if self.reads.len() >= MAX_READS {
-            if let Some(old) = self.read_order.pop_front() {
-                self.reads.remove(&old);
-            }
+        while self.reads.len() >= MAX_READS {
+            let Some(old) = self.read_order.pop_oldest() else { break };
+            self.reads.remove(&old);
         }
         self.reads.insert(input.fingerprint, read.clone());
-        self.read_order.push_back(input.fingerprint);
+        self.read_order.touch(&input.fingerprint);
         read
     }
 
     fn remember(&mut self, key: ProofKey, states: &[LineState]) {
-        if self.proofs.len() >= MAX_PROOFS {
-            if let Some(old) = self.proof_order.pop_front() {
-                self.proofs.remove(&old);
-            }
+        if self.proofs.contains_key(&key) {
+            self.proof_order.touch(&key);
+            self.proofs.insert(key, states.to_vec());
+            return;
+        }
+        while self.proofs.len() >= MAX_PROOFS {
+            let Some(old) = self.proof_order.pop_oldest() else { break };
+            self.proofs.remove(&old);
         }
         self.proofs.insert(key.clone(), states.to_vec());
-        self.proof_order.push_back(key);
+        self.proof_order.touch(&key);
     }
 }
 
