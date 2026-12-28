@@ -455,9 +455,10 @@ complex roots of equations and a bare variable `i` stay grey by name.
 
 **Summary:** covered for bracket vectors (add, dot, scalar multiple) and
 for matrices written as nested brackets (add, subtract, scalar multiple,
-product, including non-square products), with exact rational entries. A
-size mismatch stays grey, as do determinants, inverses and augmented
-systems. **Next step:** none.
+product including non-square products, determinant, inverse, transpose),
+with exact rational entries. A size mismatch, a non-square determinant or
+inverse, a singular inverse and augmented systems stay grey.
+**Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -473,6 +474,13 @@ systems. **Next step:** none.
 | 2*[[1,2],[3,4]] = [[2,4],[6,8]] → 2*[[1,2],[3,4]] = [[2,4],[6,9]] | red |
 | [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]] | green |
 | [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,50]] → [[1,2],[3,4]] * [[5,6],[7,8]] = [[19,22],[43,51]] | red |
+| det([[1,2],[3,4]]) = -2 | green |
+| det([[1,2],[3,4]]) = -2 → det([[1,2],[3,4]]) = 2 | red |
+| [[1,2],[3,4]]^-1 = [[-2,1],[3/2,-1/2]] | green |
+| [[1,2],[3,4]]^-1 = [[-2,1],[3/2,-1/2]] → [[1,2],[3,4]]^-1 = [[-2,1],[3/2,1/2]] | red |
+| [[1,2],[3,4]]^T = [[1,3],[2,4]] | green |
+| [[1,2],[3,4]]^T = [[1,3],[2,4]] → [[1,2],[3,4]]^T = [[1,3],[2,5]] | red |
+| [[1,2],[2,4]]^-1 = [[0,0],[0,0]] | grey |
 | [[1,2],[3,4]] + [[1,1]] = [[2,3],[4,5]] | grey |
 
 ## Probability and statistics

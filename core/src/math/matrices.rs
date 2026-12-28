@@ -15,12 +15,16 @@
 //! - `[[1, 2], [3, 4]] - [[1, 1], [1, 1]] = [[0, 1], [2, 3]]`
 //! - `2*[[1, 2], [3, 4]] = [[2, 4], [6, 8]]` and `[[1, 2], [3, 4]]*2`
 //! - `[[1, 2], [3, 4]] * [[1, 0], [0, 1]] = [[1, 2], [3, 4]]`
+//! - `det([[1, 2], [3, 4]]) = -2`, `|[[1, 2], [3, 4]]| = -2`
+//! - `[[1, 2], [3, 4]]^-1 = [[-2, 1], [3/2, -1/2]]` and `inverse(...)`
+//! - `[[1, 2], [3, 4]]^T = [[1, 3], [2, 4]]` and `transpose(...)`
 //!
 //! Everything outside that slice stays grey: an operation whose sizes do
 //! not fit (adding unlike shapes, a product with unlike inner
-//! dimensions), a ragged or malformed matrix, a variable or decimal
-//! entry, more than five rows or entries in a row, determinants,
-//! inverses, transposes, chains of operations and any overflow.
+//! dimensions, a determinant or inverse of a non-square matrix), a
+//! singular inverse, a ragged or malformed matrix, a variable or decimal
+//! entry, more than five rows or entries in a row, chains of operations
+//! and any overflow.
 
 use super::evidence::MatrixEvidence;
 use super::vectors::{component, vector};
@@ -85,6 +89,107 @@ impl Matrix {
             out.push(scaled);
         }
         Ok(Matrix { rows: out })
+    }
+
+    fn transpose(&self) -> Self {
+        let mut rows = Vec::with_capacity(self.ncols());
+        for col in 0..self.ncols() {
+            let mut row = Vec::with_capacity(self.nrows());
+            for source in &self.rows {
+                row.push(source[col]);
+            }
+            rows.push(row);
+        }
+        Matrix { rows }
+    }
+
+    fn determinant(&self) -> Result<Rational, StepError> {
+        if self.nrows() != self.ncols() {
+            return Err(StepError::UnsupportedMatrix);
+        }
+        let size = self.nrows();
+        if size == 1 {
+            return Ok(self.rows[0][0]);
+        }
+        if size == 2 {
+            let a = self.rows[0][0].times(self.rows[1][1]);
+            let b = self.rows[0][1].times(self.rows[1][0]);
+            return a
+                .and_then(|a| b.and_then(|b| a.minus(b)))
+                .ok_or(StepError::Overflow);
+        }
+        let mut total = Rational::ZERO;
+        for col in 0..size {
+            let entry = self.rows[0][col];
+            if entry.is_zero() {
+                continue;
+            }
+            let mut minor = Vec::with_capacity(size - 1);
+            for row in &self.rows[1..] {
+                let mut kept = Vec::with_capacity(size - 1);
+                for (index, value) in row.iter().enumerate() {
+                    if index != col {
+                        kept.push(*value);
+                    }
+                }
+                minor.push(kept);
+            }
+            let cofactor = Matrix { rows: minor }.determinant()?;
+            let term = entry.times(cofactor).ok_or(StepError::Overflow)?;
+            total = if col % 2 == 0 {
+                total.plus(term)
+            } else {
+                total.minus(term)
+            }
+            .ok_or(StepError::Overflow)?;
+        }
+        Ok(total)
+    }
+
+    fn inverse(&self) -> Result<Self, StepError> {
+        if self.nrows() != self.ncols() {
+            return Err(StepError::UnsupportedMatrix);
+        }
+        let size = self.nrows();
+        let mut aug: Vec<Vec<Rational>> = Vec::with_capacity(size);
+        for (index, row) in self.rows.iter().enumerate() {
+            let mut wide = row.clone();
+            wide.extend((0..size).map(|col| {
+                if col == index {
+                    Rational::ONE
+                } else {
+                    Rational::ZERO
+                }
+            }));
+            aug.push(wide);
+        }
+        for col in 0..size {
+            let pivot = (col..size)
+                .find(|&row| !aug[row][col].is_zero())
+                .ok_or(StepError::UnsupportedMatrix)?;
+            aug.swap(col, pivot);
+            let divisor = aug[col][col];
+            for value in &mut aug[col] {
+                *value = value.over(divisor).ok_or(StepError::Overflow)?;
+            }
+            let pivot_row = aug[col].clone();
+            for (row, slots) in aug.iter_mut().enumerate() {
+                if row == col {
+                    continue;
+                }
+                let factor = slots[col];
+                if factor.is_zero() {
+                    continue;
+                }
+                for (slot, pivot_value) in slots.iter_mut().zip(pivot_row.iter()) {
+                    let term = factor.times(*pivot_value).ok_or(StepError::Overflow)?;
+                    *slot = slot.minus(term).ok_or(StepError::Overflow)?;
+                }
+            }
+        }
+        Ok(Matrix {
+            rows: aug.into_iter().map(|row| row[size..].to_vec()).collect(),
+        })
     }
 
     fn product(&self, other: &Self) -> Result<Self, StepError> {
@@ -386,9 +491,84 @@ pub fn is_claim(input: &str) -> bool {
     if prefix.is_empty() || prefix == "|" || prefix == "-" {
         return true;
     }
+    if let Some(name) = prefix.strip_suffix('(').map(str::trim_end) {
+        if ["det", "inverse", "inv", "transpose"]
+            .iter()
+            .any(|function| name.eq_ignore_ascii_case(function))
+        {
+            return true;
+        }
+    }
     match prefix.strip_suffix('*').or_else(|| prefix.strip_suffix('\u{d7}')) {
         Some(factor) => entry(factor).is_ok(),
         None => false,
+    }
+}
+
+/// The trimmed inside of `name(...)` when `text` is that call.
+fn call_argument<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    if text.len() < name.len() + 2 || !text[..name.len()].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let rest = text[name.len()..].trim_start();
+    Some(rest.strip_prefix('(')?.strip_suffix(')')?.trim())
+}
+
+/// The matrix inside determinant bars, `|[[...]]|`.
+fn bars_argument(text: &str) -> Option<&str> {
+    let inner = text.strip_prefix('|')?.strip_suffix('|')?.trim();
+    inner.starts_with('[').then_some(inner)
+}
+
+enum PowerOp {
+    Inverse,
+    Transpose,
+}
+
+/// The matrix before a power suffix such as `^-1` or `^T`, and the operation
+/// it names.
+fn power_suffix(text: &str) -> Option<(&str, PowerOp)> {
+    for (suffix, operation) in [
+        ("^-1", PowerOp::Inverse),
+        ("^{-1}", PowerOp::Inverse),
+        ("^T", PowerOp::Transpose),
+        ("^{T}", PowerOp::Transpose),
+        ("^t", PowerOp::Transpose),
+        ("^{t}", PowerOp::Transpose),
+    ] {
+        if let Some(base) = text.strip_suffix(suffix) {
+            let base = base.trim_end();
+            if base.starts_with('[') {
+                return Some((base, operation));
+            }
+        }
+    }
+    None
+}
+
+/// Compares a determinant with a written scalar, or reports the computed
+/// scalar against a written matrix, vector or other value.
+fn check_scalar(actual: Rational, right: &str) -> Result<MethodCheck, StepError> {
+    let text = right.trim();
+    if text.starts_with('[') {
+        let claimed = match claimed_side(text)? {
+            Claimed::Matrix(written) => written.render(),
+            Claimed::Rendered(rendered) => rendered,
+        };
+        return Ok(MethodCheck::Wrong {
+            evidence: IntegralEvidence::Matrix(MatrixEvidence::Shape {
+                actual: rational_text(actual),
+                claimed,
+            }),
+        });
+    }
+    let claimed = entry(text)?;
+    if actual == claimed {
+        Ok(MethodCheck::Right)
+    } else {
+        Ok(MethodCheck::Wrong {
+            evidence: IntegralEvidence::Matrix(MatrixEvidence::Value { actual, claimed }),
+        })
     }
 }
 
@@ -398,6 +578,30 @@ pub fn claim(input: &str) -> Result<MethodCheck, StepError> {
     let (left, right) = text
         .split_once('=')
         .ok_or(StepError::UnsupportedMatrix)?;
+    let left = left.trim();
+    if let Some(inner) = call_argument(left, "det").or_else(|| bars_argument(left)) {
+        let actual = matrix(inner)?.determinant()?;
+        return check_scalar(actual, right);
+    }
+    if let Some(inner) = call_argument(left, "inverse").or_else(|| call_argument(left, "inv")) {
+        let actual = matrix(inner)?.inverse()?;
+        let written = claimed_side(right)?;
+        return Ok(check_matrices(&actual, &written));
+    }
+    if let Some(inner) = call_argument(left, "transpose") {
+        let actual = matrix(inner)?.transpose();
+        let written = claimed_side(right)?;
+        return Ok(check_matrices(&actual, &written));
+    }
+    if let Some((inner, operation)) = power_suffix(left) {
+        let base = matrix(inner)?;
+        let actual = match operation {
+            PowerOp::Inverse => base.inverse()?,
+            PowerOp::Transpose => base.transpose(),
+        };
+        let written = claimed_side(right)?;
+        return Ok(check_matrices(&actual, &written));
+    }
     let actual = left_value(left)?;
     let written = claimed_side(right)?;
     Ok(check_matrices(&actual, &written))
