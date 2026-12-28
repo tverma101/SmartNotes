@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Online explanations, only to the provider address the writer set. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The tablet's own lock screen, for a forgotten PIN. Android asks the writer nothing for this one. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <queries>
