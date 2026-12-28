@@ -1917,11 +1917,13 @@ impl App {
 /// Maps a character span `(start, end)` in a read transcript onto the world
 /// bounding box of the matching handwritten character(s) on `line_idx`.
 ///
-/// Groups the line's ink strokes left-to-right into glyph clusters (merging
-/// horizontally overlapping strokes like `=`, `+`, `×`). When the cluster count
-/// matches the non-whitespace character count, returns the exact union rect of
-/// those handwritten strokes; otherwise falls back to proportional x-bounds
-/// across the line's ink width.
+/// First asks `glyphs` for the exact strokes that drew the span, when it is
+/// sure of the match; an empty span becomes a caret in the gap. Otherwise
+/// groups the line's ink strokes left-to-right into glyph clusters (merging
+/// horizontally overlapping strokes like `=`, `+`, `×`): when the cluster
+/// count matches the non-whitespace character count, returns the exact union
+/// rect of those strokes; or falls back to proportional x-bounds across the
+/// line's ink width.
 fn ink_wrong_rect(note: &crate::model::Note, q: usize, line_idx: usize, text: &str, span: (usize, usize)) -> Option<Rect> {
     let rows = note.rows(q);
     let group = rows.groups.get(line_idx)?;

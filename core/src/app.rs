@@ -6426,6 +6426,23 @@ impl App {
         } else {
             (None, None, None, None)
         };
+        // A dropped term leaves nothing to outline. When the exact locator
+        // proves the gap, pass an empty char span so the paper draws a caret.
+        let (wrong_text, wrong_span) = if wrong_span.is_none() && matches!(&state, LineState::Wrong { .. }) {
+            previous
+                .zip(current)
+                .and_then(|(prev, cur)| {
+                    let c = crate::insight::correction(prev, cur)?;
+                    if !c.sure || !c.wrong.is_empty() || c.wrong.start > cur.len() || !cur.is_char_boundary(c.wrong.start) {
+                        return None;
+                    }
+                    let at = cur[..c.wrong.start].chars().count();
+                    Some((Some(cur.to_string()), Some((at, at))))
+                })
+                .unwrap_or((wrong_text, wrong_span))
+        } else {
+            (wrong_text, wrong_span)
+        };
         let final_answer = ghost_text
             .as_deref()
             .and_then(crate::steps::proved_answer)
@@ -9283,6 +9300,35 @@ mod tests {
 
     /// Two buttons can share one `Hit` (Add page in the panel and at the
     /// page end). Tapping both before the next layout must run both.
+    #[test]
+    fn a_dropped_term_gives_a_caret_span() {
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.new_note();
+        let Screen::Note(i) = app.screen else { panic!("a note is open") };
+        app.notes[i].questions.push(Question {
+            frame: crate::draw::rect(20.0, 20.0, 600.0, 400.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto: false,
+        });
+        let q = app.notes[i].questions.len() - 1;
+        let (prev, cur) = ("x^2 + 3x + 2 = 0", "x^2 + 2 = 0");
+        let states = crate::check::check(&[prev, cur]).lines;
+        assert!(matches!(states.get(1), Some(LineState::Wrong { .. })));
+        app.notes[i].line_texts.insert(q, vec![prev.to_string(), cur.to_string()]);
+        assert!(app.notes[i].set_line_states(q, states));
+        let fb = app.live_feedback(i, q, 1);
+        let c = crate::insight::correction(prev, cur).expect("dropped term correction");
+        assert!(c.sure && c.wrong.is_empty());
+        let at = cur[..c.wrong.start].chars().count();
+        assert_eq!(fb.wrong_text.as_deref(), Some(cur));
+        assert_eq!(fb.wrong_span, Some((at, at)), "a missing term leaves an empty span for the caret");
+    }
+
     #[test]
     fn two_buttons_with_one_hit_both_act() {
         let mut app = App::new(1200.0, 750.0, 2.0);

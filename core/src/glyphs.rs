@@ -1638,8 +1638,8 @@ fn solve(text: &str, strokes: &[Rect]) -> Option<Vec<(Tok, Assign)>> {
     Some(p.toks.into_iter().zip(sol).collect())
 }
 
-/// The strokes that drew the characters in `span` of `text`, or None
-/// when they cannot be told apart for certain (see the module note).
+/// The strokes that drew the characters in `span`, a byte range of `text`,
+/// or None when they cannot be told apart for certain (see the module note).
 pub fn strokes_of(text: &str, span: Range<usize>, strokes: &[Rect]) -> Option<Vec<usize>> {
     if span.start >= span.end || span.end > text.len() {
         return None;
