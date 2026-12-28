@@ -134,10 +134,21 @@ pub struct Derivation {
 #[derive(Default)]
 pub struct CheckCache {
     steps: HashMap<u64, (String, String, Step)>,
+    step_order: std::collections::VecDeque<u64>,
     claims: HashMap<u64, (String, LineState)>,
+    claim_order: std::collections::VecDeque<u64>,
     flags: HashMap<String, u32>,
+    flag_order: std::collections::VecDeque<String>,
     hits: usize,
     misses: usize,
+}
+
+/// Moves a cache key to the back of a least-recently-used order.
+fn touch_cache_order<K: PartialEq>(order: &mut std::collections::VecDeque<K>, key: K) {
+    if let Some(at) = order.iter().position(|k| *k == key) {
+        order.remove(at);
+    }
+    order.push_back(key);
 }
 
 const MAX_CACHED_STEPS: usize = 4096;
@@ -229,12 +240,19 @@ fn cached_flags(cache: &mut Option<&mut CheckCache>, line: &str) -> u32 {
     let Some(cache) = cache.as_deref_mut() else {
         return line_flags(line);
     };
-    if let Some(flags) = cache.flags.get(line) {
-        return *flags;
+    if let Some(flags) = cache.flags.get(line).copied() {
+        touch_cache_order(&mut cache.flag_order, line.to_string());
+        return flags;
     }
     let flags = line_flags(line);
-    if cache.flags.len() >= MAX_CACHED_FLAGS {
-        cache.flags.clear();
+    if cache.flags.contains_key(line) {
+        touch_cache_order(&mut cache.flag_order, line.to_string());
+    } else {
+        while cache.flags.len() >= MAX_CACHED_FLAGS {
+            let Some(old) = cache.flag_order.pop_front() else { break };
+            cache.flags.remove(&old);
+        }
+        cache.flag_order.push_back(line.to_string());
     }
     cache.flags.insert(line.to_string(), flags);
     flags
@@ -266,12 +284,19 @@ fn cached_step(cache: &mut Option<&mut CheckCache>, previous: &str, current: &st
         .map(|entry| entry.2.clone());
     if let Some(step) = hit {
         cache.hits += 1;
+        touch_cache_order(&mut cache.step_order, key);
         return step;
     }
     cache.misses += 1;
     let step = check_step(previous, current);
-    if cache.steps.len() >= MAX_CACHED_STEPS {
-        cache.steps.clear();
+    if cache.steps.contains_key(&key) {
+        touch_cache_order(&mut cache.step_order, key);
+    } else {
+        while cache.steps.len() >= MAX_CACHED_STEPS {
+            let Some(old) = cache.step_order.pop_front() else { break };
+            cache.steps.remove(&old);
+        }
+        cache.step_order.push_back(key);
     }
     cache.steps.insert(key, (previous.to_string(), current.to_string(), step.clone()));
     step
@@ -293,12 +318,19 @@ fn cached_line(
         .map(|entry| entry.1.clone());
     if let Some(state) = hit {
         cache.hits += 1;
+        touch_cache_order(&mut cache.claim_order, key);
         return state;
     }
     cache.misses += 1;
     let state = make(line);
-    if cache.claims.len() >= MAX_CACHED_CLAIMS {
-        cache.claims.clear();
+    if cache.claims.contains_key(&key) {
+        touch_cache_order(&mut cache.claim_order, key);
+    } else {
+        while cache.claims.len() >= MAX_CACHED_CLAIMS {
+            let Some(old) = cache.claim_order.pop_front() else { break };
+            cache.claims.remove(&old);
+        }
+        cache.claim_order.push_back(key);
     }
     cache.claims.insert(key, (line.to_string(), state.clone()));
     state

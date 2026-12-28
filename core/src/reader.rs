@@ -610,8 +610,9 @@ impl Cache {
                 freeform,
                 blocks.clone(),
             );
-            let states = if let Some(states) = entry.proofs.get(&key) {
-                states.clone()
+            let states = if entry.proofs.contains_key(&key) {
+                touch_order(&mut entry.proof_order, key.clone());
+                entry.proofs[&key].clone()
             } else {
                 proofs += 1;
                 let states = if freeform {
@@ -652,8 +653,17 @@ impl Cache {
         Outcome { states, texts, answers }
     }
 
+    /// Drops every cached question for one note, called when the note is
+    /// deleted so its readings and proofs do not stay resident.
+    pub fn forget_note(&mut self, note: Id) {
+        self.entries.retain(|(id, _), _| *id != note);
+        self.order.retain(|(id, _)| *id != note);
+    }
+
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
-        if !self.entries.contains_key(&key) {
+        if self.entries.contains_key(&key) {
+            touch_order(&mut self.order, key);
+        } else {
             while self.entries.len() >= self.capacity {
                 let Some(old) = self.order.pop_front() else { break };
                 self.entries.remove(&old);
@@ -663,6 +673,14 @@ impl Cache {
         }
         self.entries.get_mut(&key).expect("entry")
     }
+}
+
+/// Moves a key to the back of a least-recently-used order.
+fn touch_order<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
+    if let Some(at) = order.iter().position(|k| *k == key) {
+        order.remove(at);
+    }
+    order.push_back(key);
 }
 
 impl Default for Cache {
@@ -684,17 +702,17 @@ impl Entry {
     }
 
     fn read(&mut self, input: &Input, reader: &mut dyn LineReader, misses: &mut usize) -> Read {
-        if let Some(read) = self.reads.get(&input.fingerprint) {
-            return read.clone();
+        if self.reads.contains_key(&input.fingerprint) {
+            touch_order(&mut self.read_order, input.fingerprint);
+            return self.reads[&input.fingerprint].clone();
         }
         *misses += 1;
         // The reader's one declaration governs every line; a read carries
         // text and confidence only.
         let read = reader.read(input);
-        if self.reads.len() >= MAX_READS {
-            if let Some(old) = self.read_order.pop_front() {
-                self.reads.remove(&old);
-            }
+        while self.reads.len() >= MAX_READS {
+            let Some(old) = self.read_order.pop_front() else { break };
+            self.reads.remove(&old);
         }
         self.reads.insert(input.fingerprint, read.clone());
         self.read_order.push_back(input.fingerprint);
@@ -702,10 +720,14 @@ impl Entry {
     }
 
     fn remember(&mut self, key: ProofKey, states: &[LineState]) {
-        if self.proofs.len() >= MAX_PROOFS {
-            if let Some(old) = self.proof_order.pop_front() {
-                self.proofs.remove(&old);
-            }
+        if self.proofs.contains_key(&key) {
+            touch_order(&mut self.proof_order, key.clone());
+            self.proofs.insert(key, states.to_vec());
+            return;
+        }
+        while self.proofs.len() >= MAX_PROOFS {
+            let Some(old) = self.proof_order.pop_front() else { break };
+            self.proofs.remove(&old);
         }
         self.proofs.insert(key.clone(), states.to_vec());
         self.proof_order.push_back(key);

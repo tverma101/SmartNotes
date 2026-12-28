@@ -91,14 +91,16 @@ fn set_bytes(set: &Set) -> usize {
 type LaidOut = std::collections::HashMap<u64, (RunsKey, std::rc::Rc<Vec<Run>>, usize)>;
 
 thread_local! {
-    /// Laid-out boxes by their exact inputs. A frame reuses them until the
-    /// text, size, room or look changes, instead of rewrapping every frame.
-    static LAID_OUT: std::cell::RefCell<LaidOut> = std::cell::RefCell::new(LaidOut::new());
+    /// Laid-out boxes by their exact inputs, and their least-recently-used
+    /// order. A frame reuses them until the text, size, room or look changes,
+    /// instead of rewrapping every frame.
+    static LAID_OUT: std::cell::RefCell<(LaidOut, std::collections::VecDeque<u64>)> =
+        std::cell::RefCell::new((LaidOut::new(), std::collections::VecDeque::new()));
 }
 
 #[cfg(test)]
 fn laid_out_bytes() -> usize {
-    LAID_OUT.with(|cache| cache.borrow().values().map(|e| e.2).sum())
+    LAID_OUT.with(|cache| cache.borrow().0.values().map(|e| e.2).sum())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -797,10 +799,15 @@ fn checks_exact(text: &str) -> Vec<Option<LineState>> {
 pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32, sums: bool) -> std::rc::Rc<Vec<Run>> {
     let (sb, rb) = (size.to_bits(), room.to_bits());
     let hash = runs_hash(text, sb, rb, ticks, sums, look);
-    LAID_OUT.with(|cache| {
-        let mut cache = cache.borrow_mut();
+    LAID_OUT.with(|state| {
+        let mut state = state.borrow_mut();
+        let (cache, order) = &mut *state;
         if let Some((key, laid, _)) = cache.get(&hash) {
             if key.text == text && key.size == sb && key.room == rb && key.ticks == ticks && key.sums == sums && key.look == *look {
+                if let Some(at) = order.iter().position(|k| *k == hash) {
+                    order.remove(at);
+                }
+                order.push_back(hash);
                 return laid.clone();
             }
         }
@@ -809,14 +816,26 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
         let bytes = laid_bytes(&key, &laid);
         // A layout bigger than the whole budget is used uncached, so one
         // huge text is never pinned verbatim. Otherwise make room by
-        // dropping single entries, keeping the rest of the hot set.
+        // dropping least-recently-used entries one at a time.
         if bytes <= MAX_LAID_BYTES {
             let mut total: usize = cache.values().map(|e| e.2).sum();
+            if let Some((_, _, old)) = cache.remove(&hash) {
+                total -= old;
+                if let Some(at) = order.iter().position(|k| *k == hash) {
+                    order.remove(at);
+                }
+            }
             while !cache.is_empty() && (cache.len() >= MAX_LAID || total + bytes > MAX_LAID_BYTES) {
-                let victim = *cache.keys().next().expect("checked non-empty");
-                total -= cache.remove(&victim).expect("victim was there").2;
+                let Some(victim) = order.pop_front() else {
+                    cache.clear();
+                    break;
+                };
+                if let Some(old) = cache.remove(&victim) {
+                    total -= old.2;
+                }
             }
             cache.insert(hash, (key, laid.clone(), bytes));
+            order.push_back(hash);
         }
         laid
     })
