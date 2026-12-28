@@ -49,6 +49,7 @@ JAR="$(newest "$SDK/platforms")/android.jar"
 BIN="$(newest "$NDK/toolchains/llvm/prebuilt")/bin"
 KEY="${KEYSTORE:-$HOME/.android/debug.keystore}"
 OUT=build
+. ./build-checks.sh
 FEATURES=""
 # Play has required new apps and updates to target Android 16 (API 36)
 # since 31 August 2026. minSdk stays 30 (Android 11): nothing the app
@@ -78,9 +79,16 @@ if [ -n "$HEAD_CODE" ] && [ "$VERSION_CODE" != "$HEAD_CODE" ] && [ "$VERSION_COD
 fi
 
 check_sha() {
-    actual=$(shasum -a 256 "$2" | awk '{print $1}')
-    if [ "$actual" != "$1" ]; then
-        echo "SHA-256 mismatch for $2: got $actual" >&2
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$2" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$2" | awk '{print $1}')
+    else
+        echo "no SHA-256 tool found (need sha256sum or shasum)" >&2
+        exit 1
+    fi
+    if [ -z "$actual" ] || [ "$actual" != "$1" ]; then
+        echo "SHA-256 mismatch for $2: got ${actual:-nothing}" >&2
         exit 1
     fi
 }
@@ -140,24 +148,6 @@ if [ -n "$READER_BUNDLE" ]; then
     done
     SMARTNOTES_ONNX_READER=1
 fi
-
-# Every LOAD segment of every .so under $1 must be at least 16 KB
-# aligned (segment alignment >= 16384 and p_vaddr == p_offset modulo
-# the alignment): Play requires 16 KB page-size support for apps
-# targeting API 35+, and a bundle carrying an unaligned library is
-# rejected. Fails the build on the first offender.
-check_16kb() {
-    find "$1" -name '*.so' | while read -r so; do
-        "$BIN/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { print $2, $3, $NF }' \
-        | while read -r off vaddr align; do
-            a=$((align))
-            if [ "$a" -lt 16384 ] || [ $((off % a)) -ne $((vaddr % a)) ]; then
-                echo "not 16 KB aligned: $so (LOAD align $align)" >&2
-                exit 1
-            fi
-        done || exit 1
-    done
-}
 
 # Release-bundle signing setup, validated before the long cargo build
 # so a misconfigured or debug-key-signed release fails fast. Passwords
@@ -229,6 +219,10 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     fi
 fi
 
+# Refuse a second build of the same worktree before changing any output.
+acquire_build_lock "$OUT"
+# Never dex stale class files from an earlier source tree.
+rm -rf "$OUT/classes"
 mkdir -p "$OUT/classes" "$OUT/apk/lib/arm64-v8a"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android30-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
@@ -353,6 +347,15 @@ fi
 ONNX_SO=""
 if [ "${SMARTNOTES_ONNX_READER:-}" = "1" ]; then ONNX_SO="lib/arm64-v8a/libonnxruntime.so"; fi
 
+# Validate exactly the libraries that either package will carry. The ONNX
+# archive may be left on disk by a prior opt-in build, but isn't selected
+# for an ordinary build.
+if [ -n "$ONNX_SO" ]; then
+    check_16kb "$OUT/apk/lib/arm64-v8a/libsmartnotes.so" "$OUT/apk/$ONNX_SO"
+else
+    check_16kb "$OUT/apk/lib/arm64-v8a/libsmartnotes.so"
+fi
+
 if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     # Release bundle: proto-format linking makes a base module zip;
     # dex and libraries join it, pinned bundletool wraps the module
@@ -370,7 +373,6 @@ if [ "${SMARTNOTES_BUNDLE:-}" = "1" ]; then
     rm -f "$OUT/base.zip"
     (cd "$OUT/module" && zip -q0 ../base.zip -r .)
     (cd "$OUT/apk" && zip -q0 ../base.zip lib/arm64-v8a/libsmartnotes.so $ONNX_SO)
-    check_16kb "$OUT/apk/lib"
     BT_VERSION="1.18.3"
     BT_SHA="a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
     BT_CACHE="${SMARTNOTES_CACHE:-$HOME/Library/Caches/smartnotes-build}"
