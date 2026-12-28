@@ -142,7 +142,7 @@ fn optimisation_steps(page: &[&str]) -> Option<Vec<Step>> {
         return None;
     }
     let root = c0.negated()?.over(coeff)?;
-    if root.denom() > 1_000_000 || root.numer().abs() > 1_000_000 {
+    if root.denom() > 1_000_000 || root.numer().unsigned_abs() > 1_000_000 {
         return None;
     }
     let solve_v = Step::new(format!("{v} = {}", render(&solved)), format!("Solve for {v}."));
@@ -1124,7 +1124,7 @@ fn rebuild_sum(terms: &[(Rational, A)]) -> A {
 
 /// One term carrying its coefficient; negative stays a negation.
 fn term_with_coeff(coeff: Rational, rest: &A) -> A {
-    let absolute = coeff.numer().abs();
+    let absolute = coeff.numer().checked_abs().unwrap_or(i128::MAX);
     let mag = Rational::new(absolute, coeff.denom()).unwrap_or(Rational::ONE);
     let body = if matches!(rest, A::Num(ref r) if r.numer() == r.denom()) {
         A::Num(mag)
@@ -1554,36 +1554,18 @@ fn eval_with(e: &A, vars: &BTreeMap<char, Rational>) -> Option<Rational> {
     match &text {
         A::Sqrt(inner) => {
             let r = eval_with(inner, vars)?;
-            exact_root(r)
+            r.exact_sqrt()
         }
         A::PowR(base, r) => {
             let b = eval_with(base, vars)?;
             if *r == Rational::new(1, 2).unwrap_or(Rational::ZERO) {
-                exact_root(b)
+                b.exact_sqrt()
             } else {
                 None
             }
         }
         _ => None,
     }
-}
-
-/// The exact square root of a rational square, when it has one.
-fn exact_root(r: Rational) -> Option<Rational> {
-    fn root(n: i128) -> Option<i128> {
-        if n < 0 {
-            return None;
-        }
-        let mut guess = (n as f64).sqrt() as i128;
-        while guess * guess > n {
-            guess -= 1;
-        }
-        while (guess + 1) * (guess + 1) <= n {
-            guess += 1;
-        }
-        (guess * guess == n).then_some(guess)
-    }
-    Rational::new(root(r.numer())?, root(r.denom())?)
 }
 
 // ---- differentiating the relation ----
@@ -1949,15 +1931,14 @@ fn cancel_common(num: &A, den: &A) -> Option<A> {
     (render(&out) != render(&nice(&A::Div(Box::new(num.clone()), Box::new(den.clone()))))).then_some(out)
 }
 
-fn gcd(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
         let t = a % b;
         a = b;
         b = t;
     }
-    a
+    i128::try_from(a).unwrap_or(i128::MAX)
 }
 
 /// One term of each side divided by their shared letter powers.

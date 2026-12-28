@@ -257,6 +257,12 @@ fn a_wrong_step_is_worked_out_instead() {
 #[test]
 fn odd_input_never_panics() {
     let brackets = "(".repeat(400);
+    let huge = "170141183460469231731687303715884105727";
+    let large = "70000000000000000000000000000000000001";
+    let indefinite = format!("int 1/(x^2 + {huge}) dx");
+    let definite = format!("int_0^1 1/(x^2 + {huge}) dx = 0");
+    let curve = format!("f(x) = ({large}/4)x^2 + ({large}/3)x");
+    let _ = check(&[definite.as_str()]);
     let pages: Vec<Vec<&str>> = vec![
         vec![brackets.as_str()],
         vec!["d/dx ("],
@@ -264,6 +270,8 @@ fn odd_input_never_panics() {
         vec!["d/dx (x^999999999999999999999)"],
         vec!["\u{1f600} = \u{1f600}"],
         vec!["x^2 + y^2 = 25", "dy/dx ="],
+        vec![indefinite.as_str()],
+        vec![curve.as_str(), "f'(x) = 0"],
     ];
     for page in &pages {
         let _ = rest(page);

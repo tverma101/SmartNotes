@@ -98,7 +98,7 @@ fn higher(line: &str) -> Option<Vec<Step>> {
     }
     let mut rest = Polynomial::trimmed(p.clone());
     let mut found = rational_roots(&rest).ok()?;
-    found.sort_by(|a, b| (a.numer() * b.denom()).cmp(&(b.numer() * a.denom())));
+    found.sort_by(|a, b| super::cmp_rat(*a, *b));
     found.dedup();
     // `x` in front, then the factors from the left along the number line.
     let mut front = String::new();
@@ -368,7 +368,7 @@ fn finish_linear(mut steps: Vec<Step>, mut left: Poly, mut right: Poly) -> Optio
     if a != Rational::ONE {
         let why = if a == Rational::ONE.negated()? {
             "Multiply both sides by -1.".to_string()
-        } else if a.numer().abs() == 1 {
+        } else if a.numer().unsigned_abs() == 1 {
             format!("Multiply both sides by {}.", rat_text(Rational::ONE.over(a)?))
         } else {
             format!("Divide both sides by {}.", rat_text(a))
@@ -585,7 +585,7 @@ pub(super) fn why(previous: &str, line: &str) -> Option<String> {
         let by = if coeff(&pl, d).is_zero() { coeff(&cr, d).over(coeff(&pr, d))? } else { coeff(&cl, d).over(coeff(&pl, d))? };
         if !by.is_zero() && pscale(&pl, by)? == cl && pscale(&pr, by)? == cr {
             let over = Rational::ONE.over(by)?;
-            return Some(if by.numer().abs() == 1 && by.denom() != 1 {
+            return Some(if by.numer().unsigned_abs() == 1 && by.denom() != 1 {
                 format!("Divide both sides by {}.", rat_text(over))
             } else {
                 format!("Multiply both sides by {}.", rat_text(by))

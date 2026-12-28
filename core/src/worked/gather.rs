@@ -97,12 +97,12 @@ fn piece(e: &Expr) -> Option<Piece> {
 
 /// Takes `e` to the power `halves / 2` into `out`.
 fn take(e: &Expr, halves: i32, out: &mut Piece) -> Option<()> {
-    if halves.abs() > 2 * MAX_POWER {
+    if halves.unsigned_abs() > 2 * MAX_POWER as u32 {
         return None;
     }
     match e {
         Expr::Number(r) if halves % 2 == 0 => {
-            for _ in 0..(halves / 2).abs() {
+            for _ in 0..(halves / 2).unsigned_abs() {
                 out.number = if halves > 0 { out.number.times(*r)? } else { out.number.over(*r)? };
             }
             Some(())
@@ -126,7 +126,7 @@ fn take(e: &Expr, halves: i32, out: &mut Piece) -> Option<()> {
         Expr::Exp(a, b) => match b.as_ref() {
             Expr::Number(r) if matches!(a.as_ref(), Expr::X) => {
                 let halved = r.times(Rational::from_int(halves as i128))?;
-                (halved.denom() == 1 && halved.numer().abs() <= 2 * MAX_POWER as i128).then(|| add(out, Expr::X, halved.numer() as i32))
+                (halved.denom() == 1 && halved.numer().unsigned_abs() <= 2 * MAX_POWER as u128).then(|| add(out, Expr::X, halved.numer() as i32))
             }
             _ => {
                 add(out, e.clone(), halves);
@@ -211,10 +211,10 @@ fn written(piece: &Piece, roots: Roots) -> Expr {
     }
     // Whole powers first, then the roots.
     for (base, n) in &piece.powers {
-        match n.abs() / 2 {
+        match n.unsigned_abs() / 2 {
             0 => continue,
             1 => if *n > 0 { &mut top } else { &mut foot }.push(base.clone()),
-            whole => if *n > 0 { &mut top } else { &mut foot }.push(Expr::Pow(Box::new(base.clone()), whole)),
+            whole => if *n > 0 { &mut top } else { &mut foot }.push(Expr::Pow(Box::new(base.clone()), whole as i32)),
         }
     }
     for (base, n) in piece.powers.iter().filter(|(_, n)| n % 2 != 0) {

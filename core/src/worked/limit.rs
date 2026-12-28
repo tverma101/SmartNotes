@@ -902,7 +902,7 @@ pub(super) fn factored_text(poly: &Polynomial, at: Rational) -> String {
     let degree = quotient.degree().unwrap_or(0);
     let whole: Option<Vec<i128>> = (0..=degree).map(|p| (quotient.coeff(p).denom() == 1).then(|| quotient.coeff(p).numer())).collect();
     let shared = match whole {
-        Some(parts) if degree > 0 => parts.iter().fold(0, |a: i128, b| gcd(a, b.abs())),
+        Some(parts) if degree > 0 => parts.iter().fold(0, |a: i128, b| gcd(a, *b)),
         Some(parts) => parts[0],
         None if degree == 0 => return format!("({}){factor}", rat_text(quotient.coeff(0))),
         None => 1,
@@ -925,7 +925,13 @@ pub(super) fn factored_text(poly: &Polynomial, at: Rational) -> String {
 }
 
 fn gcd(a: i128, b: i128) -> i128 {
-    if b == 0 { a } else { gcd(b, a % b) }
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    i128::try_from(a).unwrap_or(i128::MAX)
 }
 
 /// A polynomial printed with the insight lane's own spelling.

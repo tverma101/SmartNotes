@@ -1125,24 +1125,9 @@ fn best_candidate(expr: &Expr) -> Option<Cand> {
     synthetic_candidate(expr).or_else(|| parts_candidate(expr))
 }
 
-/// The whole square root of a nonnegative integer, when it is one.
-fn isqrt(value: i128) -> Option<i128> {
-    if value < 0 {
-        return None;
-    }
-    let mut root = (value as f64).sqrt() as i128;
-    while (root + 1) * (root + 1) <= value {
-        root += 1;
-    }
-    while root * root > value {
-        root -= 1;
-    }
-    (root * root == value).then_some(root)
-}
-
 /// The square root of a rational that has one, when it does.
 fn rat_sqrt(value: Rational) -> Option<Rational> {
-    Rational::new(isqrt(value.numer())?, isqrt(value.denom())?)
+    value.exact_sqrt()
 }
 
 /// The two roots of a quadratic with distinct rational roots.

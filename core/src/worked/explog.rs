@@ -556,7 +556,7 @@ fn taken(c: Rational) -> Option<String> {
 }
 
 fn divided(k: Rational) -> String {
-    if k.numer().abs() == 1 && k.denom() != 1 {
+    if k.numer().unsigned_abs() == 1 && k.denom() != 1 {
         format!("Multiply both sides by {}.", Rational::ONE.over(k).map(rat_text).unwrap_or_default())
     } else {
         format!("Divide both sides by {}.", rat_text(k))

@@ -1323,15 +1323,14 @@ fn cancel_common(e: &Expr) -> Option<Expr> {
     Some(Expr::Div(Box::new(numerator), Box::new(denominator)))
 }
 
-fn gcd128(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
+fn gcd128(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());
     while b != 0 {
         let t = a % b;
         a = b;
         b = t;
     }
-    a
+    i128::try_from(a).unwrap_or(i128::MAX)
 }
 
 /// The number and the factors of a product piece, powers opened out.
@@ -2771,7 +2770,7 @@ fn solve_factored_zero(derived: &Expr, letter: char) -> Option<ZeroSolve> {
     if roots.is_empty() {
         return None;
     }
-    roots.sort_by(|a, b| (b.numer() * a.denom()).cmp(&(a.numer() * b.denom())));
+    roots.sort_by(|a, b| super::cmp_rat(*b, *a));
     let roots: Vec<(Rational, usize)> = roots.into_iter().map(|r| (r, 1)).collect();
     let mut steps: Vec<Step> = Vec::new();
     let factored_text = dress(&render_expr(&reorder(&combine_numbers(&factored))), false);
@@ -2790,17 +2789,21 @@ fn rational_roots(poly: &Polynomial) -> Option<Vec<(Rational, usize)>> {
             None => roots.push((r, 1)),
         }
     }
-    fn divisors(mut n: i128) -> Vec<i128> {
-        if n < 0 {
-            n = -n;
+    fn divisors(n: u128) -> Vec<i128> {
+        if n > 1_000_000 {
+            return Vec::new();
         }
         let mut out = Vec::new();
-        let mut d = 1i128;
+        let mut d = 1u128;
         while d * d <= n {
-            if n % d == 0 {
-                out.push(d);
+            if n.is_multiple_of(d) {
+                if let Ok(v) = i128::try_from(d) {
+                    out.push(v);
+                }
                 if d * d != n {
-                    out.push(n / d);
+                    if let Ok(v) = i128::try_from(n / d) {
+                        out.push(v);
+                    }
                 }
             }
             d += 1;
@@ -2828,11 +2831,15 @@ fn rational_roots(poly: &Polynomial) -> Option<Vec<(Rational, usize)>> {
                 return None;
             }
         }
-        let ints: Vec<i128> = coeffs.iter().map(|c| c.numer() * (scale / c.denom())).collect();
-        if ints.iter().any(|n| n.abs() > 1_000_000) {
-            return None;
+        let mut ints: Vec<i128> = Vec::with_capacity(coeffs.len());
+        for c in &coeffs {
+            let n = c.numer().checked_mul(scale / c.denom())?;
+            if n.unsigned_abs() > 1_000_000 {
+                return None;
+            }
+            ints.push(n);
         }
-        let (a0, an) = (ints[0].abs(), ints[degree].abs());
+        let (a0, an) = (ints[0].unsigned_abs(), ints[degree].unsigned_abs());
         if a0 == 0 || an == 0 {
             return None;
         }
@@ -2848,9 +2855,7 @@ fn rational_roots(poly: &Polynomial) -> Option<Vec<(Rational, usize)>> {
                 }
             }
         }
-        candidates.sort_by(|a, b| {
-            (b.numer() * a.denom()).cmp(&(a.numer() * b.denom()))
-        });
+        candidates.sort_by(|a, b| super::cmp_rat(*b, *a));
         for r in candidates {
             let mut count = 0usize;
             loop {
@@ -2873,7 +2878,7 @@ fn rational_roots(poly: &Polynomial) -> Option<Vec<(Rational, usize)>> {
             return None;
         }
     }
-    roots.sort_by(|a, b| (b.0.numer() * a.0.denom()).cmp(&(a.0.numer() * b.0.denom())));
+    roots.sort_by(|a, b| super::cmp_rat(b.0, a.0));
     Some(roots)
 }
 

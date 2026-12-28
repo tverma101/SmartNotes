@@ -18,7 +18,7 @@ mod limit;
 mod root;
 
 use crate::check::{check, LineState};
-use crate::math::StepError;
+use crate::math::{Rational, StepError};
 
 const MAX_BYTES: usize = 400;
 const MAX_LINES: usize = 40;
@@ -82,6 +82,14 @@ fn tidied(steps: Vec<Step>) -> Vec<Step> {
         }
     }
     kept
+}
+
+/// Order two fractions without multiplying out an overflowing cross product.
+pub(super) fn cmp_rat(a: Rational, b: Rational) -> std::cmp::Ordering {
+    match (a.numer().checked_mul(b.denom()), b.numer().checked_mul(a.denom())) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        _ => (a.numer() as f64 / a.denom() as f64).total_cmp(&(b.numer() as f64 / b.denom() as f64)),
+    }
 }
 
 /// Whether the page goes on through every step, each plainly right.
