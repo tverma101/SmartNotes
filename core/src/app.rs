@@ -1741,8 +1741,10 @@ impl App {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
         }
-        self.end_travel();
         let same = (w, h) == (self.w, self.h);
+        if !same {
+            self.end_travel();
+        }
         let (fit, top, c) = (self.fit(), self.head() + MARGIN, self.camera);
         let [x, y] = c.to_world(self.w / 2.0, top);
         (self.w, self.h, self.scene.density) = (w, h, density);
