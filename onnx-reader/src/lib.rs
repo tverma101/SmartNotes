@@ -1,4 +1,4 @@
-//! ONNX Runtime session for the v2.1 line reader bundle.
+//! ONNX Runtime session for the pinned line reader bundle.
 //!
 //! Choice: a minimal hand-written FFI over the ONNX Runtime C API with
 //! dynamic loading, instead of the `ort` crate. The crate builds with no

@@ -203,7 +203,7 @@ mod imp {
         }
     }
 
-    /// The v2.1 line reader bundle, opt-in by environment and by the
+    /// The pinned line reader bundle, opt-in by environment and by the
     /// `onnx-reader` cargo feature. A worker thread owns the session so
     /// inference never runs on the UI thread. Ordinary desktop builds
     /// without the feature contain no ONNX reader code at all.
@@ -224,7 +224,7 @@ mod imp {
             let dir = PathBuf::from(std::env::var_os("SMARTNOTES_ONNX_BUNDLE").ok_or("SMARTNOTES_ONNX_BUNDLE is not set")?);
             let found = dir.join("encoder_int8.onnx").is_file() && dir.join("decoder_step_int8.onnx").is_file();
             let note = if found {
-                "v2.1 line reader bundle found; loads on first read".to_string()
+                "Line reader bundle found; loads on first read".to_string()
             } else {
                 "Line reader bundle not found; lines stay grey".to_string()
             };
@@ -281,7 +281,10 @@ mod imp {
                                     let started = std::time::Instant::now();
                                     let opened = smartnotes_onnx_reader::open_reader(&dir, library.as_deref()).and_then(|mut r| {
                                         if let Some(path) = &calibration {
-                                            if smartnotes::reader_onnx::sha256_file_hex(path).as_deref() != Some(smartnotes::reader_onnx::CALIBRATION_SHA256) {
+                                            let Some(pin) = smartnotes::reader_onnx::CALIBRATION_SHA256 else {
+                                                return Err("no calibration is fitted for this reader bundle".to_string());
+                                            };
+                                            if smartnotes::reader_onnx::sha256_file_hex(path).as_deref() != Some(pin) {
                                                 return Err("calibration digest mismatch".to_string());
                                             }
                                             let text = std::fs::read_to_string(path).map_err(|_| "calibration unreadable".to_string())?;
@@ -295,7 +298,7 @@ mod imp {
                                             retry.succeeded();
                                             line_cache.set_key(&r.bundle.digest);
                                             eprintln!("[smartnotes-reader] bundle loaded in {} ms", started.elapsed().as_millis());
-                                            let _ = proxy.send_event(Event::ReaderNote(format!("v2.1 line reader ready ({})", &r.bundle.digest[..16])));
+                                            let _ = proxy.send_event(Event::ReaderNote(format!("Line reader ready ({})", &r.bundle.digest[..16])));
                                             reader = Some(r);
                                         }
                                         Err(e) => {

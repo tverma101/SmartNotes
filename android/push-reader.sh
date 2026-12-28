@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pushes a v2.1 line reader bundle into an app's external files dir, from
+# Pushes the pinned line reader bundle into an app's external files dir, from
 # where the app copies and verifies it on next launch.
 # Usage: android/push-reader.sh <bundle-dir> [package]
 # ADB_SERIAL selects a device. SMARTNOTES_ONNX_CALIBRATION optionally names
