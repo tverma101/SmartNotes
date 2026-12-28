@@ -215,11 +215,11 @@ fn is_english_article(chars: &[char], start: usize) -> bool {
     let after: String = chars[start + 1..].iter().collect();
     let b = before.trim_end();
     let a = after.trim_start();
+    // `get`, because the cut may land inside a sign like `×` or `π`.
     let ends_has = b.len() >= 3
-        && b[b.len() - 3..].eq_ignore_ascii_case("has")
+        && b.get(b.len() - 3..).is_some_and(|word| word.eq_ignore_ascii_case("has"))
         && (b.len() == 3 || !b.as_bytes()[b.len() - 4].is_ascii_alphabetic());
-    let starts_local = a.len() >= 5
-        && a[..5].eq_ignore_ascii_case("local")
+    let starts_local = a.get(..5).is_some_and(|word| word.eq_ignore_ascii_case("local"))
         && (a.len() == 5 || !a.as_bytes()[5].is_ascii_alphabetic());
     ends_has && starts_local
 }
@@ -318,6 +318,15 @@ mod tests {
         assert_eq!(one_unknown(&["5 m = 500 cm"]), None);
         assert_eq!(one_unknown(&["given f(a) = a^2", "f(3) = 9"]), None);
         assert_eq!(one_unknown(&["A = pi*r^2", "r = 3", "A = 9*pi"]), None);
+    }
+
+    #[test]
+    fn a_name_beside_a_wide_sign_is_still_read() {
+        assert_eq!(one_unknown(&["A = 5 × 3"]), Some(Unknown::Letter('A')));
+        assert_eq!(one_unknown(&["2a = 8", "a = 8 ÷ 2"]), Some(Unknown::Letter('a')));
+        assert_eq!(one_unknown(&["−4a = 8", "a = −2"]), Some(Unknown::Letter('a')));
+        // The article is still no name.
+        assert_eq!(rewrite("a^2 has a local minimum", Unknown::Letter('a')), "x^2 has a local minimum");
     }
 
     #[test]
