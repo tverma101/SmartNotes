@@ -484,7 +484,10 @@ pub fn collect_orphans(dir: &Path, notes: &[Note]) {
         let Ok(e) = e else { return };
         entries.push(e);
     }
-    if entries.iter().any(|e| e.file_name().to_string_lossy().ends_with(".unreadable")) {
+    if entries.iter().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        name.starts_with("note-") && name.ends_with(".unreadable")
+    }) {
         return;
     }
     let loaded: HashSet<Id> = notes.iter().map(|n| n.id).collect();
@@ -780,6 +783,9 @@ fn fresh_id(shelf: &mut Shelf, dir: &Path) -> Id {
 pub enum RestoreError {
     /// The folder is not a SmartNotes backup.
     NotBackup,
+    /// Locked notes cannot be brought into a library with no PIN, unless
+    /// the backup supplies one.
+    MissingPin,
     /// A file in it could not be copied.
     Copy(io::Error),
 }
@@ -808,6 +814,9 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
     // Work on a copy: a restore that fails must leave the shelf as it was.
     let mut shelf = shelf_out.clone();
     let (theirs, notes, opened) = load(from)?.ok_or(RestoreError::NotBackup)?;
+    if shelf.prefs.pin.is_none() && theirs.prefs.pin.is_none() && notes.iter().any(|n| n.locked) {
+        return Err(RestoreError::MissingPin);
+    }
     // Compare content, not file numbers: a note restored once has new
     // picture and recording numbers, so a second restore of the same
     // backup must still see it as the note it already has. Each note here
@@ -826,16 +835,26 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
     let mut folders: Vec<(Id, Id)> = Vec::new();
     let mut made = Restored { shut: opened.shut, ..Default::default() };
     let mut copied: Vec<PathBuf> = Vec::new();
+    // Each existing note can account for only one backup copy, so a backup
+    // with two identical notes adds the one the library lacks.
+    let mut matched = vec![false; have.len()];
     for mut n in notes {
         let same = content(from, &n);
-        let known: Vec<usize> = same.as_ref().map_or_else(Vec::new, |same| {
-            let ids = by_key.get(&same.key).into_iter().flatten().copied();
-            ids.filter(|&i| have[i].as_ref().is_some_and(|h| same.kept_in(h))).collect()
+        let known = same.as_ref().and_then(|same| {
+            let ids = by_key.get(&same.key)?;
+            let i = *ids.iter().find(|&&i| !matched[i] && have[i].as_ref().is_some_and(|h| same.kept_in(h)))?;
+            matched[i] = true;
+            Some(i)
         });
-        if !known.is_empty() {
+        if let Some(i) = known {
             // Trashed in the backup too is where the writer left it.
-            made.trashed += (n.trashed.is_none() && known.iter().all(|&i| trash[i])) as usize;
+            made.trashed += (n.trashed.is_none() && trash[i]) as usize;
             continue;
+        }
+        if n.locked && shelf.prefs.pin.is_none() {
+            // Keep the destination PIN if it has one; otherwise keep the
+            // backup's screen lock instead of silently bypassing it.
+            shelf.prefs.pin = theirs.prefs.pin;
         }
         let fresh = |shelf: &mut Shelf| fresh_id(shelf, dir);
         // Their numbers may mean something else here, so everything gets a new one.
@@ -2499,4 +2518,41 @@ mod tests {
         assert!(loaded.next >= 51, "shelf.next advances past folder IDs: {}", loaded.next);
         let _ = fs::remove_dir_all(dir);
     }
+    #[test]
+    fn an_unreadable_picture_file_does_not_block_orphan_collection() {
+        let dir = temp_folder("store-orphan-unreadable-asset");
+        let mut n = Note::blank(1, "keep", crate::theme::INK);
+        n.pages[0].back = Some(5);
+        save_note(&dir, &n).unwrap();
+        fs::write(asset(&dir, 5), b"pic").unwrap();
+        fs::write(dir.join("asset-99.unreadable"), b"bad asset").unwrap();
+        fs::write(dir.join("asset-88.png"), b"orphan").unwrap();
+        let (_, notes, _) = load(&dir).unwrap().unwrap();
+        collect_orphans(&dir, &notes);
+        assert!(asset(&dir, 5).exists(), "the referenced picture stays");
+        assert!(!dir.join("asset-88.png").exists(), "an unreadable picture does not stop collection");
+
+        // An unreadable note is different: it may name any picture, so
+        // nothing is collected while one sits set aside.
+        fs::write(dir.join("note-9.unreadable"), b"bad note").unwrap();
+        fs::write(dir.join("asset-77.png"), b"maybe referenced").unwrap();
+        collect_orphans(&dir, &notes);
+        assert!(dir.join("asset-77.png").exists(), "an unreadable note blocks collection");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restoring_identical_notes_uses_one_existing_copy_each() {
+        let (from, to) = (temp_folder("restore-dups-from"), temp_folder("restore-dups-to"));
+        let a = Note::blank(1, "same", crate::theme::INK);
+        let b = Note::blank(2, "same", crate::theme::INK);
+        save_note(&from, &a).unwrap();
+        save_note(&from, &b).unwrap();
+        let mut shelf = Shelf::default();
+        let made = restore(&to, &from, &mut shelf, &[a]).unwrap();
+        assert_eq!(made.len(), 1, "the second identical backup note comes back");
+        let _ = fs::remove_dir_all(from);
+        let _ = fs::remove_dir_all(to);
+    }
+
 }

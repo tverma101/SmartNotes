@@ -6,6 +6,24 @@ pub(super) enum LineSet {
     Inequality(InequalitySet),
 }
 
+/// Whether a chain is really equations side by side, as in `x=2 x=3`: a middle
+/// part that is one equation's number and the next one's left side, which is
+/// the first one's again or comes after a space. Read as `x = 2x = 3` it would
+/// make two true roots false.
+fn side_by_side(parts: &[&str]) -> bool {
+    let Some(first) = parts.first().map(|part| part.trim()).filter(|first| first.contains('x')) else { return false };
+    let closed = |text: &str| parse(text).ok().filter(|e| !e.names_x()).map(|e| e.constant());
+    parts.windows(3).any(|three| {
+        let middle = three[1].trim();
+        middle.strip_suffix(first).is_some_and(|number| closed(number).is_some())
+            || middle.match_indices(' ').any(|(at, _)| {
+                let next = middle[at..].trim_start();
+                next.starts_with(|c: char| c == '(' || c.is_alphanumeric()) && next.contains('x') && closed(&middle[..at]).is_some()
+            })
+            || middle.split_once('x').is_some_and(|(number, _)| closed(number) == Some(Some(Rational::ZERO)))
+    })
+}
+
 /// Solves one `=` conjunct. A single equation goes to the equation lane
 /// unchanged; a chain intersects the pairwise equations, so `x=2=2` reads
 /// as `x=2` and `x=2=3` has no solution.
@@ -20,6 +38,9 @@ fn solve_eq_conjunct(input: &str, ops: &[(usize, usize, Op)]) -> Result<Solution
             e
         }
     })?;
+    if side_by_side(&parts) {
+        return Err(StepError::ManyEquals);
+    }
     let mut list: Option<SolutionList> = None;
     for pair in parts.windows(2) {
         let text = format!("{}={}", pair[0], pair[1]);

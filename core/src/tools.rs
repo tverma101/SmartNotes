@@ -606,32 +606,54 @@ impl App {
     pub(crate) fn select(&mut self, ids: Vec<usize>) {
         self.dirty = true;
         let Some(n) = self.note() else { return };
+        let ids: Vec<usize> = ids.into_iter().filter(|&i| n.items().get(i).is_some_and(|it| it.alive)).collect();
         let mut b: Option<Rect> = None;
         for &i in &ids {
             let r = n.items()[i].bounds;
             b = Some(b.map_or(r, |b| b.union(&r)));
         }
-        self.selection = b.map(|bounds| Selection { ids, bounds });
+        self.selection = if ids.is_empty() { None } else { b.map(|bounds| Selection { ids, bounds }) };
     }
 
-    pub(crate) fn copy_selected(&mut self) {
-        let (Some(s), Some(n)) = (&self.selection, self.note()) else { return };
-        self.clipboard = s.ids.iter().map(|&i| Item { reading: None, question: None, heard: None, ..n.items()[i].clone() }).collect();
+    /// Copies live items, or leaves the existing clipboard alone if none remain.
+    pub(crate) fn copy_selected(&mut self) -> bool {
+        let (Some(s), Some(n)) = (&self.selection, self.note()) else { return false };
+        let copied: Vec<Item> = s
+            .ids
+            .iter()
+            .filter(|&&i| n.items().get(i).is_some_and(|it| it.alive))
+            .map(|&i| Item { reading: None, question: None, heard: None, ..n.items()[i].clone() })
+            .collect();
+        if copied.is_empty() {
+            return false;
+        }
+        self.clipboard = copied;
+        true
     }
 
     pub(crate) fn delete_selected(&mut self) {
         let Some(s) = self.selection.take() else { return };
         if let Some(n) = self.note_mut() {
+            let ids: Vec<usize> = s.ids.into_iter().filter(|&i| n.items().get(i).is_some_and(|it| it.alive)).collect();
+            if ids.is_empty() {
+                return;
+            }
             let items = n.items_mut();
-            s.ids.iter().for_each(|&i| items[i].alive = false);
-            n.record(Undo::Flip(s.ids));
+            ids.iter().for_each(|&i| items[i].alive = false);
+            n.record(Undo::Flip(ids));
         }
         self.ink_changed();
     }
 
     pub(crate) fn recolor(&mut self, c: Rgba) {
         let Some(s) = &self.selection else { return };
-        let ids = s.ids.clone();
+        let ids: Vec<usize> = {
+            let Some(n) = self.note() else { return };
+            s.ids.iter().copied().filter(|&i| n.items().get(i).is_some_and(|it| it.alive)).collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
         if let Some(n) = self.note_mut() {
             let before = ids.iter().map(|&i| (i, n.items()[i].clone())).collect();
             let items = n.items_ink_mut();

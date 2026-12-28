@@ -859,10 +859,13 @@ fn check_polar_form(s: &str) -> Result<MethodCheck, StepError> {
     let (re, im) = parse_complex_alg(z_str)?;
     let (r, turns) = parse_cis(rhs)?;
     let nonneg = alg_nonneg(r).ok_or(StepError::UnsupportedTrig)?;
+    if !nonneg {
+        return Err(StepError::UnsupportedTrig);
+    }
     let (sin_t, cos_t) = special_sin_cos(turns).ok_or(StepError::UnsupportedTrig)?;
     let re_from = r.mul(cos_t).ok_or(StepError::Overflow)?;
     let im_from = r.mul(sin_t).ok_or(StepError::Overflow)?;
-    if nonneg && re_from == re && im_from == im {
+    if re_from == re && im_from == im {
         Ok(MethodCheck::Right)
     } else {
         Ok(wrong(
@@ -882,7 +885,7 @@ fn check_demoivre(s: &str) -> Result<MethodCheck, StepError> {
     let base_inner = strip_outer_delim(base_part.trim(), '(', ')').ok_or(StepError::TrigForm)?;
     let n_str = strip_outer_delim(exp_part.trim(), '(', ')').unwrap_or(exp_part.trim());
     let n: i32 = n_str.parse().map_err(|_| StepError::TrigForm)?;
-    if n.abs() > MAX_DEMOIVRE_EXP {
+    if !(-MAX_DEMOIVRE_EXP..=MAX_DEMOIVRE_EXP).contains(&n) {
         return Err(StepError::Overflow);
     }
     let (r, turns) = parse_cis(base_inner)?;
@@ -1225,6 +1228,16 @@ fn check_triangle_area(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "triangle area").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
     let map = parse_kv_map(givens_s)?;
+    // This formula supports exactly two sides and their included angle.
+    // Additional givens cannot be ignored; they may contradict the triangle.
+    if map.len() != 3
+        || has_duplicate_keys(&map)
+        || !map
+            .iter()
+            .all(|(k, _)| matches!(k.as_str(), "a" | "b" | "c" | "A" | "B" | "C"))
+    {
+        return Err(StepError::TrigForm);
+    }
     let claimed = parse_alg(claim_s)?;
     let triples = [
         ("a", "b", "C"),
@@ -1266,6 +1279,10 @@ fn check_heron(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "heron").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
     let map = parse_kv_map(givens_s)?;
+    if has_duplicate_keys(&map) || !map.iter().all(|(k, _)| matches!(k.as_str(), "a" | "b" | "c"))
+    {
+        return Err(StepError::TrigForm);
+    }
     let a = parse_alg(find_kv(&map, "a").ok_or(StepError::TrigForm)?)?
         .rational()
         .ok_or(StepError::UnsupportedTrig)?;
@@ -1906,7 +1923,7 @@ fn check_conic(s: &str) -> Result<MethodCheck, StepError> {
             },
         });
     }
-    Ok(wrong(eq1.trim(), eq2.trim()))
+    Err(StepError::UnsupportedTrig)
 }
 
 /// `center of x^2/9 + y^2/4 = 1 = (0, 0)` (for circles, ellipses, hyperbolas with no xy term).
@@ -2352,6 +2369,18 @@ mod tests {
         ok("rectangular (0, -3) = (3, 3*pi/2)");
         bad("polar (2, pi/3) = (sqrt(3), 1)");
         bad("rectangular (1, 1) = (2, pi/4)");
+        // The given point is the expected rectangular point; the incorrect
+        // proposed polar pair back-projects to the claimed point.
+        match claim("rectangular (1, 1) = (2, pi/4)") {
+            Ok(MethodCheck::Wrong { evidence }) => assert_eq!(
+                evidence,
+                IntegralEvidence::TwoVariable {
+                    expected: "(1, 1)".to_string(),
+                    claimed: "(√2, √2)".to_string(),
+                }
+            ),
+            _ => panic!("expected wrong evidence"),
+        }
     }
 
     #[test]
@@ -2360,6 +2389,23 @@ mod tests {
         ok("polar form of 1 + i = sqrt(2)(cos(pi/4) + i*sin(pi/4))");
         ok("polar form of -2i = 2 cis(3*pi/2)");
         bad("polar form of 1 + i = 2 cis(pi/4)");
+        // A negative modulus is not polar form: grey, never red, even when
+        // both sides name the same complex number.
+        for line in [
+            "polar form of -1 = -1 cis(0)",
+            "polar form of 1 + i = -sqrt(2) cis(5*pi/4)",
+        ] {
+            assert!(is_claim(line), "{line}");
+            assert!(
+                matches!(claim(line), Err(StepError::UnsupportedTrig)),
+                "{line} must stay grey"
+            );
+        }
+        // The largest negative exponent is refused as overflow, never a panic.
+        assert!(matches!(
+            claim("demoivre (2*cis(pi/6))^-2147483648 = 0"),
+            Err(StepError::Overflow)
+        ));
         ok("demoivre (2*cis(pi/6))^3 = 8*cis(pi/2)");
         ok("demoivre (2*(cos(pi/6) + i*sin(pi/6)))^3 = 8i");
         ok("demoivre (sqrt(2)*cis(pi/4))^4 = -4");
@@ -2381,6 +2427,20 @@ mod tests {
         ok("heron a=3, b=4, c=5 -> 6");
         bad("heron a=3, b=4, c=5 -> 7");
         bad("heron a=1, b=2, c=10 -> 1");
+        // A duplicate or unknown key is refused as malformed, never
+        // silently read from the first matching key.
+        for line in [
+            "triangle area a=6, a=10, b=8, C=pi/6 -> 12",
+            "triangle area a=6, b=8, C=pi/6, D=pi/2 -> 12",
+            "heron a=3, a=10, b=4, c=5 -> 6",
+            "heron a=3, b=4, c=5, d=1 -> 6",
+        ] {
+            assert!(is_claim(line), "{line}");
+            assert!(
+                matches!(claim(line), Err(StepError::TrigForm)),
+                "{line} must stay grey"
+            );
+        }
     }
 
     #[test]
@@ -2414,6 +2474,12 @@ mod tests {
         ok("vertex of y = (x - 2)^2 - 1 = (2, -1)");
         ok("vertex of x = y^2 - 2y + 3 = (2, 1)");
         bad("vertex of y = (x - 2)^2 - 1 = (2, 1)");
+        // No small exact witness where one conic vanishes and the other does
+        // not: grey, never red.
+        assert!(matches!(
+            claim("conic x^2 + y^2 = 0 -> x^2 + 2y^2 = 0"),
+            Err(StepError::UnsupportedTrig)
+        ));
     }
 
     #[test]

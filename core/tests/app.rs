@@ -618,6 +618,75 @@ fn copied_ink_pastes_into_another_note() {
     assert_eq!(d.ink(), 0);
 }
 
+#[test]
+fn duplicating_a_demo_note_makes_an_ordinary_note() {
+    let mut d = Desk::new();
+    d.app.notes[0].demo = true;
+    d.app.tap(Hit::CopyNote(0));
+    let copy = d.app.notes.last().expect("the copy");
+    assert!(!copy.demo, "the copy is an ordinary note");
+    assert!(copy.name.ends_with(" copy"));
+}
+
+#[test]
+fn clearing_a_page_drops_its_selection() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::ClearPage);
+    assert_eq!(d.ink(), 0, "the page is empty");
+    d.app.tap(Hit::Copy);
+    d.app.new_note();
+    d.wait(1.0);
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 0, "cleared ink is not still on the clipboard");
+}
+
+// Set up an older clipboard, then simulate a selection whose item was
+// erased before its pending Copy or Duplicate action reached the app.
+fn desk_with_stale_selection() -> Desk {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::Copy);
+    assert_eq!(d.app.shown_toast(), Some("Copied"));
+    d.app.new_note();
+    d.wait(5.0);
+    d.app.tool = Tool::Pen;
+    d.drag(Kind::Pen, [400.0, 300.0], [450.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(425.0, 300.0);
+    let Screen::Note(i) = d.app.screen else { panic!("a note is open") };
+    d.app.notes[i].items_mut()[0].alive = false;
+    assert_eq!(d.ink(), 0);
+    d
+}
+
+#[test]
+fn stale_duplicate_does_not_paste_the_older_clipboard() {
+    let mut d = desk_with_stale_selection();
+    d.app.tap(Hit::Twin);
+    assert_eq!(d.ink(), 0, "duplicate must never paste unrelated old ink");
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 1, "the older clipboard is still available for Paste");
+    d.app.tap(Hit::Twin);
+    assert_eq!(d.ink(), 2, "duplicate still works for a live selection");
+}
+
+#[test]
+fn stale_copy_does_not_claim_to_have_copied() {
+    let mut d = desk_with_stale_selection();
+    d.app.tap(Hit::Copy);
+    assert_ne!(d.app.shown_toast(), Some("Copied"));
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 1, "failed Copy does not destroy the older clipboard");
+}
+
 // ---- text ----
 
 #[test]
@@ -2848,6 +2917,71 @@ fn a_late_refusal_leaves_the_recording_running_now_alone() {
     assert_eq!(d.app.note().unwrap().clips.len(), 1, "a refused recording leaves no clip");
     d.wait(6.0);
     assert_eq!(d.app.wake(), None, "and the app comes to rest");
+}
+
+/// The app went out of view and was then killed: no frame came between.
+fn killed_unseen(d: Desk, dir: &Path) -> App {
+    drop(d);
+    App::load(1200.0, 750.0, 2.0, dir)
+}
+
+#[test]
+fn a_recording_stopped_by_leaving_the_app_survives_a_kill() {
+    let dir = folder("leave-recording");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    d.app.tap(Hit::Record);
+    let id = match d.app.asks.last() {
+        Some(Ask::Record(id)) => *id,
+        ask => panic!("expected a recording request, got {ask:?}"),
+    };
+    d.app.recording_started(id, d.t);
+    let clip = dir.join(format!("clip-{id}.m4a"));
+    std::fs::write(&clip, b"sound").unwrap();
+    d.wait(9.0);
+    // Android pauses the app, which saves it, and only then stops the recorder.
+    d.app.hide();
+    d.app.recording_stopped();
+    let app = killed_unseen(d, &dir);
+    let n = app.notes.iter().find(|n| n.id == note).expect("the note");
+    assert_eq!(n.clips.iter().map(|c| (c.id, c.seconds)).collect::<Vec<_>>(), vec![(id, 9)]);
+    assert!(clip.exists(), "the sound is not collected as an orphan");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_pdf_that_finishes_importing_out_of_view_survives_a_kill() {
+    let dir = folder("leave-import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    d.app.import_pdf();
+    let id = pdf_ask(&d.app);
+    stage_page(&dir, id, "1. Solve x + 2 = 3");
+    d.wait(1.0);
+    d.app.hide();
+    d.app.pdf_ready(id, 1, 1, "Algebra sheet");
+    let app = killed_unseen(d, &dir);
+    let n = app.notes.iter().find(|n| n.id == note).expect("the note");
+    assert_eq!((n.name.as_str(), n.pages.len()), ("Algebra sheet", 2));
+    for p in &n.pages {
+        assert!(dir.join(format!("asset-{}.png", p.back.expect("a printed page"))).exists(), "its pages are kept too");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_change_with_no_frame_to_come_can_be_saved_at_once() {
+    let dir = folder("leave-pending");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    let note = d.app.note().unwrap().id;
+    d.wait(1.0);
+    d.drag(Kind::Pen, [300.0, 300.0], [420.0, 300.0]);
+    d.app.save_pending();
+    let app = killed_unseen(d, &dir);
+    let n = app.notes.iter().find(|n| n.id == note).expect("the note");
+    assert_eq!(n.live_items().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -5289,8 +5423,8 @@ fn a_forgotten_pin_can_go_with_the_tablets_own_lock() {
     assert!(!d.app.notes[1].locked);
 }
 
-/// A library that will not open loses its PIN. The locked note still opens,
-/// but the writer is told rather than left to wonder.
+/// A library that will not open loses its PIN. Keep the note but require
+/// the writer to set a new screen PIN before opening it.
 #[test]
 fn a_lost_library_says_the_pin_is_gone() {
     let dir = folder("lost-pin");
@@ -5304,14 +5438,184 @@ fn a_lost_library_says_the_pin_is_gone() {
     assert!(d.app.shelf.prefs.pin.is_some() && d.app.notes[i].locked);
     d.app.save();
     std::fs::write(dir.join("library.json"), b"not json").unwrap();
-    let app = App::load(1200.0, 750.0, 2.0, &dir);
-    assert!(app.notes.iter().any(|n| n.locked), "the locked note is still here");
-    assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
+    let mut recovered = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    let i = recovered.app.notes.iter().position(|n| n.locked).expect("the locked note is still here");
+    assert!(recovered.app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", recovered.app.shown_toast());
+    recovered.app.visit(i);
+    assert_eq!(recovered.app.screen, Screen::Library, "a missing PIN never silently opens the note");
+    recovered.app.tap(Hit::LockNote(i));
+    assert!(recovered.app.notes[i].locked, "a missing PIN never silently removes the lock");
+    recovered.app.tap(Hit::ChangePin);
+    recovered.write("56785678");
+    recovered.app.visit(i);
+    recovered.write("5678");
+    assert_eq!(recovered.app.screen, Screen::Note(i), "setting a replacement screen PIN recovers the note");
+    drop(recovered);
     // The same when the library cannot be read at all, not just parsed.
+    std::fs::remove_file(dir.join("library.json")).unwrap();
     std::fs::create_dir_all(dir.join("library.json")).unwrap();
     let app = App::load(1200.0, 750.0, 2.0, &dir);
     assert!(app.shown_toast().is_some_and(|t| t.contains("PIN")), "{:?}", app.shown_toast());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_backup_with_locked_notes_requires_its_pin_before_the_file_picker() {
+    let dir = folder("locked-backup-export");
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    d.app.go_home();
+    d.app.can.backup = true;
+    d.app.tap(Hit::Settings(smartnotes::settings::Topic::Backup));
+    d.app.scene.text.record_text(true);
+    d.wait(0.1);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s.contains("Unencrypted ZIP")), "backup shows its privacy limits: {:?}", d.app.scene.text.drawn_text());
+    d.app.asks.clear();
+    d.press(Hit::Backup);
+    assert!(d.app.asks.contains(&Ask::Backup), "unlocked notes need no PIN");
+    d.app.asks.clear();
+
+    d.app.go_home();
+    let i = d.app.notes.len() - 1;
+    d.app.tap(Hit::LockNote(i));
+    d.wait(0.2);
+    assert!(d.app.scene.text.drawn_text().iter().any(|s| s.contains("Not file or backup encryption")), "PIN creation discloses the screen-only lock");
+    d.write("12341234");
+    assert!(d.app.notes[i].locked);
+    d.app.tap(Hit::Settings(smartnotes::settings::Topic::Backup));
+    d.wait(1.0);
+    d.press(Hit::Backup);
+    assert!(!d.app.asks.contains(&Ask::Backup), "no archive picker before authentication");
+    d.write("0000");
+    assert!(!d.app.asks.contains(&Ask::Backup), "wrong PIN must not export");
+    d.app.tap(Hit::Dismiss);
+    assert!(!d.app.asks.contains(&Ask::Backup), "cancel must not export");
+    d.app.tap(Hit::Backup);
+    d.write("1234");
+    assert!(d.app.asks.contains(&Ask::Backup), "correct PIN permits backup");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_backup_requires_a_configured_pin_even_when_the_only_locked_note_is_unreadable() {
+    let dir = folder("locked-backup-unreadable");
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |a| a.new_note());
+    source.app.go_home();
+    let i = source.app.notes.len() - 1;
+    let note_id = source.app.notes[i].id;
+    // The unreadable note will be set aside, but its recording is retained
+    // at its original path and is still selected by the Android ZIP writer.
+    let clip = dir.join("clip-98765.m4a");
+    std::fs::write(&clip, b"synthetic recording bytes").unwrap();
+    source.app.notes[i].clips.push(smartnotes::model::Clip { id: 98765, seconds: 5 });
+    source.app.tap(Hit::LockNote(i));
+    source.write("12341234");
+    source.app.save();
+    drop(source);
+    std::fs::write(dir.join(format!("note-{note_id}.bin")), b"not a note").unwrap();
+
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &dir), |_| {});
+    assert!(d.app.shelf.prefs.pin.is_some());
+    assert!(d.app.notes.iter().all(|n| !n.locked), "the only locked note was set aside");
+    assert!(dir.join(format!("note-{note_id}.unreadable")).exists());
+    assert!(clip.exists(), "the recording must still be retained");
+    d.app.asks.clear();
+    d.app.tap(Hit::Backup);
+    assert!(!d.app.asks.contains(&Ask::Backup));
+    d.write("0000");
+    assert!(!d.app.asks.contains(&Ask::Backup));
+    d.write("1234");
+    assert!(d.app.asks.contains(&Ask::Backup), "correct PIN permits the full backup");
+    assert_eq!(std::fs::read(clip).unwrap(), b"synthetic recording bytes");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn stage_lock_backup(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.join("restore")).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to.join("restore").join(e.file_name())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn restoring_locked_notes_keeps_a_screen_pin_and_never_replaces_the_local_one() {
+    let from = folder("locked-backup-source");
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    source.app.go_home();
+    let i = source.app.notes.len() - 1;
+    source.app.notes[i].name = "Synthetic locked fixture".into();
+    source.app.tap(Hit::LockNote(i));
+    source.write("12341234");
+    source.app.save();
+    let source_pin = source.app.shelf.prefs.pin;
+    assert!(source_pin.is_some());
+    drop(source);
+
+    for (name, local) in [("locked-backup-fresh", false), ("locked-backup-local", true)] {
+        let to = folder(name);
+        let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &to), |_| {});
+        if local {
+            d.app.tap(Hit::ChangePin);
+            d.write("98769876");
+        }
+        let expected_pin = d.app.shelf.prefs.pin.or(source_pin);
+        stage_lock_backup(&from, &to);
+        d.app.restored();
+        assert_eq!(d.app.shelf.prefs.pin, expected_pin);
+        let i = d.app.notes.iter().position(|n| n.name == "Synthetic locked fixture").expect("restored note");
+        assert!(d.app.notes[i].locked);
+        d.app.visit(i);
+        assert_eq!(d.app.screen, Screen::Library, "restoring locked notes must not open them");
+        d.write("0000");
+        assert_eq!(d.app.screen, Screen::Library);
+        d.write(if local { "9876" } else { "1234" });
+        assert_eq!(d.app.screen, Screen::Note(i));
+        drop(d);
+
+        let d = App::load(1200.0, 750.0, 2.0, &to);
+        assert_eq!(d.shelf.prefs.pin, expected_pin, "the adopted or existing PIN persists on reopening");
+        assert!(d.notes.iter().any(|n| n.name == "Synthetic locked fixture" && n.locked));
+        std::fs::remove_dir_all(to).unwrap();
+    }
+    std::fs::remove_dir_all(from).unwrap();
+}
+
+#[test]
+fn restoring_locked_notes_without_any_pin_requires_the_user_to_set_one() {
+    let (from, to) = (folder("orphan-backup-source"), folder("orphan-backup-destination"));
+    let mut source = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
+    let i = source.app.notes.len() - 1;
+    source.app.notes[i].name = "Synthetic orphan fixture".into();
+    source.app.go_home();
+    source.app.tap(Hit::LockNote(i));
+    source.write("12341234");
+    source.app.save();
+    drop(source);
+    std::fs::remove_file(from.join("library.json")).unwrap();
+
+    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &to), |_| {});
+    let had = d.app.notes.len();
+    stage_lock_backup(&from, &to);
+    d.app.restored();
+    assert_eq!(d.app.notes.len(), had, "an archive without either PIN must not import locked notes");
+    assert!(d.app.shelf.prefs.pin.is_none());
+    assert!(d.app.shown_toast().is_some_and(|t| t.contains("Set a PIN")));
+    assert!(!to.join("restore").exists());
+    assert!(std::fs::read_dir(&from).unwrap().count() > 0, "original backup remains available");
+
+    d.app.tap(Hit::ChangePin);
+    d.write("76547654");
+    stage_lock_backup(&from, &to);
+    d.app.restored();
+    let i = d.app.notes.iter().position(|n| n.name == "Synthetic orphan fixture").expect("same backup restored after choosing a PIN");
+    assert!(d.app.notes[i].locked);
+    d.app.visit(i);
+    assert_eq!(d.app.screen, Screen::Library);
+    d.write("7654");
+    assert_eq!(d.app.screen, Screen::Note(i));
+    std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
 }
 
 #[test]
@@ -5347,6 +5651,26 @@ fn a_backup_brings_back_only_what_is_missing() {
     drop(app);
     assert_eq!(App::load(1200.0, 750.0, 2.0, &to).notes.len(), had + 2);
     std::fs::remove_dir_all(from).unwrap();
+    std::fs::remove_dir_all(to).unwrap();
+}
+
+#[test]
+fn a_failed_backup_copy_clears_the_unpacked_backup() {
+    use smartnotes::model::{Item, Note};
+    let to = folder("restore-clear-to");
+    let restore = to.join("restore");
+    std::fs::create_dir_all(&restore).unwrap();
+    let mut n = Note::blank(1, "bad pic", smartnotes::theme::INK);
+    n.items_mut().push(Item::new(Body::Picture(7), smartnotes::draw::rect(0.0, 0.0, 10.0, 10.0)));
+    smartnotes::store::save_note(&restore, &n).unwrap();
+    smartnotes::store::save_shelf(&restore, &smartnotes::store::Shelf::default()).unwrap();
+    // A directory where the picture file belongs makes the copy fail.
+    std::fs::create_dir_all(restore.join("asset-7.png")).unwrap();
+    let mut app = App::load(1200.0, 750.0, 2.0, &to);
+    let before = app.notes.len();
+    app.restored();
+    assert_eq!(app.notes.len(), before, "no note comes back");
+    assert!(!restore.exists(), "the unpacked backup is cleared after the failed copy");
     std::fs::remove_dir_all(to).unwrap();
 }
 
@@ -8239,10 +8563,33 @@ fn an_equation_asks_for_a_literal_keyboard() {
     assert_eq!(last, Some(&Ask::Keyboard(Keys::Literal)));
     d.write("x + 1\n");
     assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Off)));
+    // So is what a misread line really says.
+    let mut d = live_desk();
+    d.app.asks.clear();
+    d.app.tap(Hit::LiveFix(0, 1));
+    assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Literal)));
     let mut d = Desk::new();
     d.type_at(800.0, 250.0, "notes");
     assert!(d.app.asks.contains(&Ask::Keyboard(Keys::Text)));
     assert!(!d.app.asks.contains(&Ask::Keyboard(Keys::Literal)));
+}
+
+/// The explainer's address, model and key are not words: a capital or a
+/// correction would break them, and the masked key would not show it.
+#[test]
+fn explainer_settings_ask_for_a_keyboard_that_changes_nothing() {
+    use smartnotes::settings::Topic;
+    let mut d = Desk::new();
+    d.app.tap(Hit::Settings(Topic::Ai));
+    d.wait(0.3);
+    for h in [Hit::ExplainerEndpoint, Hit::ExplainerModel, Hit::ExplainerModelFilter, Hit::ExplainerKey] {
+        d.app.asks.clear();
+        d.app.tap(h);
+        assert_eq!(d.app.asks.iter().rev().find(|a| matches!(a, Ask::Keyboard(_))), Some(&Ask::Keyboard(Keys::Address)), "{h:?}");
+    }
+    d.app.asks.clear();
+    d.app.tap(Hit::Search);
+    assert!(d.app.asks.contains(&Ask::Keyboard(Keys::Text)), "words keep their help");
 }
 
 #[test]
@@ -9006,6 +9353,20 @@ fn a_live_uncertain_step_breaks_the_chain_in_grey() {
     let n = d.app.note().unwrap().clone();
     assert!(n.line_states()[&0].iter().all(|s| matches!(s, LineState::Premise | LineState::Unsupported(_))));
     assert!(n.lines(0).iter().all(|l| l.state == State::Unread), "uncertain ink is grey, never red or green");
+}
+
+#[test]
+fn a_live_fix_is_written_in_the_letter_on_the_page() {
+    use smartnotes::reader::Fixture;
+    for (above, wrong, fix) in [("-n=5", "n=5", "-n=5"), ("6(x+1)=48", "x+1=48", "x+1=8")] {
+        let mut d = live_desk();
+        draw_line(&mut d, 280.0);
+        let n = d.app.note().unwrap().clone();
+        let mut reader = Fixture::for_lines(&n, 0, &[strong_read(above), strong_read(wrong)]);
+        assert!(d.app.read_due(&mut reader));
+        assert!(d.app.place(Hit::LiveStep(0, 1)).is_some(), "the live row is tappable");
+        assert_eq!(d.app.live_tip_answer(), Some(fix));
+    }
 }
 
 #[test]
@@ -14078,52 +14439,6 @@ fn a_restore_says_which_notes_did_not_come_back() {
 }
 
 #[test]
-fn a_damaged_backup_brings_back_what_it_still_holds() {
-    let (from, to) = (folder("cut-from"), folder("cut-to"));
-    let mut d = Desk::of(App::load(1200.0, 750.0, 2.0, &from), |a| a.new_note());
-    stage_page(&from, 500, "1. Solve x + 2 = 3");
-    d.app.pages_ready(500, 1, "Sheet");
-    d.app.save();
-    let sheets = |a: &App| a.notes.iter().filter(|n| n.name == "Sheet").count();
-    let mut app = App::load(1200.0, 750.0, 2.0, &to);
-    let had = app.notes.len();
-    let cut = |app: &mut App, whole: bool| {
-        unpack_backup(&from, &to);
-        if whole {
-            return app.restored();
-        }
-        // The shell stopped before the pictures.
-        for e in std::fs::read_dir(to.join("restore")).unwrap().flatten() {
-            if e.file_name().to_string_lossy().starts_with("asset-") {
-                std::fs::remove_file(e.path()).unwrap();
-            }
-        }
-        app.restored_partly();
-    };
-    cut(&mut app, false);
-    assert_eq!((app.notes.len(), sheets(&app)), (had + 1, 1));
-    assert_eq!(app.shown_toast(), Some("Brought back 1 note. The rest is damaged."));
-    cut(&mut app, false);
-    assert_eq!(app.notes.len(), had + 1);
-    assert_eq!(app.shown_toast(), Some("Part of that backup is damaged, and nothing new came back"));
-    // The whole backup still brings the pictures the damaged one lost, and
-    // after it the damaged one has nothing to add.
-    cut(&mut app, true);
-    assert_eq!(app.notes.len(), had + 2);
-    app.notes.retain(|n| n.name != "Sheet" || n.pages.iter().all(|p| p.back.is_none_or(|b| to.join(format!("asset-{b}.png")).exists())));
-    assert_eq!(sheets(&app), 1, "the copy with its pictures");
-    cut(&mut app, false);
-    assert_eq!(sheets(&app), 1, "no second copy without them");
-
-    // Nothing in it at all.
-    std::fs::create_dir_all(to.join("restore")).unwrap();
-    app.restored_partly();
-    assert_eq!(app.shown_toast(), Some("Couldn't read that backup"));
-    std::fs::remove_dir_all(from).unwrap();
-    std::fs::remove_dir_all(to).unwrap();
-}
-
-#[test]
 fn a_note_that_will_not_open_is_not_missing_in_silence() {
     let dir = folder("shut");
     App::load(1200.0, 750.0, 2.0, &dir);
@@ -15126,6 +15441,66 @@ fn freeform_blocks_reflexive_tautologies_and_keeps_contradiction_chains() {
     let (contra, _) =
         smartnotes::check::check_freeform_with_cache_and_deps(&["x+1=x", "1=0", "0=1"], &mut cache);
     assert_eq!(contra.lines, vec![LineState::Premise, LineState::Proven, LineState::Proven]);
+}
+
+#[test]
+fn a_new_sum_in_a_box_is_judged_on_its_own() {
+    use smartnotes::check::check;
+    let page = ["12×3 = 36", "36+4 = 40", "1/3 ≈ 0.33"];
+    assert_eq!(check(&page).lines, [LineState::Premise, LineState::Proven, LineState::Proven]);
+    // A sum that is false stays wrong, and the true one below it recovers.
+    let slip = check(&["12×3 = 36", "36+4 = 41", "41-1 = 40"]).lines;
+    assert!(matches!(slip[1], LineState::Wrong { .. }), "{slip:?}");
+    assert_eq!(slip[2], LineState::Recovered);
+}
+
+#[test]
+fn the_last_line_of_checking_an_answer_is_not_wrong() {
+    let freeform = |page: &[&str]| {
+        let mut cache = smartnotes::check::CheckCache::new();
+        smartnotes::check::check_freeform_with_cache_and_deps(page, &mut cache).0.lines.pop()
+    };
+    for page in [
+        &["2x+6=14", "x=4", "2(4)+6=14", "14=14"][..],
+        &["2x+6=14", "x=4", "14=14"],
+        &["log_2(x)=3", "x=8", "3=3"],
+        &["sqrt(x+1)=3", "x=8", "sqrt(9)=3", "3=3"],
+    ] {
+        assert_eq!(freeform(page), Some(LineState::Proven), "{page:?}");
+        assert_eq!(smartnotes::check::check(page).lines.pop(), Some(LineState::Proven), "{page:?}");
+    }
+    // A value that no check came to still drops the equation.
+    for page in [&["2x+6=14", "x=4", "6=6"][..], &["2x+6=14", "2(5)+6=14", "14=14"]] {
+        assert!(matches!(freeform(page), Some(LineState::Wrong { .. })), "{page:?}");
+    }
+}
+
+#[test]
+fn work_that_shows_an_equation_has_no_solution_is_right() {
+    let freeform = |page: &[&str]| {
+        let mut cache = smartnotes::check::CheckCache::new();
+        smartnotes::check::check_freeform_with_cache_and_deps(page, &mut cache).0.lines
+    };
+    for page in [
+        &["2x-5=2x+3", "-5=3"][..],
+        &["3x-6=3(x-5)", "3x-6=3x-15", "0=-9"],
+        &["(x+3)/(x+5)=1", "x+3=x+5", "3=5"],
+        &["sqrt(x+4)=sqrt(x+1)", "x+4=x+1", "4=1"],
+        &["2^(x+1)=2^(x+3)", "x+1=x+3"],
+    ] {
+        for lines in [freeform(page), smartnotes::check::check(page).lines] {
+            assert_eq!(lines[0], LineState::Premise, "{page:?}");
+            assert!(lines[1..].iter().all(|s| *s == LineState::Proven), "{page:?}: {lines:?}");
+        }
+    }
+    // The exercise under it starts afresh.
+    let next = freeform(&["2x-5=2x+3", "-5=3", "2x+6=14", "x=4", "x=5"]);
+    assert_eq!(next[2..4], [LineState::Premise, LineState::Proven]);
+    assert!(matches!(next[4], LineState::Wrong { .. }), "{next:?}");
+    // An equation that has a solution, or a sum beside the work, excuses nothing.
+    for page in [&["2x+6=14", "x+1=x+3"][..], &["2x+6=14", "-5=3"], &["1/(x-1)=1/(x+2)", "2+2=5"]] {
+        assert!(matches!(freeform(page)[1], LineState::Wrong { .. }), "{page:?}");
+    }
 }
 
 #[test]
