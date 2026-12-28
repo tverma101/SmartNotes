@@ -835,7 +835,17 @@ pub fn restore(dir: &Path, from: &Path, shelf_out: &mut Shelf, have: &[Note]) ->
         let same = content(from, &n);
         let known = same.as_ref().and_then(|same| {
             let ids = by_key.get(&same.key)?;
-            let i = *ids.iter().find(|&&i| !matched[i] && have[i].as_ref().is_some_and(|h| same.kept_in(h)))?;
+            let pick = |wanted_trash: bool| {
+                ids.iter().copied().find(|&i| {
+                    !matched[i]
+                        && trash[i] == wanted_trash
+                        && have[i].as_ref().is_some_and(|h| same.kept_in(h))
+                })
+            };
+            // Prefer a copy in the same Trash state as the backup note, so
+            // an active note matches an active copy before a trashed one.
+            let want_trash = n.trashed.is_some();
+            let i = pick(want_trash).or_else(|| pick(!want_trash))?;
             matched[i] = true;
             Some(i)
         });
@@ -2532,6 +2542,23 @@ mod tests {
         collect_orphans(&dir, &notes);
         assert!(dir.join("asset-77.png").exists(), "an unreadable note blocks collection");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restoring_an_active_note_prefers_an_active_copy_over_a_trashed_one() {
+        let (from, to) = (temp_folder("restore-trash-from"), temp_folder("restore-trash-to"));
+        let mut trashed = Note::blank(1, "same", crate::theme::INK);
+        trashed.trashed = Some(now());
+        let active = Note::blank(2, "same", crate::theme::INK);
+        save_note(&from, &Note::blank(3, "same", crate::theme::INK)).unwrap();
+        save_note(&to, &trashed).unwrap();
+        save_note(&to, &active).unwrap();
+        let mut shelf = Shelf::default();
+        let made = super::restore(&to, &from, &mut shelf, &[trashed, active]).unwrap();
+        assert!(made.notes.is_empty(), "the note is already here");
+        assert_eq!(made.trashed, 0, "an active copy here means the note is not only in Trash");
+        let _ = fs::remove_dir_all(from);
+        let _ = fs::remove_dir_all(to);
     }
 
     #[test]

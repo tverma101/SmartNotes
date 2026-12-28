@@ -1762,6 +1762,9 @@ impl App {
         if !(w > 0.0 && h > 0.0) {
             return;
         }
+        if (w, h, density) == (self.w, self.h, self.scene.density) {
+            return;
+        }
         if (w >= ROOMY) != (self.w >= ROOMY) {
             self.drawer = w >= ROOMY;
             self.drawn = Ease::at(self.drawer as u8 as f32);
@@ -4869,7 +4872,13 @@ impl App {
                     (n, s, _) => format!("Brought back {}. {s} more won't open.", count(n)),
                 };
                 if pin_note && n > 0 {
-                    self.say(&format!("Brought back {n} notes. Use the backup's PIN."));
+                    let extra = match (shut, trashed) {
+                        (0, 0) => String::new(),
+                        (s, 0) => format!(" {s} more won't open."),
+                        (0, t) => format!(" {t} more in Trash."),
+                        (s, t) => format!(" {s} more won't open and {t} more in Trash."),
+                    };
+                    self.say(&format!("Brought back {n} notes. Use the backup's PIN.{extra}"));
                 } else {
                     self.say(&msg);
                 }
