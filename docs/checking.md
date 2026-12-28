@@ -1187,12 +1187,25 @@ grey, and so does every other use of the letter: an index as in
 another variable as in `x + i = 2`. Those lines keep the verdict their own
 lane gives them; this lane never changes their meaning. Complex roots of
 equations, as in `x^2 + 1 = 0` answered with `x = i`, stay grey because the
-equation lanes compare real solution sets. Modulus and argument claims,
-written with bars as in `|1 + i| = 2` or as `arg(1 + i)`, stay grey by name:
-no exact modulus or argument is represented here, and neither is ever
-approximated. A `conj(...)` spelling, and radicals, logarithms, trigonometric
-forms, `pi` and `e` beside `i`, also stay grey, as do equality chains, a
-not-equal sign and every ordering. A complex claim is self-contained, like a
+equation lanes compare real solution sets.
+
+Modulus, argument and conjugate claims are exact for rational complex parts.
+A modulus written `|z|` or `|z|^2` is the exact square root of `a^2 + b^2`,
+read as a rational or radical, so `|3+4i| = 5`, `|3+4i|^2 = 25` and
+`|1+i| = sqrt(2)` are green, and a wrong value such as `|3+4i| = 6` or
+`|1+i| = 2` is red with both exact values. An `arg(z) = angle` claim is
+judged only when the rational point lies on an axis or a diagonal, so the
+argument is an exact multiple of `pi/4`: `arg(1+i) = pi/4`,
+`arg(1+i) = 45 deg` and `arg(1-i) = -pi/4` are green, any coterminal angle
+is accepted, and a different angle such as `arg(1+i) = pi/3` is red with
+both angles. Any other argument stays grey, since a rational point off
+those lines has no exact multiple-of-`pi` argument. A `conj(z) = value`
+claim is always exact, so `conj(3+4i) = 3-4i` is green and
+`conj(3+4i) = 3+4i` is red with both exact values. A decimal inside a
+modulus claim is an ordinary rational, so `|1+i| = 1.414` is red, never an
+approximation. Radicals, logarithms, trigonometric forms, `pi` and `e`
+beside `i`, a bare `i`, and equality chains, a not-equal sign and every
+ordering stay grey as before. A complex claim is self-contained, like a
 constant claim: it is judged on its own line, green or red without a line
 above it, and it neither supplies nor breaks algebra context around it.
 
