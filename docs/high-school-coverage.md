@@ -355,7 +355,9 @@ polar coordinates have their own sections below. **Next step:** none.
 | (x-1)^2 + (y-2)^2 = 9 → x^2 + y^2 - 2x - 4y - 4 = 0 | green |
 | (x-1)^2 + (y-2)^2 = 9 → (x-1)^2 + (y-2)^2 = 16 | red |
 | (x-1)^2 + (y-2)^2 = 9 → (x-2)^2 + (y-2)^2 = 9 | red |
-| distance((1, 2, 3), (4, 6, 3)) = 5 | grey |
+| distance((1, 2, 3), (4, 6, 3)) = 5 | green |
+| distance((1, 2, 3), (4, 6, 3)) = 6 | red |
+| distance((0, 0, 0), (1, 1, 1)) = sqrt(3) | green |
 | (x-1)^2 + (y-2)^2 = 9 → x^2 - y^2 = 1 | grey |
 | r = 2 + sin(theta) | grey |
 
@@ -430,9 +432,11 @@ because the claim states no density. **Next step:** none.
 ## Complex numbers
 
 **Summary:** covered for exact arithmetic over the rationals, including
-powers of `i`, conjugate products and exact division. Modulus, argument,
-complex roots of equations and a bare variable `i` stay grey by name.
-**Next step:** none.
+powers of `i`, conjugate products and exact division. Modulus is exact for
+any rational parts (`|3+4i| = 5`, `|1+i| = sqrt(2)`), argument is exact for
+a special angle (`arg(1+i) = pi/4`), and conjugate is exact for any rational
+parts. A non-special argument, complex roots of equations and a bare
+variable `i` stay grey by name. **Next step:** none.
 
 | Step | Verdict today |
 | --- | --- |
@@ -447,8 +451,14 @@ complex roots of equations and a bare variable `i` stay grey by name.
 | (1+2i)(1-2i) = 5 | green |
 | (1+i)/(1-i) = i | green |
 | (1+i)/(1-i) = i → (1+i)/(1-i) = -i | red |
-| \|1+i\| = 2 | grey |
-| arg(1+i) = pi/4 | grey |
+| \|1+i\| = sqrt(2) | green |
+| \|1+i\| = 2 | red |
+| \|3+4i\| = 5 | green |
+| \|3+4i\| = 6 | red |
+| arg(1+i) = pi/4 | green |
+| arg(1+i) = pi/3 | red |
+| conj(3+4i) = 3-4i | green |
+| conj(3+4i) = 3+4i | red |
 | i + 1 = 3 | grey |
 
 ## Vectors and matrices

@@ -1187,12 +1187,27 @@ grey, and so does every other use of the letter: an index as in
 another variable as in `x + i = 2`. Those lines keep the verdict their own
 lane gives them; this lane never changes their meaning. Complex roots of
 equations, as in `x^2 + 1 = 0` answered with `x = i`, stay grey because the
-equation lanes compare real solution sets. Modulus and argument claims,
-written with bars as in `|1 + i| = 2` or as `arg(1 + i)`, stay grey by name:
-no exact modulus or argument is represented here, and neither is ever
-approximated. A `conj(...)` spelling, and radicals, logarithms, trigonometric
-forms, `pi` and `e` beside `i`, also stay grey, as do equality chains, a
-not-equal sign and every ordering. A complex claim is self-contained, like a
+equation lanes compare real solution sets.
+
+Modulus, argument and conjugate claims are exact for rational complex parts.
+A modulus written `|z|` or `|z|^2` is the exact square root of `a^2 + b^2`,
+read as a rational or radical, so `|3+4i| = 5`, `|3+4i|^2 = 25` and
+`|1+i| = sqrt(2)` are green, and a wrong value such as `|3+4i| = 6` or
+`|1+i| = 2` is red with both exact values. An `arg(z) = angle` claim is
+judged only when the rational point lies on an axis or a diagonal, so the
+argument is an exact multiple of `pi/4`: `arg(1+i) = pi/4`,
+`arg(1+i) = 45 deg` and `arg(1-i) = -pi/4` are green. Coterminal angles
+written as rational degrees or exact rational multiples of `pi` are
+accepted without a turn limit; a different angle such as
+`arg(1+i) = pi/3` is red with both angles. Other angle forms stay grey
+unless proved unequal (such as nonzero rational radians). A rational
+point off the axes and diagonals stays grey. A `conj(z) = value`
+claim is always exact, so `conj(3+4i) = 3-4i` is green and
+`conj(3+4i) = 3+4i` is red with both exact values. A decimal inside a
+modulus claim is an ordinary rational, so `|1+i| = 1.414` is red, never an
+approximation. Radicals, logarithms, trigonometric forms, `pi` and `e`
+beside `i`, a bare `i`, and equality chains, a not-equal sign and every
+ordering stay grey as before. A complex claim is self-contained, like a
 constant claim: it is judged on its own line, green or red without a line
 above it, and it neither supplies nor breaks algebra context around it.
 
@@ -1361,8 +1376,12 @@ step such as `(x-1)^2 + (y-2)^2 = 9` followed by `x^2 + y^2 - 2x - 4y - 4 =
 0` is judged as the same conic: both sides become polynomials in `x` and
 `y`, and the steps match exactly when one is a nonzero rational multiple
 of the other. A wrong centre or radius is red at one exact point on
-exactly one of the two circles. Three-dimensional points, a conic that is
-not a circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
+exactly one of the two circles. A three-dimensional distance claim such
+as `distance((1, 2, 3), (4, 6, 3)) = 5` is read the same way when both
+points have constant rational coordinates, matched exactly as a surd when
+irrational. Three-dimensional midpoint or slope claims, three-dimensional
+points with variables or non-rational coordinates, a conic that is not a
+circle such as `x^2 - y^2 = 1`, polar coordinates, a circle equation
 written with named centre coordinates, a circle with no real points, and
 a square root nested inside a larger expression all stay grey by name.
 
