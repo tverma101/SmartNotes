@@ -758,7 +758,7 @@ impl Parser {
 }
 
 fn is_variable(c: char) -> bool {
-    matches!(c, 'x' | 'y' | 'z')
+    matches!(c, 'x'..='z')
 }
 
 #[cfg(test)]
