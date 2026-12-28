@@ -78,7 +78,10 @@ pinned **bundletool 1.18.3** (`bundletool-all-1.18.3.jar`, SHA-256
 `a099cfa1…e29`, downloaded from the google/bundletool GitHub release into
 the cache above, verified before use exactly like the ONNX Runtime AAR)
 wraps it with `build-bundle`. `jarsigner` then signs with the upload key
-and the result is verified with `jarsigner -verify`.
+and the result is verified with `jarsigner -verify`. The signing step passes
+passwords through process-local environment variables rather than command-line
+arguments, so routine process listings do not expose them. This is not isolation
+from other processes running as the same user.
 
 Before bundling, the build checks that **every `.so` is 16 KB aligned**
 (every `LOAD` segment: alignment ≥ 16384 and congruent offset/address,
@@ -95,7 +98,8 @@ install):
 java -jar bundletool-all-1.18.3.jar build-apks \
   --bundle=SmartNotes.aab --output=app.apks --mode=universal \
   --ks=/path/upload.keystore --ks-key-alias=upload \
-  --ks-pass="pass:$KEYSTORE_PASSWORD" --key-pass="pass:$KEY_PASSWORD"
+  --ks-pass=file:/path/outside/the/repo/ks-password.txt \
+  --key-pass=file:/path/outside/the/repo/key-password.txt
 unzip -o app.apks universal.apk
 adb install -r universal.apk
 ```
@@ -183,6 +187,7 @@ Every permission in `android/AndroidManifest.xml`, and what uses it:
 |---|---|---|
 | `RECORD_AUDIO` | `Sound.java` — `MediaRecorder` with `AudioSource.MIC`, MPEG-4/AAC | Voice clips the writer records onto a note. Runtime permission is asked at record time, only when they press record; declining just records nothing. Clips are files (`clip-<id>.m4a`) in the app's private files dir, played back in-app, and **never transmitted anywhere**. |
 | `INTERNET` | `ExplainerHttp.java`: one bounded HTTPS `POST`. `ReaderDownload.java`: HTTPS `GET`s of the reader bundle | The optional online explainer and the opt-in reader download (below). Nothing else in the app uses the network: no analytics, no ads, no crash reporting, no accounts. |
+| `USE_BIOMETRIC` | `Main.owner()` — the system's `BiometricPrompt`, fingerprint or screen lock | Choosing a new PIN after forgetting the old one. A normal permission: Android grants it at install without asking. The app only learns that the unlock worked, never a fingerprint or the tablet's own PIN. |
 | `microphone` feature, `required=false` | — | Tablets without a microphone can still install and use everything except recording. |
 | `camera.any` feature, `required=false`, plus an `IMAGE_CAPTURE` `<queries>` entry | `Main.camera()` delegates to the device's camera app | Scanning a worksheet photo goes through the user's own camera app via intent; SmartNotes asks for no `CAMERA` permission and never touches the camera itself. |
 | `vulkan.version` 1.3, `required=true` | the wgpu renderer in `core` | The page renderer needs Vulkan 1.3; Play filters out devices without it rather than the app failing at startup. |

@@ -1,0 +1,110 @@
+#!/bin/sh
+# Synthetic build-helper regressions; no SDK, compiler, signing, keys or
+# real build artifacts needed.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' 0
+mkdir -p "$TMP/bin" "$TMP/home" "$TMP/cargo" "$TMP/work/android/.cargo"
+BIN="$TMP/bin"
+export BIN
+cat > "$BIN/cargo" <<'EOF'
+#!/bin/sh
+printf '%s|%s|%s\n' "${RUSTC_WRAPPER-unset}" "${RUSTC_WORKSPACE_WRAPPER-unset}" "${CARGO_INCREMENTAL-unset}"
+EOF
+cat > "$BIN/sccache" <<'EOF'
+#!/bin/sh
+exit 99
+EOF
+chmod +x "$BIN/cargo" "$BIN/sccache"
+# Invoke the actual wrapper from an Android subdirectory as build.sh does.
+run_wrapper() (
+    cd "$TMP/work/android"
+    env -i PATH="$BIN:/usr/bin:/bin" HOME="$TMP/home" CARGO_HOME="$TMP/cargo" \
+        CARGO_BUILD_JOBS=1 "$@"
+)
+expect_wrapper() {
+    expected=$1
+    shift
+    actual=$(run_wrapper "$@")
+    [ "$actual" = "$expected" ] || {
+        echo "wrapper: expected $expected, got $actual" >&2
+        exit 1
+    }
+}
+wrapper="$ROOT/scripts/cargo-fast"
+expect_wrapper 'sccache|unset|unset' "$wrapper" test
+expect_wrapper 'sccache|unset|0' "$wrapper" build --profile dist
+expect_wrapper 'sccache|unset|unset' "$wrapper" run -- --release
+expect_wrapper 'sccache|unset|0' CI=1 "$wrapper" test
+expect_wrapper 'unset|unset|1' SMARTNOTES_NO_SCCACHE=1 SMARTNOTES_INCREMENTAL=1 "$wrapper" build
+expect_wrapper 'unset|unset|0' SMARTNOTES_NO_SCCACHE=1 SMARTNOTES_INCREMENTAL=1 CARGO_INCREMENTAL=0 "$wrapper" build
+expect_wrapper '|unset|unset' RUSTC_WRAPPER= "$wrapper" build --release
+expect_wrapper 'unset||unset' RUSTC_WORKSPACE_WRAPPER= "$wrapper" build --release
+expect_wrapper 'unset|unset|unset' CARGO_BUILD_RUSTC_WRAPPER= "$wrapper" build --release
+expect_wrapper 'unset|unset|unset' "$wrapper" --config 'build.rustc-wrapper=""' build --release
+printf '[build]\nrustc-workspace-wrapper = "local-wrapper"\n' > "$TMP/work/android/.cargo/config.toml"
+expect_wrapper 'unset|unset|0' "$wrapper" build --release
+printf '[build]\nrustc-wrapper = ""\n' > "$TMP/work/android/.cargo/config.toml"
+expect_wrapper 'unset|unset|unset' "$wrapper" build --release
+rm "$TMP/work/android/.cargo/config.toml"
+mkdir "$TMP/work/.cargo"
+printf 'build.rustc-wrapper = "ancestor-wrapper"\n' > "$TMP/work/.cargo/config"
+expect_wrapper 'unset|unset|0' "$wrapper" build --release
+rm "$TMP/work/.cargo/config"
+printf '[build]\nrustc-wrapper = "global-wrapper"\n' > "$TMP/cargo/config.toml"
+expect_wrapper 'unset|unset|0' "$wrapper" build --release
+rm "$TMP/cargo/config.toml"
+
+# The mock prints readelf-shaped program headers, or signals an error.
+cat > "$BIN/llvm-readelf" <<'EOF'
+#!/bin/sh
+case "${2##*/}" in
+    good.so)
+        printf '  LOAD 0x0000 0x0000 0x0000 0x10 0x10 R E 0x4000\n  LOAD 0x4001 0x8001 0x8001 0x10 0x10 R 0x4000\n' ;;
+    bad-align.so)
+        printf '  LOAD 0x0000 0x0000 0x0000 0x10 0x10 R 0x1000\n' ;;
+    bad-address.so)
+        printf '  LOAD 0x4001 0x8002 0x8002 0x10 0x10 R 0x4000\n' ;;
+    bad-power.so)
+        printf '  LOAD 0x0000 0x0000 0x0000 0x10 0x10 R 0x5000\n' ;;
+    malformed.so)
+        printf '  LOAD bad 0x0000 0x0000 0x10 0x10 R 0x4000\n' ;;
+    empty.so) printf 'No program headers\n' ;;
+    partial.so)
+        printf '  LOAD 0x0000 0x0000 0x0000 0x10 0x10 R 0x4000\n'
+        exit 1 ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$BIN/llvm-readelf"
+. "$ROOT/android/build-checks.sh"
+check_16kb "$TMP/good.so"
+for bad in bad-align.so bad-address.so bad-power.so malformed.so empty.so partial.so missing.so; do
+    if (check_16kb "$TMP/good.so" "$TMP/$bad") 2>/dev/null; then
+        echo "accepted invalid/unreadable library: $bad" >&2
+        exit 1
+    fi
+done
+if check_16kb; then
+    echo "accepted empty library selection" >&2
+    exit 1
+fi
+
+# The second owner refuses to enter and cannot remove the first owner's
+# lock. A failed or successful owner releases only its own lock.
+(
+    acquire_build_lock "$TMP/out"
+    if (acquire_build_lock "$TMP/out") 2>/dev/null; then
+        echo "second build acquired the same output" >&2
+        exit 1
+    fi
+    [ -d "$TMP/out/.build-lock" ]
+)
+[ ! -e "$TMP/out/.build-lock" ]
+if (acquire_build_lock "$TMP/out"; exit 7); then
+    echo "failed owner exited successfully" >&2
+    exit 1
+fi
+[ ! -e "$TMP/out/.build-lock" ]
+echo "build-helper regressions passed"

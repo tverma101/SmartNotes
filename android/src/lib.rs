@@ -55,6 +55,7 @@ enum Msg {
     Back(SyncSender<bool>),
     Escape(SyncSender<bool>),
     Save(SyncSender<()>),
+    Restore(SyncSender<bool>),
     Key(char),
     Done {
         what: c_int,
@@ -212,6 +213,7 @@ fn pass_on(asks: Vec<Ask>) {
                     Keys::Off => 0,
                     Keys::Text => 1,
                     Keys::Literal => 2,
+                    Keys::Address => 3,
                 },
             ),
             Ask::Picture(id) => (PICTURE, id),
@@ -582,6 +584,15 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     }
                     let _ = done.send(());
                 }
+                Msg::Restore(done) => {
+                    let available = if let Some(a) = &mut app {
+                        a.restored();
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = done.send(available);
+                }
                 Msg::Key(c) => {
                     if let Some(a) = &mut app {
                         a.key(c);
@@ -592,7 +603,6 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
                     match what as i64 {
                         KEYBOARD => a.keyboard_gone(),
                         PICTURE | CAMERA => a.picture_ready(id),
-                        RESTORE => a.restored(),
                         OWNER => a.owner_here(),
                         PDF => {
                             let name = take_pdf_name(id);
@@ -715,6 +725,9 @@ fn run(rx: Receiver<Msg>, reply: Sender<Msg>) {
         let Some(a) = &mut app else { continue };
         pass_on(std::mem::take(&mut a.asks));
         let Some((screen, _)) = &mut out else {
+            // Nothing is drawn out of view, so no frame saves what just came
+            // in, and Android may end the process at any time.
+            a.save_pending();
             continue;
         };
         let t = now();
@@ -1147,6 +1160,19 @@ pub extern "system" fn Java_com_tverma101_smartnotes_Pad_key(
     if let Some(c) = char::from_u32(c as u32) {
         send(Msg::Key(c));
     }
+}
+
+/// A validated restore owns the fixed staging directory until core returns.
+/// No timeout: only a file worker waits, and releasing it earlier would let
+/// another operation replace staging while the queued restore still needs it.
+#[no_mangle]
+pub extern "system" fn Java_com_tverma101_smartnotes_Pad_restored(
+    _: *mut c_void,
+    _: *mut c_void,
+) -> u8 {
+    let (tx, rx) = sync_channel(1);
+    send(Msg::Restore(tx));
+    rx.recv().unwrap_or(false) as u8
 }
 
 /// Something Java was asked for is ready, or failed.
