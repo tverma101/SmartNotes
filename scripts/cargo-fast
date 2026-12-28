@@ -42,56 +42,72 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
     [ "$cores" -gt "$max_jobs" ] && cores="$max_jobs"
     export CARGO_BUILD_JOBS="$cores"
 fi
-# Cargo reads wrapper settings from the global config and from .cargo/config
-# in the repository or any ancestor, so check all of those before deciding
-# whether sccache is already configured.
-has_config_wrapper() {
-    for cfg in "${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml"; do
-        if [ -f "$cfg" ] && grep -Eq \
-            -e '^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
-            -e "^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cfg" 2>/dev/null; then
-            return 0
+# Respect Cargo's current-directory/ancestor and global configs. A mention
+# in either config form (including an empty or unusual TOML setting) is
+# enough to skip the optional auto-injection; let Cargo interpret it.
+has_wrapper=0
+config_wrapper=0
+config_uncertain=0
+scan_config_wrapper() {
+    cfg="$1/config"
+    [ -f "$cfg" ] || cfg="$1/config.toml"
+    if [ -f "$cfg" ] && grep -Eq 'rustc(-workspace)?-wrapper' "$cfg"; then
+        config_wrapper=1
+        if ! grep -Eq -e '^[[:space:]]*(build[.])?rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
+            -e "^[[:space:]]*(build[.])?rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cfg" \
+            || grep -Eq -e 'rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*""' \
+            -e "rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*''" "$cfg"; then
+            config_uncertain=1
         fi
-    done
-    cfg_dir=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+    fi
+}
+# Cargo's explicit environment settings (even empty, which disables a
+# wrapper) or --config arguments override our automatic choice.
+explicit_wrapper=0
+if [ "${RUSTC_WRAPPER+x}${RUSTC_WORKSPACE_WRAPPER+x}${CARGO_BUILD_RUSTC_WRAPPER+x}${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER+x}" != "" ]; then
+    explicit_wrapper=1
+    if [ -n "${RUSTC_WRAPPER:-}${RUSTC_WORKSPACE_WRAPPER:-}${CARGO_BUILD_RUSTC_WRAPPER:-}${CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER:-}" ]; then
+        has_wrapper=1
+    fi
+fi
+release_profile=0
+next_profile=0
+for arg in "$@"; do
+    [ "$arg" != "--" ] || break
+    if [ "$next_profile" = "1" ]; then
+        case "$arg" in release|dist) release_profile=1 ;; esac
+        next_profile=0
+    fi
+    case "$arg" in
+        --config|--config=*) explicit_wrapper=1 ;;
+        --release|--profile=release|--profile=dist) release_profile=1 ;;
+        --profile) next_profile=1 ;;
+    esac
+done
+if [ "$explicit_wrapper" = "0" ]; then
+    scan_config_wrapper "${CARGO_HOME:-$HOME/.cargo}"
+    cfg_dir=$(pwd -P)
     while :; do
-        for cfg in "$cfg_dir/.cargo/config" "$cfg_dir/.cargo/config.toml"; do
-            if [ -f "$cfg" ] && grep -Eq \
-                -e '^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*"[^"]+"' \
-                -e "^[[:space:]]*rustc(-workspace)?-wrapper[[:space:]]*=[[:space:]]*'[^']+'" "$cfg" 2>/dev/null; then
-                return 0
-            fi
-        done
+        scan_config_wrapper "$cfg_dir/.cargo"
         [ "$cfg_dir" = "/" ] && break
         cfg_dir=$(dirname "$cfg_dir")
     done
-    return 1
-}
-has_wrapper=0
-if [ -n "${RUSTC_WRAPPER:-}" ] || [ -n "${RUSTC_WORKSPACE_WRAPPER:-}" ]; then
-    has_wrapper=1
-elif has_config_wrapper; then
-    has_wrapper=1
-elif [ "${SMARTNOTES_NO_SCCACHE:-}" != "1" ] && command -v sccache >/dev/null 2>&1; then
-    export RUSTC_WRAPPER=sccache
-    has_wrapper=1
+    if [ "$config_wrapper" = "1" ]; then
+        [ "$config_uncertain" = "1" ] || has_wrapper=1
+    elif [ "${SMARTNOTES_NO_SCCACHE:-}" != "1" ] && command -v sccache >/dev/null 2>&1; then
+        export RUSTC_WRAPPER=sccache
+        has_wrapper=1
+    fi
 fi
-if [ "$has_wrapper" = "1" ] && [ -z "${CARGO_INCREMENTAL:-}" ]; then
+if [ "${CARGO_INCREMENTAL+x}" = "" ]; then
     case "${SMARTNOTES_INCREMENTAL:-}" in
         0|1) export CARGO_INCREMENTAL="$SMARTNOTES_INCREMENTAL" ;;
         *)
-            # Incremental artifacts are slower to cache-hit, so CI and
-            # release builds turn incremental off; local dev builds keep it
-            # unless SMARTNOTES_INCREMENTAL says otherwise.
-            if [ -n "${CI:-}" ]; then
+            # Incremental artifacts are slower to cache-hit; keep the local
+            # dev profile's default, and cache CI/release objects.
+            if [ "$has_wrapper" = "1" ] && { [ -n "${CI:-}" ] || [ "$release_profile" = "1" ]; }; then
                 export CARGO_INCREMENTAL=0
-            else
-                case " $* " in
-                    *" --release "*|*" --profile dist "*|*" --profile=dist "*)
-                        export CARGO_INCREMENTAL=0 ;;
-                esac
-            fi
-            ;;
+            fi ;;
     esac
 fi
 exec cargo "$@"
