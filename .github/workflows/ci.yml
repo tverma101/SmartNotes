@@ -112,6 +112,9 @@ jobs:
           echo "ANDROID_HOME=$ANDROID_HOME"
           ls -d "$ANDROID_HOME"/build-tools/* "$ANDROID_HOME"/platforms/* "$ANDROID_HOME"/ndk/*
 
+      - name: Verify release signing does not expose password arguments
+        run: ./android/test-signing.sh
+
       - name: Build APK
         run: ./android/build.sh
 
