@@ -32,9 +32,8 @@ pub fn answer(main: &str, alternatives: &[Option<String>], strip_number: bool) -
 
 fn arithmetic_answer(text: &str, strip_number: bool) -> Option<String> {
     let text = strip(text, strip_number)?;
-    // The typed sum evaluator removes all whitespace. A digit gap still
-    // present in the translated handwriting can separate a whole number
-    // from its fraction; don't silently turn 2 1/2 into 21/2.
+    // A digit gap still present in the translated handwriting may be a
+    // mixed number or two readings side by side, so it gets no answer.
     let parts = text.split_whitespace();
     let digit_gap = parts.clone().zip(parts.skip(1)).any(|(left, right)| {
         left.as_bytes().last().is_some_and(u8::is_ascii_digit)

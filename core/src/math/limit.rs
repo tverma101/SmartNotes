@@ -1062,6 +1062,12 @@ fn park_letter(text: &str, letter: char) -> String {
     exponent_star_fix(&out)
 }
 
+/// Whether parking the letter changes the text. Parking also spells out the
+/// product in `t^2h`, whichever letter it looks for.
+fn names_letter(text: &str, letter: char) -> bool {
+    park_letter(text, letter) != exponent_star_fix(text)
+}
+
 /// Insert `*` after a simple exponent when a letter follows it: the
 /// exponent reader would otherwise swallow that letter into the
 /// exponent (`x^2h` for `x^2 * h`). A bracketed exponent is measured
@@ -1613,6 +1619,26 @@ impl BiRat {
         Some((bi_eval_parked(&num), den_at))
     }
 
+    /// The limit at a finite point, or at either infinity by the leading
+    /// terms. `None` when there is no finite one.
+    fn limit_toward(&self, point: LimitPoint) -> Option<(PiCoeffs, PiCoeffs)> {
+        if let LimitPoint::Finite(at) = point {
+            return self.limit_at(at);
+        }
+        let top = self.den.len() - 1;
+        (self.num.len() <= self.den.len())
+            .then(|| (self.num.get(top).cloned().unwrap_or_default(), self.den[top].clone()))
+    }
+
+    /// The slope of the numerator over the slope of the denominator, in the
+    /// approach letter.
+    fn quotient_of_slopes(&self) -> Option<BiRat> {
+        let slope = |poly: &BiPoly| -> Option<BiPoly> {
+            (1..poly.len()).map(|by| pi_scale(&poly[by], Rational::from_int(by as i128))).collect()
+        };
+        BiRat { num: slope(&self.num)?, den: slope(&self.den)? }.normalized()
+    }
+
     /// This rational function as parked-letter coefficients, when it
     /// does not use the approach letter.
     fn as_parked(&self) -> Option<(PiCoeffs, PiCoeffs)> {
@@ -2033,8 +2059,10 @@ fn oscillation_limit(
 
 /// One step of a limit page: a continuation line after a limit line.
 /// The step holds when the bodies are the same rational function of
-/// the approach letter (for a following limit) or when the following
-/// value is the body's limit (for a following plain answer).
+/// the approach letter or a known rule leads from one to the other (for a
+/// following limit), or when the following value is the body's limit (for
+/// a following plain answer). One that does not hold and has no
+/// counterexample is open: the limits agree, but by no rule known here.
 pub(crate) struct LimitPageStep {
     pub holds: bool,
     pub counterexample: Option<Counterexample>,
@@ -2109,64 +2137,102 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
     let (_, prev_point, prev_side) = parse_limit_target(&prev_target).ok()?;
     let rest = rest.trim();
     if limit_rest(rest).is_some() {
-        // A following limit: same target, and the same body as a
-        // rational function of the approach and free letters.
-        let (rest_target, _, rest_body, rest_claimed) = split_limit_line(rest)?;
+        // A following limit: the same body as a rational function of the
+        // approach and free letters, or else the same limit.
+        let (rest_target, rest_variable, rest_body, rest_claimed) = split_limit_line(rest)?;
         let (_, rest_point, rest_side) = parse_limit_target(&rest_target).ok()?;
-        if rest_point != prev_point || rest_side != prev_side {
-            return Some(LimitPageStep {
-                holds: false,
-                counterexample: Some(symbolic_counterexample(
-                    &prev_body,
-                    rest.trim(),
-                    prev_point,
-                )),
-            });
-        }
+        let same_point = rest_point == prev_point && rest_side == prev_side;
         // Free letter from either body.
         let mut free: Option<char> = None;
         for candidate in std::iter::once('x').chain('a'..='z') {
-            if candidate == variable {
+            if candidate == variable || candidate == rest_variable {
                 continue;
             }
-            if park_letter(prev_body.trim(), candidate) != prev_body.trim()
-                || park_letter(rest_body.trim(), candidate) != rest_body.trim()
-            {
+            if names_letter(&prev_body, candidate) || names_letter(&rest_body, candidate) {
                 free = Some(candidate);
                 break;
             }
         }
-        let bodies_equal = match free {
+        let bodies = || {
+            symbolic_counterexample(
+                &prev_body,
+                if same_point && rest_variable == variable { &rest_body } else { rest },
+                prev_point,
+            )
+        };
+        let mut open = false;
+        let wrong = match free {
             Some(free) => {
-                let park = |body: &str| -> Option<BiRat> {
-                    let parked = park_letter(body.trim(), free);
-                    let expr = parse_var(&parked, variable).ok()?;
-                    BiRat::from_expr(&expr)
-                };
-                park(&prev_body)?.equal(&park(&rest_body)?)?
+                let park = |body: &str, variable: char| parse_var(&park_letter(body.trim(), free), variable).ok();
+                let body = park(&prev_body, variable)?;
+                let below = park(&rest_body, rest_variable)?;
+                let (left, right) = (BiRat::from_expr(&body)?, BiRat::from_expr(&below)?);
+                let cancels = |at: Rational| set_to_cancel(&body, |part| BiRat::from_expr(part).is_some_and(|part| pi_is_zero(&bi_eval(&part.num, at))));
+                let factored = matches!(prev_point, LimitPoint::Finite(at) if cancels(at)) && !matches!(below, Expr::Div(..));
+                match free_letter_step((&left, prev_point), (&right, rest_point), same_point, factored)? {
+                    FreeStep::SameBody => None,
+                    // A written `pi` is read as the parked letter too, so with
+                    // one in it only the same body is sure.
+                    FreeStep::SameLimit if prev_body.contains("pi") || rest_body.contains("pi") => return None,
+                    FreeStep::SameLimit => None,
+                    FreeStep::Open => {
+                        open = true;
+                        None
+                    }
+                    FreeStep::OtherBody => Some(bodies()),
+                    FreeStep::OtherLimit(left, right) => {
+                        let shown = |(num, den)| render_pi_rational(&num, &den, free);
+                        Some(symbolic_counterexample(&shown(left), &shown(right), prev_point))
+                    }
+                }
             }
             None => {
-                // No free letter: the bodies must agree as rational
-                // functions in the approach letter alone.
-                let a = parse_var(prev_body.trim(), variable).ok()?;
-                let b = parse_var(rest_body.trim(), variable).ok()?;
-                match (
-                    RationalFunction::from_expr(&a),
-                    RationalFunction::from_expr(&b),
-                ) {
-                    (Ok(fa), Ok(fb)) => rational_functions_equal_pub(&fa, &fb),
-                    _ => return None,
+                // No free letter: the bodies are held against each other in
+                // the one letter, `t` as `x - 2` when `t -> 0` for `x -> 2`.
+                let agree = || limits_agree((&prev_target, &prev_body), (&rest_target, &rest_body));
+                let same_letter = same_point && rest_variable == variable;
+                let body = parse_var(prev_body.trim(), variable).ok()?;
+                let above = RationalFunction::from_expr(&body);
+                let below = parse_var(rest_body.trim(), rest_variable).ok()?;
+                let below = match (prev_point, rest_point) {
+                    (LimitPoint::Finite(from), LimitPoint::Finite(to)) if from != to => {
+                        let shift = Expr::Number(to.minus(from)?);
+                        subst_x(&below, &Expr::Add(Box::new(Expr::X), Box::new(shift)))
+                    }
+                    _ => below,
+                };
+                let infinite = [prev_point, rest_point].iter().filter(|point| !matches!(point, LimitPoint::Finite(_))).count();
+                match (above, RationalFunction::from_expr(&below)) {
+                    (Ok(above), Ok(below)) if rational_functions_equal_pub(&above, &below) && infinite != 1 => None,
+                    (Ok(above), Ok(written)) if infinite != 1 => {
+                        if !agree()? {
+                            Some(bodies())
+                        } else {
+                            let cancels = |at: Rational| {
+                                set_to_cancel(&body, |part| matches!(RationalFunction::from_expr(part), Ok(part) if part.numerator.evaluate(at) == Some(Rational::ZERO)))
+                            };
+                            // Slopes written as a fraction, `(6+2h)/1`, are the rule.
+                            let factored = matches!(prev_point, LimitPoint::Finite(at) if cancels(at)) && !matches!(below, Expr::Div(..));
+                            match limit_rule(&above, &written, prev_point, factored) {
+                                Some(false) if same_letter => Some(bodies()),
+                                Some(true) => None,
+                                _ if !below.names_x() => None,
+                                _ => {
+                                    open = true;
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    _ if same_letter => return None,
+                    _ => (!agree()?).then(bodies),
                 }
             }
         };
-        if !bodies_equal {
+        if wrong.is_some() {
             return Some(LimitPageStep {
                 holds: false,
-                counterexample: Some(symbolic_counterexample(
-                    &prev_body,
-                    &rest_body,
-                    prev_point,
-                )),
+                counterexample: wrong,
             });
         }
         if rest_claimed.is_some() {
@@ -2184,8 +2250,11 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
                 });
             }
         }
+        // The same letter on its way to another point is a slip more often
+        // than a substitution.
+        let moved = rest_variable == variable && !same_point;
         return Some(LimitPageStep {
-            holds: true,
+            holds: !open && !moved,
             counterexample: None,
         });
     }
@@ -2200,6 +2269,142 @@ pub(crate) fn limit_page_step(previous: &str, rest: &str) -> Option<LimitPageSte
             Counterexample::limit(claim.actual, claim.claimed, claim.continuity)
         }),
     })
+}
+
+/// How a limit with a free letter goes on in the next one.
+enum FreeStep {
+    SameBody,
+    SameLimit,
+    /// Another body with the same limit, by no rule known here.
+    Open,
+    /// Not the body above, and no limit to excuse it.
+    OtherBody,
+    OtherLimit((PiCoeffs, PiCoeffs), (PiCoeffs, PiCoeffs)),
+}
+
+/// Judges a step between two bodies with a free letter. While the body above is
+/// zero over zero the only ways on are the same body, its limit (`2x`) and
+/// L'Hôpital's rule: another body is a slip even where the limit survives it.
+/// Past that, one as long as the body above is a slip too, and any other is
+/// left open. Towards another point or side, equal limits are enough. The
+/// slopes of a body `factored` to cancel are as good a slip as a rule.
+fn free_letter_step(
+    (prev, from): (&BiRat, LimitPoint),
+    (rest, to): (&BiRat, LimitPoint),
+    same_point: bool,
+    factored: bool,
+) -> Option<FreeStep> {
+    if same_point && prev.equal(rest)? {
+        return Some(FreeStep::SameBody);
+    }
+    let (left, right) = match (prev.limit_toward(from), rest.limit_toward(to)) {
+        (Some(left), Some(right)) => (left, right),
+        (None, None) => return None,
+        _ => return Some(FreeStep::OtherBody),
+    };
+    if pi_mul(&left.0, &right.1)? != pi_mul(&right.0, &left.1)? {
+        return Some(FreeStep::OtherLimit(left, right));
+    }
+    let LimitPoint::Finite(at) = from else { return Some(FreeStep::SameLimit) };
+    if !same_point || rest.as_parked().is_some() {
+        return Some(FreeStep::SameLimit);
+    }
+    let undecided = |body: &BiRat| pi_is_zero(&bi_eval(&body.num, at)) && pi_is_zero(&bi_eval(&body.den, at));
+    if undecided(prev) {
+        let mut slopes = prev.quotient_of_slopes();
+        while let Some(next) = slopes {
+            if undecided(&next) == undecided(rest) && next.equal(rest) == Some(true) {
+                return Some(if factored { FreeStep::Open } else { FreeStep::SameLimit });
+            }
+            slopes = if undecided(&next) { next.quotient_of_slopes() } else { None };
+        }
+        return Some(FreeStep::OtherBody);
+    }
+    let value = BiRat { num: vec![right.0], den: vec![right.1] };
+    if value.equal(rest)? {
+        return Some(FreeStep::SameLimit);
+    }
+    let long = |body: &BiRat| (body.num.len(), body.den.len());
+    Some(if long(prev) == long(rest) { FreeStep::OtherBody } else { FreeStep::Open })
+}
+
+/// Whether a fraction shows the factor it cancels next: `h(6 + h)/h` or
+/// `(6h + h^2)/h`, where a factor or every term on top is nought at the point.
+fn set_to_cancel(body: &Expr, vanishes: impl Fn(&Expr) -> bool) -> bool {
+    fn shows(top: &Expr, vanishes: &dyn Fn(&Expr) -> bool) -> bool {
+        match top {
+            Expr::Mul(a, b) => shows(a, vanishes) || shows(b, vanishes),
+            Expr::Add(a, b) | Expr::Sub(a, b) => shows(a, vanishes) && shows(b, vanishes),
+            Expr::Neg(a) | Expr::Pow(a, _) => shows(a, vanishes),
+            _ => vanishes(top),
+        }
+    }
+    matches!(body, Expr::Div(top, _) if matches!(**top, Expr::Mul(..) | Expr::Add(..) | Expr::Sub(..)) && shows(top, &vanishes))
+}
+
+/// Whether a rule leads from one body to another with the same limit:
+/// L'Hôpital's, as often as it applies, or at infinity the leading terms.
+/// `Some(false)` when the second is the first with a term written wrong: the
+/// same denominator, once both are in lowest terms, under a numerator of the
+/// same degree. `None` for any other way on, such as a factor already let go
+/// to its value.
+fn limit_rule(above: &RationalFunction, below: &RationalFunction, point: LimitPoint, factored: bool) -> Option<bool> {
+    let ratio = |top: &Polynomial, bottom: &Polynomial| RationalFunction {
+        numerator: top.clone(),
+        denominator: bottom.clone(),
+        exclusions: Vec::new(),
+    };
+    let undecided = |top: &Polynomial, bottom: &Polynomial| match point {
+        LimitPoint::Finite(at) => [top, bottom].iter().all(|side| side.evaluate(at).is_some_and(|value| value.is_zero())),
+        _ => !top.is_constant() && !bottom.is_constant(),
+    };
+    let (mut top, mut bottom) = (above.numerator.clone(), above.denominator.clone());
+    while undecided(&top, &bottom) {
+        (top, bottom) = (top.derivative().ok()?, bottom.derivative().ok()?);
+        if bottom.is_zero() {
+            break;
+        }
+        // Where the slopes no longer leave it undecided, neither does the
+        // line that writes them: `(6h+2h^2)/h` is not the rule applied to
+        // `(6h+h^2)/h`, though it comes to the same.
+        let as_far = undecided(&top, &bottom) == undecided(&below.numerator, &below.denominator);
+        if as_far && rational_functions_equal_pub(&ratio(&top, &bottom), below) {
+            return (!factored).then_some(true);
+        }
+    }
+    if !matches!(point, LimitPoint::Finite(_)) {
+        let leading = |side: &Polynomial| Polynomial::monomial(side.degree()?, side.leading()).ok();
+        let (first, last) = (leading(&above.numerator)?, leading(&above.denominator)?);
+        // Written out as such: `(3x+2)/(3x+2)` is not what is left of
+        // `3x/(3x+2)`, though both come to one.
+        let alone = [&below.numerator, &below.denominator].iter().all(|side| {
+            leading(side).is_some_and(|term| proportional(&term, side) == Ok(true))
+        });
+        let known = alone && rational_functions_equal_pub(&ratio(&first, &last), below);
+        return known.then_some(true);
+    }
+    let lowest = |function: &RationalFunction| {
+        let common = function.numerator.gcd_poly(&function.denominator).ok()?;
+        Some((function.numerator.div_exact(&common).ok()?.degree(), function.denominator.div_exact(&common).ok()?))
+    };
+    let ((above_degree, above), (below_degree, below)) = (lowest(above)?, lowest(below)?);
+    (above_degree == below_degree && proportional(&above, &below).ok()?).then_some(false)
+}
+
+/// Whether two limits, each written as its target and body, have the same
+/// value. `None` when either one is unknown or does not exist (two limits
+/// that do not exist are not the same step), or is a differently spelled
+/// expression in a free letter.
+fn limits_agree(left: (&str, &str), right: (&str, &str)) -> Option<bool> {
+    let limit = |(target, body): (&str, &str)| {
+        limit_claim(&format!("lim_{{{target}}} {body} = 0")).ok().map(|claim| claim.actual)
+    };
+    let (left, right) = (limit(left)?, limit(right)?);
+    match (&left, &right) {
+        (LimitValue::DoesNotExist, LimitValue::DoesNotExist) => None,
+        (LimitValue::Symbolic(_), _) | (_, LimitValue::Symbolic(_)) if left != right => None,
+        _ => Some(left == right),
+    }
 }
 
 fn rational_functions_equal_pub(left: &RationalFunction, right: &RationalFunction) -> bool {
@@ -2618,8 +2823,12 @@ fn abs_argument_sign(inner: &Expr, at: Rational, from_right: bool) -> Option<i32
         }
         return Some(sign);
     }
-    let value = eval_at_point(inner, at)?;
-    value.sign()
+    match eval_at_point(inner, at)?.sign()? {
+        // Zero at the point alone: `|sin(x)|` at `0` is not zero beside it,
+        // so the sign is the one the argument has on this side.
+        0 => fin_kind_sign(&fin_classify(inner, at, from_right)?),
+        sign => Some(sign),
+    }
 }
 
 fn radical_linear(expression: &Expr) -> Option<Polynomial> {
@@ -3631,33 +3840,34 @@ fn inf_classify(expr: &Expr, positive_end: bool) -> Option<InfKind> {
         Expr::Asin(arg) => inf_asin_factor(arg, positive_end, true),
         Expr::Acos(arg) => inf_asin_factor(arg, positive_end, false),
         _ => {
-            if let Ok(function) = RationalFunction::from_expr(expr) {
-                if function.numerator.is_zero() {
-                    return Some(InfKind::Zero);
-                }
-                let num_deg = function.numerator.degree().unwrap_or(0);
-                let den_deg = function.denominator.degree().unwrap_or(0);
-                let diff = i64::try_from(num_deg).ok()? - i64::try_from(den_deg).ok()?;
-                let ratio = function
-                    .numerator
-                    .leading()
-                    .over(function.denominator.leading())?;
-                let mut sign = if ratio.numer() < 0 { -1 } else { 1 };
-                if !positive_end && diff % 2 != 0 {
-                    sign = -sign;
-                }
-                // Against `|x|`, not `x`: a root further out is a power of
-                // `|x|`, and the two have to cancel with the right sign.
-                let size = if ratio.numer() < 0 { ratio.negated()? } else { ratio };
-                return Some(InfKind::Power {
-                    exp: Rational::from_int(diff as i128),
-                    coeff: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
-                    sign,
-                });
-            }
-            None
+            inf_rational(&RationalFunction::from_expr(expr).ok()?, positive_end)
         }
     }
+}
+
+fn inf_rational(function: &RationalFunction, positive_end: bool) -> Option<InfKind> {
+    if function.numerator.is_zero() {
+        return Some(InfKind::Zero);
+    }
+    let num_deg = function.numerator.degree().unwrap_or(0);
+    let den_deg = function.denominator.degree().unwrap_or(0);
+    let diff = i64::try_from(num_deg).ok()? - i64::try_from(den_deg).ok()?;
+    let ratio = function
+        .numerator
+        .leading()
+        .over(function.denominator.leading())?;
+    let mut sign = if ratio.numer() < 0 { -1 } else { 1 };
+    if !positive_end && diff % 2 != 0 {
+        sign = -sign;
+    }
+    // Against `|x|`, not `x`: a root further out is a power of
+    // `|x|`, and the two have to cancel with the right sign.
+    let size = if ratio.numer() < 0 { ratio.negated()? } else { ratio };
+    Some(InfKind::Power {
+        exp: Rational::from_int(diff as i128),
+        coeff: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
+        sign,
+    })
 }
 
 fn inf_scale_power(kind: InfKind, by: i32) -> Option<InfKind> {
@@ -3705,6 +3915,12 @@ fn inf_log_factor(arg: &Expr, positive_end: bool) -> Option<InfKind> {
                 let q = coeff.as_rational()?;
                 if q.numer() <= 0 {
                     return None;
+                }
+                if q == Rational::ONE {
+                    // `ln g ~ g - 1` as `g` tends to one, for rational `g`.
+                    let function = RationalFunction::from_expr(arg).ok()?;
+                    let one = RationalFunction::constant(Rational::ONE);
+                    return inf_rational(&function.add(&one, true).ok()?, positive_end);
                 }
                 Some(InfKind::Const(const_value(&Expr::Log {
                     base: Box::new(Expr::E),
@@ -3901,6 +4117,21 @@ fn inf_atan_factor(arg: &Expr, positive_end: bool) -> Option<InfKind> {
     }
 }
 
+/// Whether an inverse sine or cosine is defined on the way to `arg = q`.
+/// Its domain ends at `1` and `-1`, so there the argument has to come from
+/// inside: `1 - q*arg` positive by `sign_near`, or an argument that never
+/// leaves, as a sine or cosine.
+fn within_unit(arg: &Expr, q: Rational, sign_near: impl Fn(&Expr) -> Option<i32>) -> bool {
+    if q.numer().abs() != q.denom() {
+        return q.numer().abs() < q.denom();
+    }
+    let gap = Expr::Sub(
+        Box::new(Expr::Number(Rational::ONE)),
+        Box::new(Expr::Mul(Box::new(Expr::Number(q)), Box::new(arg.clone()))),
+    );
+    unit_bounded_factor(arg) || sign_near(&gap).is_some_and(|sign| sign >= 0)
+}
+
 fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind> {
     match inf_classify(arg, positive_end)? {
         InfKind::Power { exp: d, coeff, sign } if d.numer() < 0 => {
@@ -3917,6 +4148,9 @@ fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind
         }
         InfKind::Power { coeff, .. } => {
             let q = coeff.as_rational()?;
+            if !within_unit(arg, q, |gap| inf_kind_sign(&inf_classify(gap, positive_end)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -3926,6 +4160,9 @@ fn inf_asin_factor(arg: &Expr, positive_end: bool, sine: bool) -> Option<InfKind
         }
         InfKind::Const(value) => {
             let q = value.as_rational()?;
+            if !within_unit(arg, q, |gap| inf_kind_sign(&inf_classify(gap, positive_end)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -4048,13 +4285,18 @@ fn infinity_limit_value(expr: &Expr, positive_end: bool) -> Option<LimitValue> {
     if numerator_zero {
         return Some(LimitValue::Finite(Rational::ZERO));
     }
-    // A constant factor that is exactly zero makes the whole product
-    // identically zero, whatever the other factors do.
-    if kinds
-        .iter()
-        .any(|k| matches!(k, InfKind::Const(value) if value.is_zero()))
-    {
-        return Some(LimitValue::Finite(Rational::ZERO));
+    // A constant zero is only the value a factor tends to (`acos(1 - 1/x)`),
+    // at a rate nobody worked out: it settles the product against bounded
+    // factors, and nothing against a growing one.
+    if kinds.iter().any(|k| matches!(k, InfKind::Const(value) if value.is_zero())) {
+        let bounded = kinds.iter().all(|k| match k {
+            InfKind::Const(_) | InfKind::Zero => true,
+            InfKind::Power { exp, .. } => exp.numer() <= 0,
+            InfKind::Log { m, .. } => *m <= 0,
+            InfKind::Osc { bounded } => *bounded,
+            InfKind::Exp { .. } => false,
+        });
+        return bounded.then_some(LimitValue::Finite(Rational::ZERO));
     }
     let has_unbounded_osc = kinds
         .iter()
@@ -4363,17 +4605,25 @@ fn fin_classify(expr: &Expr, at: Rational, from_right: bool) -> Option<FinKind> 
                 if function.numerator.is_zero() {
                     return Some(FinKind::ZeroConst);
                 }
-                let (order, reduced, _) = rf_order_at(&function, at)?;
-                let sign = side_sign_of(&order, reduced, from_right);
-                return Some(FinKind::Power {
-                    order,
-                    reduced: ExactConst::rational(reduced),
-                    sign,
-                });
+                return fin_rational(&function, at, from_right);
             }
             None
         }
     }
+}
+
+/// The order of a nonzero rational function against `|x - a|`, not `x - a`,
+/// as at infinity: `sqrt(x^2)` is a power of `|x|`, and to the left of `0`
+/// it has to cancel with `x` to `-1`.
+fn fin_rational(function: &RationalFunction, at: Rational, from_right: bool) -> Option<FinKind> {
+    let (order, reduced, _) = rf_order_at(function, at)?;
+    let sign = side_sign_of(&order, reduced, from_right);
+    let size = if reduced.numer() < 0 { reduced.negated()? } else { reduced };
+    Some(FinKind::Power {
+        order,
+        reduced: ExactConst::rational(if sign < 0 { size.negated()? } else { size }),
+        sign,
+    })
 }
 
 fn fin_scale_power(kind: FinKind, by: i32) -> Option<FinKind> {
@@ -4447,13 +4697,7 @@ fn fin_log_factor(arg: &Expr, at: Rational, from_right: bool) -> Option<FinKind>
                 if minus_one.numerator.is_zero() {
                     return Some(FinKind::ZeroConst);
                 }
-                let (order, reduced_value, _) = rf_order_at(&minus_one, at)?;
-                let sign = side_sign_of(&order, reduced_value, from_right);
-                Some(FinKind::Power {
-                    order,
-                    reduced: ExactConst::rational(reduced_value),
-                    sign,
-                })
+                fin_rational(&minus_one, at, from_right)
             } else {
                 match reduced.as_rational() {
                     Some(q) if q.numer() > 0 => Some(FinKind::Const(const_value(&Expr::Log {
@@ -4538,13 +4782,12 @@ fn fin_fractional_power(
                 return None;
             }
             let q = reduced.as_rational()?;
-            let magnitude = if q.numer() < 0 { q.negated()? } else { q };
-            if magnitude.numer() <= 0 {
+            if q.numer() <= 0 {
                 return None;
             }
             Some(FinKind::Power {
                 order: order.times(power)?,
-                reduced: ExactConst::pow_of(magnitude, power)?,
+                reduced: ExactConst::pow_of(q, power)?,
                 sign: 1,
             })
         }
@@ -4678,6 +4921,9 @@ fn fin_asin_factor(
                 return None;
             }
             let q = reduced.as_rational()?;
+            if !within_unit(arg, q, |gap| fin_kind_sign(&fin_classify(gap, at, from_right)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -4687,6 +4933,9 @@ fn fin_asin_factor(
         }
         FinKind::Const(value) => {
             let q = value.as_rational()?;
+            if !within_unit(arg, q, |gap| fin_kind_sign(&fin_classify(gap, at, from_right)?)) {
+                return None;
+            }
             let expr = if sine {
                 Expr::Asin(Box::new(Expr::Number(q)))
             } else {
@@ -4734,13 +4983,16 @@ fn finite_side(expr: &Expr, at: Rational, from_right: bool) -> Option<SideVal> {
     if kinds.iter().any(|k| matches!(k, FinKind::ZeroConst)) {
         return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
     }
-    // A constant factor that is exactly zero makes the whole product
-    // identically zero on this side, whatever the other factors do.
-    if kinds
-        .iter()
-        .any(|k| matches!(k, FinKind::Const(value) if value.is_zero()))
-    {
-        return Some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
+    // As at infinity: `ln(cos(x))` tends to zero at `0`, and is not zero.
+    if kinds.iter().any(|k| matches!(k, FinKind::Const(value) if value.is_zero())) {
+        let bounded = kinds.iter().all(|k| match k {
+            FinKind::Const(_) | FinKind::ZeroConst => true,
+            FinKind::Power { order, .. } => order.numer() >= 0,
+            FinKind::LogInf { m, .. } => *m <= 0,
+            FinKind::Osc { bounded } => *bounded,
+            FinKind::ExpInf { .. } => false,
+        });
+        return bounded.then_some(SideVal::Val(LimitValue::Finite(Rational::ZERO)));
     }
     let has_unbounded_osc = kinds
         .iter()
@@ -4896,7 +5148,7 @@ fn finite_side(expr: &Expr, at: Rational, from_right: bool) -> Option<SideVal> {
 
 
 /// The subexpressions of a node, for side-safety walks.
-fn expr_children(expr: &Expr) -> Vec<&Expr> {
+pub(super) fn expr_children(expr: &Expr) -> Vec<&Expr> {
     match expr {
         Expr::X | Expr::Number(_) | Expr::E | Expr::Pi => Vec::new(),
         Expr::Neg(a) | Expr::Abs(a) | Expr::Sqrt(a) | Expr::Sin(a) | Expr::Cos(a)
@@ -7568,6 +7820,10 @@ fn growth_of_product(term: &Expr, positive_end: bool) -> Option<Growth> {
         });
     }
     let coeff = coeff.unwrap_or_else(|| ExactConst::rational(Rational::ONE));
+    // A factor that tends to zero against a power: which wins is not known.
+    if coeff.is_zero() && total_exp.numer() > 0 {
+        return None;
+    }
     if has_zero {
         if any_pow || osc {
             return None;

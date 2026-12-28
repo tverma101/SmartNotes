@@ -46,6 +46,13 @@ pub fn is_relation(input: &str) -> bool {
     })
 }
 
+/// Whether a line sets two different whole numbers equal, such as `0 = -9`.
+pub(crate) fn is_contradiction(input: &str) -> bool {
+    input.split_once('=').is_some_and(|(left, right)| {
+        is_whole(left) && is_whole(right) && matches!((value(left), value(right)), (Ok(l), Ok(r)) if l != r)
+    })
+}
+
 fn arithmetic(input: &str) -> bool {
     input.chars().any(|c| matches!(c, '/' | '÷' | '.' | '%' | ':' | '^' | '*' | '×' | '·' | '+' | '-' | '−' | '–' | '(' | ')'))
 }
@@ -158,6 +165,11 @@ fn rounded_claim(sides: &[&str], ops: &[char], values: &[Rational]) -> Result<Cl
     // docs/checking.md.
     let (exact, shown, places) = if let Some((shown, places)) = decimal(right) {
         (values[at], shown, places)
+    } else if is_whole(right) {
+        // To a whole number, or else to tens or a rough guess, which no
+        // written place tells apart.
+        let exact = values[at];
+        return (rounded(exact, 0)? == values[at + 1]).then_some(Claim::Rounded { exact }).ok_or(StepError::UnclearPrecision);
     } else if let Some((shown, places)) = decimal(left) {
         (values[at + 1], shown, places)
     } else {
@@ -207,6 +219,12 @@ fn decimal(input: &str) -> Option<(Rational, u32)> {
     digits = digits.checked_mul(scale)?;
     digits = digits.checked_add(fraction.parse::<i128>().ok()?)?;
     Rational::new(sign.checked_mul(digits)?, scale).map(|value| (value, places))
+}
+
+/// Whether a side is one whole number, with or without a sign.
+pub(crate) fn is_whole(input: &str) -> bool {
+    let digits = input.trim().trim_start_matches(['+', '-', '−', '–']);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Rounds an exact value to `places` decimal places, nearest with ties away

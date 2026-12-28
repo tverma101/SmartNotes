@@ -758,7 +758,7 @@ impl Parser {
 }
 
 fn is_variable(c: char) -> bool {
-    matches!(c, 'x' | 'y' | 'z')
+    matches!(c, 'x'..='z')
 }
 
 #[cfg(test)]
@@ -772,6 +772,16 @@ mod tests {
                 .map(|(name, value)| (*name, Rational::from_int(*value)))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn supported_system_variables_are_exactly_x_y_z() {
+        for c in 'a'..='z' {
+            assert_eq!(is_variable(c), ['x', 'y', 'z'].contains(&c), "{c}");
+        }
+        for c in ['X', 'Y', 'Z', '{', 'ÿ', '0', ' '] {
+            assert!(!is_variable(c), "{c}");
+        }
     }
 
     #[test]
