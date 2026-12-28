@@ -94,8 +94,8 @@ thread_local! {
     /// Laid-out boxes by their exact inputs, and their least-recently-used
     /// order. A frame reuses them until the text, size, room or look changes,
     /// instead of rewrapping every frame.
-    static LAID_OUT: std::cell::RefCell<(LaidOut, std::collections::VecDeque<u64>)> =
-        std::cell::RefCell::new((LaidOut::new(), std::collections::VecDeque::new()));
+    static LAID_OUT: std::cell::RefCell<(LaidOut, crate::lru::Lru<u64>)> =
+        std::cell::RefCell::new((LaidOut::new(), crate::lru::Lru::new()));
 }
 
 #[cfg(test)]
@@ -804,10 +804,7 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
         let (cache, order) = &mut *state;
         if let Some((key, laid, _)) = cache.get(&hash) {
             if key.text == text && key.size == sb && key.room == rb && key.ticks == ticks && key.sums == sums && key.look == *look {
-                if let Some(at) = order.iter().position(|k| *k == hash) {
-                    order.remove(at);
-                }
-                order.push_back(hash);
+                order.touch(&hash);
                 return laid.clone();
             }
         }
@@ -821,12 +818,10 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
             let mut total: usize = cache.values().map(|e| e.2).sum();
             if let Some((_, _, old)) = cache.remove(&hash) {
                 total -= old;
-                if let Some(at) = order.iter().position(|k| *k == hash) {
-                    order.remove(at);
-                }
+                order.remove(&hash);
             }
             while !cache.is_empty() && (cache.len() >= MAX_LAID || total + bytes > MAX_LAID_BYTES) {
-                let Some(victim) = order.pop_front() else {
+                let Some(victim) = order.pop_oldest() else {
                     cache.clear();
                     break;
                 };
@@ -835,7 +830,7 @@ pub fn runs(t: &Text, text: &str, size: f32, look: &Look, ticks: u64, room: f32,
                 }
             }
             cache.insert(hash, (key, laid.clone(), bytes));
-            order.push_back(hash);
+            order.touch(&hash);
         }
         laid
     })

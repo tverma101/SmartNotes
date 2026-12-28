@@ -394,7 +394,7 @@ impl LineReadCache {
 /// checker versions, so a changed line can never reuse an old mark.
 pub struct Cache {
     entries: HashMap<(Id, usize), Entry>,
-    order: VecDeque<(Id, usize)>,
+    order: crate::lru::Lru<(Id, usize)>,
     capacity: usize,
     stats: Stats,
 }
@@ -434,9 +434,9 @@ struct Entry {
     reader: u32,
     format: TextFormat,
     reads: HashMap<u64, Read>,
-    read_order: VecDeque<u64>,
+    read_order: crate::lru::Lru<u64>,
     proofs: HashMap<ProofKey, Vec<LineState>>,
-    proof_order: VecDeque<ProofKey>,
+    proof_order: crate::lru::Lru<ProofKey>,
     steps: CheckCache,
 }
 
@@ -446,9 +446,9 @@ impl Default for Entry {
             reader: 1,
             format: TextFormat::Exact,
             reads: HashMap::new(),
-            read_order: VecDeque::new(),
+            read_order: crate::lru::Lru::new(),
             proofs: HashMap::new(),
-            proof_order: VecDeque::new(),
+            proof_order: crate::lru::Lru::new(),
             steps: CheckCache::new(),
         }
     }
@@ -456,13 +456,13 @@ impl Default for Entry {
 
 impl Cache {
     pub fn new() -> Self {
-        Cache { entries: HashMap::new(), order: VecDeque::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
+        Cache { entries: HashMap::new(), order: crate::lru::Lru::new(), capacity: MAX_QUESTIONS, stats: Stats::default() }
     }
 
     pub fn set_capacity(&mut self, questions: usize) {
         self.capacity = questions.max(1);
         while self.entries.len() > self.capacity {
-            if let Some(old) = self.order.pop_front() {
+            if let Some(old) = self.order.pop_oldest() {
                 self.entries.remove(&old);
             }
         }
@@ -611,7 +611,7 @@ impl Cache {
                 blocks.clone(),
             );
             let states = if entry.proofs.contains_key(&key) {
-                touch_order(&mut entry.proof_order, key.clone());
+                entry.proof_order.touch(&key);
                 entry.proofs[&key].clone()
             } else {
                 proofs += 1;
@@ -662,25 +662,17 @@ impl Cache {
 
     fn entry(&mut self, key: (Id, usize)) -> &mut Entry {
         if self.entries.contains_key(&key) {
-            touch_order(&mut self.order, key);
+            self.order.touch(&key);
         } else {
             while self.entries.len() >= self.capacity {
-                let Some(old) = self.order.pop_front() else { break };
+                let Some(old) = self.order.pop_oldest() else { break };
                 self.entries.remove(&old);
             }
             self.entries.insert(key, Entry::default());
-            self.order.push_back(key);
+            self.order.touch(&key);
         }
         self.entries.get_mut(&key).expect("entry")
     }
-}
-
-/// Moves a key to the back of a least-recently-used order.
-fn touch_order<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
-    if let Some(at) = order.iter().position(|k| *k == key) {
-        order.remove(at);
-    }
-    order.push_back(key);
 }
 
 impl Default for Cache {
@@ -703,7 +695,7 @@ impl Entry {
 
     fn read(&mut self, input: &Input, reader: &mut dyn LineReader, misses: &mut usize) -> Read {
         if self.reads.contains_key(&input.fingerprint) {
-            touch_order(&mut self.read_order, input.fingerprint);
+            self.read_order.touch(&input.fingerprint);
             return self.reads[&input.fingerprint].clone();
         }
         *misses += 1;
@@ -711,26 +703,26 @@ impl Entry {
         // text and confidence only.
         let read = reader.read(input);
         while self.reads.len() >= MAX_READS {
-            let Some(old) = self.read_order.pop_front() else { break };
+            let Some(old) = self.read_order.pop_oldest() else { break };
             self.reads.remove(&old);
         }
         self.reads.insert(input.fingerprint, read.clone());
-        self.read_order.push_back(input.fingerprint);
+        self.read_order.touch(&input.fingerprint);
         read
     }
 
     fn remember(&mut self, key: ProofKey, states: &[LineState]) {
         if self.proofs.contains_key(&key) {
-            touch_order(&mut self.proof_order, key.clone());
+            self.proof_order.touch(&key);
             self.proofs.insert(key, states.to_vec());
             return;
         }
         while self.proofs.len() >= MAX_PROOFS {
-            let Some(old) = self.proof_order.pop_front() else { break };
+            let Some(old) = self.proof_order.pop_oldest() else { break };
             self.proofs.remove(&old);
         }
         self.proofs.insert(key.clone(), states.to_vec());
-        self.proof_order.push_back(key);
+        self.proof_order.touch(&key);
     }
 }
 

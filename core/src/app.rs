@@ -1255,13 +1255,13 @@ pub struct App {
     /// Bytes the page-copy cache retains; bounded in `mini_ink`.
     pub(crate) minis_bytes: usize,
     /// Page-copy cache keys, least recently used first.
-    pub(crate) mini_order: std::collections::VecDeque<(Id, usize)>,
+    pub(crate) mini_order: crate::lru::Lru<(Id, usize)>,
     /// Finished strokes' shapes by (note, item), rebuilt only on a miss.
     pub(crate) ink_cache: HashMap<(Id, usize), CachedInk>,
     /// Bytes the ink cache retains; bounded in `draw_ink`, not just entries.
     pub(crate) ink_cache_bytes: usize,
     /// Ink cache keys, least recently used first.
-    pub(crate) ink_order: std::collections::VecDeque<(Id, usize)>,
+    pub(crate) ink_order: crate::lru::Lru<(Id, usize)>,
     /// Note, grown view rect and pixel scale the scene ink was built for.
     /// Panning inside the overscan rect reuses the built layers without a
     /// rebuild or GPU upload; crossing an edge or changing zoom rebuilds.
@@ -1295,7 +1295,7 @@ pub struct App {
     typeset_cache: TypesetCache,
     /// Cache keys, least recently used first, so eviction drops one old
     /// entry at a time instead of the whole cache.
-    typeset_order: std::collections::VecDeque<(Id, usize, usize)>,
+    typeset_order: crate::lru::Lru<(Id, usize, usize)>,
     /// Clean copies being made off the drawing path, and their results.
     exports_pending: usize,
     export_tx: Option<std::sync::mpsc::Sender<ExportDone>>,
@@ -3770,11 +3770,8 @@ impl App {
         self.read_cache.forget_note(id);
         self.live_answers.retain(|(note, _), _| *note != id);
         self.dismissed_tips.retain(|(note, _, _, _)| *note != id);
-        let typeset_before = self.typeset_cache.len();
         self.typeset_cache.retain(|(note, _, _), _| *note != id);
-        if self.typeset_cache.len() != typeset_before {
-            self.typeset_order.retain(|(note, _, _)| *note != id);
-        }
+        self.typeset_order.retain(|(note, _, _)| *note != id);
         let mini_keys: Vec<(Id, usize)> = self
             .minis
             .keys()
@@ -7723,35 +7720,21 @@ impl App {
             _ => None,
         };
         if let Some(cached) = hit {
-            self.touch_typeset(key);
+            self.typeset_order.touch(&key);
             return cached;
         }
         let lay = crate::mathtext::layout(&text, &self.scene.text).map(std::rc::Rc::new);
-        if self.typeset_cache.insert(key, (text, lay.clone())).is_some() {
-            self.touch_typeset(key);
-        } else {
-            self.typeset_order.push_back(key);
-            while self.typeset_cache.len() > MAX_TYPESET {
-                match self.typeset_order.pop_front() {
-                    Some(old) => {
-                        self.typeset_cache.remove(&old);
-                    }
-                    None => break,
+        self.typeset_cache.insert(key, (text, lay.clone()));
+        self.typeset_order.touch(&key);
+        while self.typeset_cache.len() > MAX_TYPESET {
+            match self.typeset_order.pop_oldest() {
+                Some(old) => {
+                    self.typeset_cache.remove(&old);
                 }
+                None => break,
             }
         }
         lay
-    }
-
-    /// Mark one cache entry most recently used.
-    fn touch_typeset(&mut self, key: (Id, usize, usize)) {
-        if let Some(at) = self.typeset_order.iter().position(|k| *k == key) {
-            if let Some(k) = self.typeset_order.remove(at) {
-                self.typeset_order.push_back(k);
-            }
-        } else {
-            self.typeset_order.push_back(key);
-        }
     }
 
     /// Whether any line of a question can be shown typeset.

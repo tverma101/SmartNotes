@@ -58,7 +58,7 @@ const MINI_LIMIT: CacheLimit = CacheLimit { entries: 4096, bytes: 16 * 1024 * 10
 #[allow(clippy::too_many_arguments)]
 fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
     cache: &mut std::collections::HashMap<K, V>,
-    order: &mut std::collections::VecDeque<K>,
+    order: &mut crate::lru::Lru<K>,
     held: &mut usize,
     key: K,
     value: V,
@@ -69,15 +69,13 @@ fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
     debug_assert_eq!(bytes, size(&value), "the cache byte count must match the value");
     if let Some(old) = cache.remove(&key) {
         *held -= size(&old);
-        if let Some(at) = order.iter().position(|k| *k == key) {
-            order.remove(at);
-        }
+        order.remove(&key);
     }
     if bytes > limit.bytes {
         return;
     }
     while cache.len() >= limit.entries || *held + bytes > limit.bytes {
-        let Some(victim) = order.pop_front() else {
+        let Some(victim) = order.pop_oldest() else {
             cache.clear();
             *held = 0;
             break;
@@ -88,15 +86,7 @@ fn cache_put<K: Eq + std::hash::Hash + Copy, V>(
     }
     *held += bytes;
     cache.insert(key, value);
-    order.push_back(key);
-}
-
-/// Moves a cache key to the back of its recency order.
-fn touch_order<K: PartialEq>(order: &mut std::collections::VecDeque<K>, key: K) {
-    if let Some(at) = order.iter().position(|k| *k == key) {
-        order.remove(at);
-    }
-    order.push_back(key);
+    order.touch(&key);
 }
 
 /// Adds one capsule of a ribbon, or one grain mark for a pencil.
@@ -688,7 +678,7 @@ impl App {
             }) {
                 cached.note_rev = note_rev;
                 layer.shapes.extend_from_slice(&cached.shapes);
-                touch_order(&mut self.ink_order, key);
+                self.ink_order.touch(&key);
                 continue;
             }
             let owned = points.to_vec();
@@ -1743,7 +1733,7 @@ impl App {
         let key = (n.id, page);
         let stamp = (n.rev(), w as u32, n.tint, n.states_rev());
         if self.minis.get(&key).is_some_and(|m| (m.rev, m.width, m.tint, m.states) == stamp) {
-            touch_order(&mut self.mini_order, key);
+            self.mini_order.touch(&key);
             return std::borrow::Cow::Borrowed(&self.minis[&key].ink);
         }
         {
@@ -1835,9 +1825,7 @@ impl App {
             // page so an old bitmap is never kept past its revision.
             if let Some(old) = self.minis.remove(&key) {
                 self.minis_bytes -= old.bytes();
-                if let Some(at) = self.mini_order.iter().position(|k| *k == key) {
-                    self.mini_order.remove(at);
-                }
+                self.mini_order.remove(&key);
             }
             std::borrow::Cow::Owned(mini.ink)
         }
