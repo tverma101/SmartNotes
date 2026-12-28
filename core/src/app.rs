@@ -3314,6 +3314,7 @@ impl App {
                 let id = self.new_id();
                 let mut n = self.notes[i].tidy();
                 (n.id, n.edited, n.made, n.name) = (id, store::now(), store::now(), format!("{} copy", n.name));
+                n.demo = false;
                 n.items_mut().iter_mut().for_each(|i| i.heard = None);
                 // Recordings stay with the original.
                 n.clips.clear();
@@ -3438,6 +3439,7 @@ impl App {
                 if !ids.is_empty() {
                     n.record(Undo::Flip(ids));
                 }
+                self.selection = None;
                 self.ink_changed();
             }
             Hit::Undo => self.undo(),
@@ -3669,12 +3671,14 @@ impl App {
                 self.delete_selected();
             }
             Hit::Copy => {
-                self.copy_selected();
-                self.say("Copied");
+                if self.copy_selected() {
+                    self.say("Copied");
+                }
             }
             Hit::Twin => {
-                self.copy_selected();
-                self.paste([28.0, 28.0], true);
+                if self.copy_selected() {
+                    self.paste([28.0, 28.0], true);
+                }
             }
             Hit::Tidy => {
                 if !self.tidy_selection() {

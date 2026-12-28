@@ -618,6 +618,75 @@ fn copied_ink_pastes_into_another_note() {
     assert_eq!(d.ink(), 0);
 }
 
+#[test]
+fn duplicating_a_demo_note_makes_an_ordinary_note() {
+    let mut d = Desk::new();
+    d.app.notes[0].demo = true;
+    d.app.tap(Hit::CopyNote(0));
+    let copy = d.app.notes.last().expect("the copy");
+    assert!(!copy.demo, "the copy is an ordinary note");
+    assert!(copy.name.ends_with(" copy"));
+}
+
+#[test]
+fn clearing_a_page_drops_its_selection() {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::ClearPage);
+    assert_eq!(d.ink(), 0, "the page is empty");
+    d.app.tap(Hit::Copy);
+    d.app.new_note();
+    d.wait(1.0);
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 0, "cleared ink is not still on the clipboard");
+}
+
+// Set up an older clipboard, then simulate a selection whose item was
+// erased before its pending Copy or Duplicate action reached the app.
+fn desk_with_stale_selection() -> Desk {
+    let mut d = Desk::new();
+    d.drag(Kind::Pen, [400.0, 300.0], [500.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(450.0, 300.0);
+    d.app.tap(Hit::Copy);
+    assert_eq!(d.app.shown_toast(), Some("Copied"));
+    d.app.new_note();
+    d.wait(5.0);
+    d.app.tool = Tool::Pen;
+    d.drag(Kind::Pen, [400.0, 300.0], [450.0, 300.0]);
+    d.wait(2.0);
+    d.app.tool = Tool::Lasso;
+    d.tap(425.0, 300.0);
+    let Screen::Note(i) = d.app.screen else { panic!("a note is open") };
+    d.app.notes[i].items_mut()[0].alive = false;
+    assert_eq!(d.ink(), 0);
+    d
+}
+
+#[test]
+fn stale_duplicate_does_not_paste_the_older_clipboard() {
+    let mut d = desk_with_stale_selection();
+    d.app.tap(Hit::Twin);
+    assert_eq!(d.ink(), 0, "duplicate must never paste unrelated old ink");
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 1, "the older clipboard is still available for Paste");
+    d.app.tap(Hit::Twin);
+    assert_eq!(d.ink(), 2, "duplicate still works for a live selection");
+}
+
+#[test]
+fn stale_copy_does_not_claim_to_have_copied() {
+    let mut d = desk_with_stale_selection();
+    d.app.tap(Hit::Copy);
+    assert_ne!(d.app.shown_toast(), Some("Copied"));
+    d.app.tap(Hit::Paste);
+    assert_eq!(d.ink(), 1, "failed Copy does not destroy the older clipboard");
+}
+
 // ---- text ----
 
 #[test]
