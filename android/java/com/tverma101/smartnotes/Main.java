@@ -61,6 +61,9 @@ public final class Main extends Activity {
         // files; sweep those handoff names at startup. On a fresh process
         // start also prune leftover export/ask temps from earlier launches.
         sweepStartupFiles(saved == null && !listening);
+        // A killed restore leaves only a private copy, never the source ZIP.
+        // No file worker can be active before the process starts listening.
+        if (!listening) ReaderDownload.deleteTree(new File(getFilesDir(), "restore"));
         // Only a test build may log what the reader read: one that is
         // debuggable, or that sits beside the app under its own id.
         boolean test = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0

@@ -56,6 +56,8 @@ final class Pad extends SurfaceView implements SurfaceHolder.Callback {
     static native void night(boolean on);
     static native void key(int c);
     static native void done(int what, long id, int count);
+    /** Consumes validated restore staging before releasing the file worker. */
+    static native boolean restored();
     /** A worksheet import's rendered pages and its source's total page count. */
     static native void donePages(int what, long id, int count, int total);
     /** A picker was dismissed without a file. */
