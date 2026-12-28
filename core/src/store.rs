@@ -232,6 +232,8 @@ fn read_note(path: &Path) -> Option<Note> {
         (1, rest) => postcard::from_bytes::<old::Note>(rest).ok().map(Note::from),
         _ => None,
     }?;
+    // Older notes let typed lines run past the last page.
+    note.cover();
     // A damaged, older or hand-made file can point ink at a question that
     // is not there. Keep the ink and leave it unassigned, as `place` does
     // for a stroke outside every frame, rather than losing the note.
