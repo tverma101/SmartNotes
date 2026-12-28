@@ -159,7 +159,7 @@ pub use self::derivative::{derivative_claim, is_derivative};
 pub use self::expected::proved_correction;
 pub(crate) use self::expected::next_calculus_form;
 pub use self::discrete::{
-    discrete_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
+    discrete_claim, glued_factorial_claim, is_discrete_claim, is_discrete_definition, is_discrete_set_claim,
     DiscreteScope,
 };
 pub use self::division::{
