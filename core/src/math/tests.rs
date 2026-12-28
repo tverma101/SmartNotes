@@ -894,6 +894,11 @@ fn complex_modulus_argument_and_conjugate_are_exact() {
         "arg(1+i) = 45 deg",
         "arg(1+i) = 45°",
         "arg(1+i) = pi/4 + 2pi",
+        "arg(1+i) = pi/4 + 200pi",
+        "arg(1+i) = pi/4 - 200pi",
+        "arg(1+i) = 3645 deg",
+        "arg(1-i) = 3555 deg",
+        "arg(1-i) = -3645 deg",
         "arg(1-i) = -pi/4",
         "arg(1-i) = 7pi/4",
         "arg(-1+i) = 3pi/4",
@@ -926,6 +931,14 @@ fn complex_modulus_argument_and_conjugate_are_exact() {
         constant_values(&check_step("arg(1+i) = 30 deg", "arg(1+i) = 30 deg")),
         Some(("π/4".to_string(), "30°".to_string()))
     );
+    assert_eq!(
+        constant_values(&check_step("arg(1+i) = 3646 deg", "arg(1+i) = 3646 deg")),
+        Some(("π/4".to_string(), "3646°".to_string()))
+    );
+    // A non-pi constant cannot be checked for every coterminal turn, so it
+    // stays grey rather than risking a false red.
+    let far = "arg(1+i) = pi/4 + 200pi + 1";
+    assert_eq!(check_step(far, far), Step::Unsupported(StepError::UnsupportedComplex));
     assert_eq!(
         constant_values(&check_step("conj(3+4i) = 3+4i", "conj(3+4i) = 3+4i")),
         Some(("3 - 4i".to_string(), "3 + 4i".to_string()))
