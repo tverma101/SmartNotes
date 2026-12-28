@@ -1228,6 +1228,16 @@ fn check_triangle_area(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "triangle area").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
     let map = parse_kv_map(givens_s)?;
+    // This formula supports exactly two sides and their included angle.
+    // Additional givens cannot be ignored; they may contradict the triangle.
+    if map.len() != 3
+        || has_duplicate_keys(&map)
+        || !map
+            .iter()
+            .all(|(k, _)| matches!(k.as_str(), "a" | "b" | "c" | "A" | "B" | "C"))
+    {
+        return Err(StepError::TrigForm);
+    }
     let claimed = parse_alg(claim_s)?;
     let triples = [
         ("a", "b", "C"),
@@ -1269,6 +1279,10 @@ fn check_heron(s: &str) -> Result<MethodCheck, StepError> {
     let rest = strip_ci_prefix(s, "heron").ok_or(StepError::TrigForm)?;
     let (givens_s, claim_s) = split_arrow(rest).ok_or(StepError::TrigForm)?;
     let map = parse_kv_map(givens_s)?;
+    if has_duplicate_keys(&map) || !map.iter().all(|(k, _)| matches!(k.as_str(), "a" | "b" | "c"))
+    {
+        return Err(StepError::TrigForm);
+    }
     let a = parse_alg(find_kv(&map, "a").ok_or(StepError::TrigForm)?)?
         .rational()
         .ok_or(StepError::UnsupportedTrig)?;
@@ -1909,7 +1923,7 @@ fn check_conic(s: &str) -> Result<MethodCheck, StepError> {
             },
         });
     }
-    Ok(wrong(eq1.trim(), eq2.trim()))
+    Err(StepError::UnsupportedTrig)
 }
 
 /// `center of x^2/9 + y^2/4 = 1 = (0, 0)` (for circles, ellipses, hyperbolas with no xy term).
@@ -2413,6 +2427,20 @@ mod tests {
         ok("heron a=3, b=4, c=5 -> 6");
         bad("heron a=3, b=4, c=5 -> 7");
         bad("heron a=1, b=2, c=10 -> 1");
+        // A duplicate or unknown key is refused as malformed, never
+        // silently read from the first matching key.
+        for line in [
+            "triangle area a=6, a=10, b=8, C=pi/6 -> 12",
+            "triangle area a=6, b=8, C=pi/6, D=pi/2 -> 12",
+            "heron a=3, a=10, b=4, c=5 -> 6",
+            "heron a=3, b=4, c=5, d=1 -> 6",
+        ] {
+            assert!(is_claim(line), "{line}");
+            assert!(
+                matches!(claim(line), Err(StepError::TrigForm)),
+                "{line} must stay grey"
+            );
+        }
     }
 
     #[test]
@@ -2446,6 +2474,12 @@ mod tests {
         ok("vertex of y = (x - 2)^2 - 1 = (2, -1)");
         ok("vertex of x = y^2 - 2y + 3 = (2, 1)");
         bad("vertex of y = (x - 2)^2 - 1 = (2, 1)");
+        // No small exact witness where one conic vanishes and the other does
+        // not: grey, never red.
+        assert!(matches!(
+            claim("conic x^2 + y^2 = 0 -> x^2 + 2y^2 = 0"),
+            Err(StepError::UnsupportedTrig)
+        ));
     }
 
     #[test]

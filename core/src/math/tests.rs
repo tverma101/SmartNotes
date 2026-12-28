@@ -10806,6 +10806,28 @@ fn conic_randomised_cross_check() {
 
 
 #[test]
+fn triangle_area_rejects_unused_givens() {
+    for line in [
+        "triangle area a=6,b=8,C=pi/6,c=999 -> 12",
+        "triangle area a=6,b=8,C=pi/6,A=pi/2 -> 12",
+        "triangle area a=6,b=8,C=pi/6,c=999 -> 999",
+    ] {
+        assert_eq!(
+            check_step(line, line),
+            Step::Unsupported(StepError::TrigForm),
+            "{line} must stay grey"
+        );
+    }
+    for line in [
+        "triangle area a=6,b=8,C=pi/6 -> 12",
+        "triangle area b=6,c=8,A=pi/6 -> 12",
+        "triangle area c=6,a=8,B=pi/6 -> 12",
+    ] {
+        assert_eq!(check_step(line, line), Step::Right, "{line}");
+    }
+}
+
+#[test]
 fn rectangular_conversion_evidence_checks_back_projected_claim() {
     let line = "rectangular (1, 1) = (2, pi/4)";
     match check_step(line, line) {
