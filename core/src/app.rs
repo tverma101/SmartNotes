@@ -265,7 +265,8 @@ struct Scan {
     note: Option<Id>,
 }
 
-type FeedbackCache = ((Id, u32, u32), HashMap<(usize, usize), LiveFeedback>);
+type FeedbackCache = ((usize, Id, u32), HashMap<(usize, usize), LiveFeedback>);
+type WrongRectCache = ((usize, Id, u32), HashMap<(usize, usize, u64), Option<Rect>>);
 
 #[derive(Clone)]
 pub(crate) struct LiveFeedback {
@@ -1245,6 +1246,13 @@ pub struct App {
     /// Feedback per wrong line, for drawing its highlight and the question
     /// panel without re-running repairs every frame.
     feedback_cache: FeedbackCache,
+    /// World rect of each wrong-term tint, keyed by the line's ink
+    /// fingerprint and the note's verdict generation, so painting at 120 FPS
+    /// does not re-run the glyph match on every frame.
+    wrong_rect_cache: WrongRectCache,
+    /// Test-only count of wrong-term tint rects matched on a cache miss.
+    #[cfg(test)]
+    pub(crate) wrong_rect_matches: std::cell::Cell<usize>,
     /// A printed row the writer tapped, awaiting "use as premise": the
     /// question and the row's index in its page's text layer.
     pub(crate) premise_pick: Option<(usize, usize)>,
@@ -1654,6 +1662,9 @@ impl App {
             tip_drag: None,
             tip_pull: 0.0,
             feedback_cache: ((0, 0, 0), HashMap::new()),
+            wrong_rect_cache: ((0, 0, 0), HashMap::new()),
+            #[cfg(test)]
+            wrong_rect_matches: std::cell::Cell::new(0),
             premise_pick: None,
             reader_seen: false,
             reader_note: None,
@@ -1899,6 +1910,7 @@ impl App {
         self.tip_shown = None;
         self.tip_drag = None;
         self.feedback_cache.1.clear();
+        self.wrong_rect_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.player = None;
@@ -4539,6 +4551,7 @@ impl App {
         self.tip_shown = None;
         self.tip_drag = None;
         self.feedback_cache.1.clear();
+        self.wrong_rect_cache.1.clear();
         self.premise_pick = None;
         self.hint_open = Ease::at(0.0);
         self.check_unread();
@@ -6363,12 +6376,14 @@ impl App {
         (fb.message, fb.answer)
     }
 
-    /// Feedback for one checked line, computed once per `(note_id, rev,
-    /// states_rev)` so painting at 120 FPS does not re-run symbolic repairs
-    /// or answer solvers on every frame.
+    /// Feedback for one checked line, computed once per `(note slot, note
+    /// id, states_rev)` so painting at 120 FPS does not re-run symbolic
+    /// repairs or answer solvers on every frame. Ink edits are not in the
+    /// key: a checked line's feedback reads only its verdict and transcript,
+    /// and every path that changes those moves `states_rev`.
     pub(crate) fn cached_feedback(&mut self, i: usize, q: usize, l: usize) -> &LiveFeedback {
         let n = &self.notes[i];
-        let stamp = (n.id, n.rev(), n.states_rev());
+        let stamp = (i, n.id, n.states_rev());
         if self.feedback_cache.0 != stamp {
             self.feedback_cache.0 = stamp;
             self.feedback_cache.1.clear();
@@ -6382,6 +6397,33 @@ impl App {
     pub(crate) fn cached_wrong_span(&mut self, i: usize, q: usize, l: usize) -> Option<(String, (usize, usize))> {
         let fb = self.cached_feedback(i, q, l);
         fb.wrong_text.clone().zip(fb.wrong_span)
+    }
+
+    /// The world rect of the wrong-term tint on live line `(q, l)` with ink
+    /// `fingerprint`, or None when the line has no tint. One glyph match per
+    /// line and verdict generation; later frames reuse the rect, so drawing
+    /// a settled wrong line does no glyph matching.
+    pub(crate) fn cached_wrong_rect(&mut self, i: usize, q: usize, l: usize, fingerprint: u64) -> Option<Rect> {
+        let n = &self.notes[i];
+        let stamp = (i, n.id, n.states_rev());
+        if self.wrong_rect_cache.0 != stamp {
+            self.wrong_rect_cache.0 = stamp;
+            self.wrong_rect_cache.1.clear();
+        }
+        let key = (q, l, fingerprint);
+        if let Some(&rect) = self.wrong_rect_cache.1.get(&key) {
+            return rect;
+        }
+        let rect = match self.cached_wrong_span(i, q, l) {
+            Some((cur, span)) => {
+                #[cfg(test)]
+                self.wrong_rect_matches.set(self.wrong_rect_matches.get() + 1);
+                crate::paper::ink_wrong_rect(&self.notes[i], q, l, &cur, span)
+            }
+            None => None,
+        };
+        self.wrong_rect_cache.1.insert(key, rect);
+        rect
     }
 
     /// Feedback for one live handwritten line, including source/ghost glyph
