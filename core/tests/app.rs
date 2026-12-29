@@ -9772,6 +9772,136 @@ fn tap_live_line(d: &mut Desk, q: usize, l: usize) {
     );
 }
 
+/// A note with handwritten `lines` on paper `tint`; `safe` selects the
+/// orange error colour instead of red and `auto` selects the freeform region.
+fn tinted_lines_desk(tint: u8, safe: bool, auto: bool, lines: &[&str]) -> Desk {
+    use smartnotes::model::{Item, Nib, Note, Question};
+    use smartnotes::theme::INK;
+    Desk::with(|a| {
+        let mut n = Note::blank(910, "tinted", INK);
+        n.tint = tint;
+        n.questions.push(Question {
+            frame: smartnotes::draw::rect(20.0, 20.0, 900.0, 700.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto,
+        });
+        for (row, text) in lines.iter().enumerate() {
+            let y = 120.0 + row as f32 * 100.0;
+            for (_, strokes) in smartnotes::hand::write(text, 40.0, y, 48.0, 11 + row as u32) {
+                for points in strokes.iter().filter(|p| !p.is_empty()) {
+                    let mut item = Item::ink(points.clone(), Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        n.line_texts.insert(0, lines.iter().map(|s| s.to_string()).collect());
+        let states = smartnotes::check::check(lines).lines;
+        assert!(n.set_line_states(0, states));
+        a.shelf.prefs.safe = safe;
+        a.notes.push(n);
+        a.open(a.notes.len() - 1);
+    })
+}
+
+/// The partial-alpha fills in the overlay that use the error colour `expected`.
+fn tint_shapes(d: &Desk, expected: smartnotes::theme::Rgba) -> Vec<[u8; 4]> {
+    let mut tinted: Vec<_> = d
+        .app
+        .scene
+        .over
+        .shapes
+        .iter()
+        .filter(|s| s.fill[..3] == expected[..3] && s.fill[3] > 0 && s.fill[3] < 255)
+        .map(|s| s.fill)
+        .collect();
+    tinted.sort_by_key(|c| c[3]);
+    tinted
+}
+
+#[test]
+fn the_wrong_term_tint_reads_on_every_paper() {
+    use smartnotes::theme::{contrast, dark, mix, rgb, stand_out, BAD, READABLE, TINTS};
+    let over = |fg: smartnotes::theme::Rgba, paper: smartnotes::theme::Rgba| {
+        mix(paper, [fg[0], fg[1], fg[2], 255], fg[3] as f32 / 255.0)
+    };
+    let lines = ["2x+6=14", "2x=8", "x=5"];
+    for auto in [false, true] {
+        for (tint, paper) in TINTS.into_iter().enumerate() {
+            for (safe, mark) in [(false, BAD), (true, rgb(0xd86a00))] {
+                let d = tinted_lines_desk(tint as u8, safe, auto, &lines);
+                assert!(
+                    matches!(d.app.note().unwrap().line_states()[&0].get(2), Some(LineState::Wrong { .. })),
+                    "the third line is proved wrong on auto {auto}"
+                );
+                let expected = stand_out(mark, &[paper], READABLE);
+                assert!(
+                    contrast(expected, paper) >= READABLE,
+                    "the tint colour {expected:?} reads on paper {tint}: {}",
+                    contrast(expected, paper)
+                );
+                let tinted = tint_shapes(&d, expected);
+                assert_eq!(
+                    tinted.len(),
+                    2,
+                    "one wash and one underline on paper {tint}, safe {safe}, auto {auto}: {:?}",
+                    d.app.scene.over.shapes
+                );
+                let wash = contrast(over(tinted[0], paper), paper);
+                let underline = contrast(over(tinted[1], paper), paper);
+                let min_wash = if dark(paper) { 1.3 } else { 1.2 };
+                assert!(
+                    wash >= min_wash,
+                    "the wash stays visible on paper {tint}, safe {safe}, auto {auto}: {wash:.2}:1"
+                );
+                assert!(
+                    underline >= 3.0,
+                    "the underline reads on paper {tint}, safe {safe}, auto {auto}: {underline:.2}:1"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tie_and_a_correct_line_get_no_tint() {
+    use smartnotes::theme::{rgb, stand_out, BAD, PAPER, READABLE};
+    let tie = ["2x=3+4", "2x=5+4"];
+    let correct = ["2x+6=14", "2x=8"];
+    let marks = [stand_out(BAD, &[PAPER], READABLE), stand_out(rgb(0xd86a00), &[PAPER], READABLE)];
+    for auto in [false, true] {
+        let d = tinted_lines_desk(0, false, auto, &tie);
+        assert!(
+            matches!(d.app.note().unwrap().line_states()[&0].get(1), Some(LineState::Wrong { .. })),
+            "the tie is proved wrong on auto {auto}"
+        );
+        for mark in marks {
+            assert!(
+                tint_shapes(&d, mark).is_empty(),
+                "a tie gets no wrong-term tint on auto {auto}: {:?}",
+                d.app.scene.over.shapes
+            );
+        }
+        let d = tinted_lines_desk(0, false, auto, &correct);
+        assert!(
+            matches!(d.app.note().unwrap().line_states()[&0].get(1), Some(LineState::Proven)),
+            "the correct step is proved on auto {auto}"
+        );
+        for mark in marks {
+            assert!(
+                tint_shapes(&d, mark).is_empty(),
+                "a correct line gets no wrong-term tint on auto {auto}: {:?}",
+                d.app.scene.over.shapes
+            );
+        }
+    }
+}
+
 /// A live note with four grouped lines checked by a synthetic reader,
 /// for derivations that run past a wrong line into a fourth.
 fn checked_four_line_desk(reads: &[smartnotes::reader::Read]) -> Desk {

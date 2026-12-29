@@ -2150,6 +2150,8 @@ mod tests {
                 b.piece("x+1", 5, 20.0, 44.0, 30.0, s);
                 b.piece("=2", 9, 92.0, 44.0, 30.0, s);
             }),
+            ("root-answer", "sqrt(x+1)=3", "x+1=6", |b, s| plain(b, "x+1=6", 0, s)),
+            ("fraction-numerator", "y=(2x+4)/2", "y=(2x+5)/2", |b, s| plain(b, "y=(2x+5)/2", 0, s)),
             ("rational", "x/(x+1)=2", "x=2x+1", |b, s| plain(b, "x=2x+1", 0, s)),
             ("inequality", "2x>6", "x>4", |b, s| {
                 plain(b, "x", 0, s);
@@ -2280,6 +2282,9 @@ mod tests {
             sure_n += su;
             matched += ma;
             eprintln!("measure {name}: tinted {t}/4 (sure {su}, matched {ma}, correction {corr:?})");
+            if matches!(*name, "root-answer" | "fraction-numerator") {
+                assert_eq!(t, 4, "{name}: {prev} -> {line} must tint all four seeds (sure {su}, matched {ma}, correction {corr:?})");
+            }
         }
         eprintln!("measure total: tinted {tinted}/{total}, sure {sure_n}, matched {matched}, violations {violations}");
         assert_eq!(violations, 0, "a sure match never tints ink outside its span");
