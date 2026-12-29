@@ -824,14 +824,18 @@ impl Note {
         true
     }
 
-    /// Keeps only the verdicts named in `keep`, and bumps the generation.
-    /// Returns the questions that lost their verdicts.
+    /// Keeps only the verdicts named in `keep`, and bumps the generation
+    /// only when something is actually dropped. Returns the questions that
+    /// lost their verdicts.
     pub(crate) fn retain_verdicts(&mut self, keep: &[usize]) -> Vec<usize> {
         let had: Vec<usize> = self.line_sigs.keys().copied().collect();
+        let before = self.line_states.len() + self.line_texts.len() + self.line_sigs.len();
         self.line_states.retain(|q, _| keep.contains(q));
         self.line_texts.retain(|q, _| keep.contains(q));
         self.line_sigs.retain(|q, _| keep.contains(q));
-        self.states_changed();
+        if self.line_states.len() + self.line_texts.len() + self.line_sigs.len() != before {
+            self.states_changed();
+        }
         had.into_iter().filter(|q| !keep.contains(q)).collect()
     }
 
@@ -2364,6 +2368,23 @@ mod tests {
         assert_eq!(n.states_rev(), before + 2, "dropping verdicts moves it again");
         n.forget_verdicts();
         assert_eq!(n.states_rev(), before + 3, "clearing verdicts moves it too");
+    }
+
+    #[test]
+    fn keeping_every_verdict_does_not_move_the_page_copy_generation() {
+        let mut n = Note::blank(3, "kept verdicts", crate::theme::INK);
+        n.questions.push(Question { frame: crate::draw::rect(0.0, 0.0, 400.0, 400.0), alive: true, script: None, completed: false, formatted: false, premise: None, division: None, auto: false });
+        let mut item = Item::ink(vec![Point { x: 40.0, y: 80.0, r: 2.0 }, Point { x: 140.0, y: 80.0, r: 2.0 }], Nib::Ball, crate::theme::INK);
+        item.question = Some(0);
+        n.items_mut().push(item);
+        assert!(n.set_line_states(0, vec![LineState::Proven]));
+        let before = n.states_rev();
+        assert!(n.retain_verdicts(&[0]).is_empty());
+        assert_eq!(n.line_states()[&0], [LineState::Proven]);
+        assert_eq!(n.states_rev(), before, "keeping every verdict does not move the generation");
+        assert!(n.retain_verdicts(&[]).is_empty());
+        assert!(n.line_states().is_empty());
+        assert_eq!(n.states_rev(), before + 1, "dropping a verdict moves the generation");
     }
 
     #[test]

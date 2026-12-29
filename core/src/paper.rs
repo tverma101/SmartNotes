@@ -1049,11 +1049,9 @@ impl App {
                             let (mx, my) = (right + 18.0, (line.top + line.bottom) / 2.0 + dy);
                             let c = tone(self.mark(line.state));
                             if draw == Some(LiveMark::Cross) {
-                                if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
-                                    if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
-                                        wr.y += dy;
-                                        self.draw_wrong_tint(wr, self.mark(line.state), paper, fade);
-                                    }
+                                if let Some(mut wr) = self.cached_wrong_rect(id, q, i, line.fingerprint) {
+                                    wr.y += dy;
+                                    self.draw_wrong_tint(wr, self.mark(line.state), paper, fade);
                                 }
                             }
                             match draw {
@@ -1276,11 +1274,9 @@ impl App {
                 // Highlight the exact wrong character directly on the
                 // handwritten ink line (not just the side mark).
                 if mark == LiveMark::Cross {
-                    if let Some((cur, span)) = self.cached_wrong_span(id, q, i) {
-                        if let Some(mut wr) = ink_wrong_rect(&self.notes[id], q, i, &cur, span) {
-                            wr.y += dy;
-                            self.draw_wrong_tint(wr, self.mark(line.state), paper, fade);
-                        }
+                    if let Some(mut wr) = self.cached_wrong_rect(id, q, i, line.fingerprint) {
+                        wr.y += dy;
+                        self.draw_wrong_tint(wr, self.mark(line.state), paper, fade);
                     }
                 }
                 self.live_marker(mark, right + 18.0, (line.top + line.bottom) / 2.0 + dy, c);
@@ -1929,7 +1925,7 @@ impl App {
 /// count matches the non-whitespace character count, returns the exact union
 /// rect of those strokes; or falls back to proportional x-bounds across the
 /// line's ink width.
-fn ink_wrong_rect(note: &crate::model::Note, q: usize, line_idx: usize, text: &str, span: (usize, usize)) -> Option<Rect> {
+pub(crate) fn ink_wrong_rect(note: &crate::model::Note, q: usize, line_idx: usize, text: &str, span: (usize, usize)) -> Option<Rect> {
     let rows = note.rows(q);
     let group = rows.groups.get(line_idx)?;
     let (s, e) = span;
@@ -2370,6 +2366,149 @@ mod tests {
         assert!(!app.minis.contains_key(&(77_777, 0)), "the stale copy is dropped");
         assert_eq!(app.minis.values().map(|m| m.bytes()).sum::<usize>(), app.minis_bytes, "the byte counter stays exact");
         assert_eq!(app.minis_bytes, 0);
+    }
+
+    fn wrong_line_app(lines: &[&str], auto: bool) -> App {
+        let mut n = Note::blank(980, "tint cache", INK);
+        n.questions.push(Question {
+            frame: crate::draw::rect(20.0, 20.0, 900.0, 700.0),
+            alive: true,
+            script: None,
+            completed: false,
+            formatted: false,
+            premise: None,
+            division: None,
+            auto,
+        });
+        for (row, text) in lines.iter().enumerate() {
+            let y = 120.0 + row as f32 * 100.0;
+            for (_, strokes) in crate::hand::write(text, 40.0, y, 48.0, 11 + row as u32) {
+                for points in strokes.iter().filter(|p| !p.is_empty()) {
+                    let mut item = Item::ink(points.clone(), Nib::Ball, INK);
+                    item.question = Some(0);
+                    n.items_mut().push(item);
+                }
+            }
+        }
+        n.line_texts.insert(0, lines.iter().map(|s| s.to_string()).collect());
+        let states = crate::check::check(lines).lines;
+        assert!(n.set_line_states(0, states));
+        let sig = crate::read::signature(&n, 0);
+        n.line_sigs.insert(0, sig);
+        let mut app = App::new(1200.0, 750.0, 2.0);
+        app.notes.push(n);
+        let i = app.notes.len() - 1;
+        app.open(i);
+        app
+    }
+
+    #[test]
+    fn a_settled_wrong_tint_rect_is_matched_once_despite_redraws_and_other_ink() {
+        for auto in [false, true] {
+            let mut app = wrong_line_app(&["2x+6=14", "2x=9"], auto);
+            let i = app.notes.len() - 1;
+            app.frame(0.0);
+            assert_eq!(app.wrong_rect_matches.get(), 1, "one tint match on the first frame (auto {auto})");
+            for k in 1..=5 {
+                app.frame(k as f64 * 0.05);
+            }
+            assert_eq!(app.wrong_rect_matches.get(), 1, "redraws reuse the tint rect (auto {auto})");
+            // An ink edit elsewhere moves the note revision but not this
+            // line's fingerprint or the verdicts: the rect stays cached.
+            app.notes[i].items_ink_mut();
+            app.frame(0.4);
+            assert_eq!(app.wrong_rect_matches.get(), 1, "an unrelated ink edit keeps the tint rect (auto {auto})");
+            // A new verdict generation rebuilds it.
+            let states = app.notes[i].line_states()[&0].clone();
+            assert!(app.notes[i].set_line_states(0, states));
+            app.frame(0.45);
+            assert_eq!(app.wrong_rect_matches.get(), 2, "a verdict change rebuilds the tint rect (auto {auto})");
+        }
+    }
+
+    fn tint_shapes(app: &App) -> usize {
+        app.scene.over.shapes.iter().filter(|s| s.fill[3] > 0 && s.fill[3] < 255).count()
+    }
+
+    #[test]
+    fn an_unrelated_ink_edit_keeps_the_tint_and_feedback_cached() {
+        for auto in [false, true] {
+            let mut app = wrong_line_app(&["2x+6=14", "2x=9"], auto);
+            let i = app.notes.len() - 1;
+            app.frame(0.0);
+            let fp = app.notes[i].lines(0)[1].fingerprint;
+            let rect = app.cached_wrong_rect(i, 0, 1, fp);
+            assert!(rect.is_some(), "the wrong 9 has a tint rect (auto {auto})");
+            assert_eq!(app.wrong_rect_matches.get(), 1);
+            let before = app.cached_feedback(i, 0, 1).clone();
+            assert!(before.wrong_span.is_some(), "the wrong line has a span (auto {auto})");
+            let states = app.notes[i].states_rev();
+            // A marker stroke through the real ink-edit path: not writing
+            // ink, so the checked line and its verdict are unchanged.
+            let stroke = Item::ink(
+                vec![Point { x: 60.0, y: 420.0, r: 3.0 }, Point { x: 160.0, y: 430.0, r: 3.0 }],
+                Nib::Marker,
+                INK,
+            );
+            app.notes[i].items_mut().push(stroke);
+            app.ink_changed();
+            assert_eq!(
+                app.notes[i].states_rev(),
+                states,
+                "a marker stroke leaves the verdict generation alone (auto {auto})"
+            );
+            let after = app.cached_feedback(i, 0, 1).clone();
+            assert_eq!(after.message, before.message, "feedback survives the ink revision (auto {auto})");
+            assert_eq!(after.wrong_span, before.wrong_span);
+            app.frame(0.05);
+            assert_eq!(app.wrong_rect_matches.get(), 1, "the redraw reuses the tint rect (auto {auto})");
+            assert_eq!(app.cached_wrong_rect(i, 0, 1, fp), rect);
+            // A real verdict change does rebuild the cached feedback.
+            assert!(app.notes[i].set_line_states(0, vec![crate::check::LineState::Premise, crate::check::LineState::Proven]));
+            let proved = app.cached_feedback(i, 0, 1).clone();
+            assert_ne!(proved.message, before.message, "a new verdict rebuilds feedback (auto {auto})");
+            assert!(proved.wrong_span.is_none());
+        }
+    }
+
+    #[test]
+    fn editing_the_wrong_line_rebuilds_or_clears_its_tint() {
+        for auto in [false, true] {
+            let mut app = wrong_line_app(&["2x+6=14", "2x=9"], auto);
+            let i = app.notes.len() - 1;
+            app.frame(0.0);
+            let fp = app.notes[i].lines(0)[1].fingerprint;
+            let old = app.cached_wrong_rect(i, 0, 1, fp).expect("tint rect");
+            assert_eq!(app.wrong_rect_matches.get(), 1);
+            assert_eq!(tint_shapes(&app), 2, "wash and underline before the edit (auto {auto})");
+            // Move the question's ink: its signature changes, so the
+            // verdict drops and the old tint must not stay on screen.
+            for item in app.notes[i].items_mut().iter_mut().filter(|it| it.question == Some(0)) {
+                item.shift(40.0, 0.0);
+            }
+            app.ink_changed();
+            assert!(
+                app.notes[i].line_states().get(&0).is_none(),
+                "moving the ink drops the stale verdict (auto {auto})"
+            );
+            app.frame(0.05);
+            assert_eq!(tint_shapes(&app), 0, "no stale tint shows after the line moves (auto {auto})");
+            // The reader checks the moved line again with the same text.
+            app.notes[i].line_texts.insert(0, vec!["2x+6=14".into(), "2x=9".into()]);
+            let states = crate::check::check(&["2x+6=14", "2x=9"]).lines;
+            assert!(app.notes[i].set_line_states(0, states));
+            let sig = crate::read::signature(&app.notes[i], 0);
+            app.notes[i].line_sigs.insert(0, sig);
+            app.frame(0.1);
+            let fp = app.notes[i].lines(0)[1].fingerprint;
+            let new = app.cached_wrong_rect(i, 0, 1, fp).expect("tint rect");
+            assert_eq!(app.wrong_rect_matches.get(), 2, "the moved line is matched again (auto {auto})");
+            assert!(
+                (new.x - old.x - 40.0).abs() < 1.0,
+                "the tint follows the moved ink: {old:?} -> {new:?} (auto {auto})"
+            );
+            assert_eq!(tint_shapes(&app), 2, "wash and underline after the recheck (auto {auto})");
+        }
     }
 }
 
